@@ -45,6 +45,7 @@ KEEP_ALIVE=""
 PROFILE=""
 MODEL_ALIASES=()
 MODEL_TAGS=()
+REMOTE_ALIASES=" "   # aliases served by another machine (api_base override)
 
 # Filled in by smoke_test(): "<alias>\t<PASS|FAIL|skipped>\t<detail>" per entry.
 SMOKE_RESULTS=()
@@ -191,6 +192,8 @@ print("profile=%s" % (h.harness_root() / "litellm" / "profiles" / ("%s.yaml" % t
 for alias, tag in models.items():
     if alias != "keep_alive":
         print("model\t%s\t%s" % (alias, tag))
+for alias in sorted(h.remote_aliases()):
+    print("remote\t%s" % alias)
 PY
 )
 
@@ -455,6 +458,9 @@ resolve_tier() {
       config_tier=*)   CONFIG_TIER="${line#*=}" ;;
       keep_alive=*)    KEEP_ALIVE="${line#*=}" ;;
       profile=*)       PROFILE="${line#*=}" ;;
+      remote*)
+        REMOTE_ALIASES="$REMOTE_ALIASES${line#*	} "
+        ;;
       model*)
         IFS=$'\t' read -r _ alias tag <<< "$line"
         MODEL_ALIASES+=("$alias")
@@ -543,6 +549,9 @@ pull_models() {
       ollama/*) tag="${tag#ollama/}" ;;
       # Hosted rungs (openai/...) are served over OSS_API_BASE, nothing to pull.
       *) dim "      $alias -> $tag (hosted, no pull)"; continue ;;
+    esac
+    case "$REMOTE_ALIASES" in
+      *" $alias "*) dim "      $alias -> $tag (remote api_base, no pull)"; continue ;;
     esac
     if tag_present "$tag"; then
       ok "$alias -> $tag already pulled"
