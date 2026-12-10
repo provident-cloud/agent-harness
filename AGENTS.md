@@ -118,8 +118,8 @@ bin/litellm-agent restart   # or ./setup.sh --restart without the agent
 bin/local health            # local-big must answer
 ```
 
-- `setup.sh` pulls every `ollama/` tag, a remote one too. On later runs use
-  `./setup.sh --skip-pull`, or the server's model lands on this disk as well.
+- `setup.sh` does not pull an alias whose `api_base` names another machine
+  (it prints `remote api_base, no pull`). Local aliases still pull.
 - Keep `local-fast` and `local-embed` local: short calls, and they work offline.
 - A server that is off costs one connection timeout before the fallback. Add
   `timeout: 60` under `litellm_params.local-big` if that wait hurts. Go no lower:

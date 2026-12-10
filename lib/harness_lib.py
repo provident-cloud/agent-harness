@@ -46,6 +46,7 @@ __all__ = [
     "detect_tier",
     "resolve_tier",
     "tier_models",
+    "remote_aliases",
     "runtime_profile",
     "load_config",
     "load_repos",
@@ -436,6 +437,29 @@ def tier_models(tier: str, overrides_path: Path | None = None) -> dict[str, str]
         if data.get("keep_alive"):
             models["keep_alive"] = data["keep_alive"]
     return models
+
+
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def remote_aliases(overrides_path: Path | None = None) -> set[str]:
+    """Aliases whose ``litellm_params.api_base`` override names another machine.
+
+    Their model lives on that server, so ``setup.sh`` must not pull it here.
+    """
+    from urllib.parse import urlparse
+
+    path = overrides_path or (config_dir() / "tier-overrides.yaml")
+    data = load_yaml(path, default={}) if path.exists() else {}
+    parameters = (data or {}).get("litellm_params") or {}
+    if not isinstance(parameters, dict):
+        return set()
+    remote = set()
+    for alias, extra in parameters.items():
+        base = extra.get("api_base") if isinstance(extra, dict) else None
+        if base and urlparse(str(base)).hostname not in LOOPBACK_HOSTS:
+            remote.add(alias)
+    return remote
 
 
 def runtime_profile(tier: str) -> Path:

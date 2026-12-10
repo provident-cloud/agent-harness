@@ -64,6 +64,18 @@ class RuntimeProfileTests(unittest.TestCase):
         self.assertEqual(result["litellm_settings"]["fallbacks"],
                          source["litellm_settings"]["fallbacks"])
 
+    def test_remote_aliases_only_names_non_loopback_api_base(self):
+        self.override({"litellm_params": {
+            "local-big": {"api_base": "http://192.0.2.10:11434"},
+            "local-fast": {"api_base": "http://127.0.0.1:11434"},
+            "local-embed": {"api_base": "http://localhost:11434"},
+            "local-big-degraded": {"think": False},
+        }})
+        self.assertEqual(h.remote_aliases(), {"local-big"})
+
+    def test_remote_aliases_empty_without_overrides(self):
+        self.assertEqual(h.remote_aliases(), set())
+
     def test_rewrite_drops_removed_parameters(self):
         self.override({"litellm_params": {"local-big": {"think": False}}})
         h.runtime_profile("128gb")
