@@ -172,6 +172,43 @@ exactly two places you might edit: the `DEFAULT_MODELS` table in
 and `config/tier-overrides.yaml`, which is the one you should touch. Pin a tier by setting
 `tier: 64gb` in `config/harness.yaml` if you need to force a profile.
 
+Private overrides are applied when the proxy starts. Both `setup.sh` and the
+LaunchAgent render them into `var/litellm-<tier>.yaml`, leaving the tracked tier
+profiles untouched. After changing pins, restart with `bin/litellm-agent restart`
+when the agent is installed, or `./setup.sh --restart` otherwise. Per-alias provider
+options can also be set under `litellm_params` in `config/tier-overrides.yaml`:
+
+```yaml
+litellm_params:
+  local-big:
+    think: false
+    num_ctx: 32768
+```
+
+Use these options only with a backend that supports them. For thinking-capable
+models used for compression, verify that disabling thinking produces a nonempty
+answer within the tool's response budget before adopting the model.
+
+### A shared inference server
+
+The same overrides can send an alias to Ollama on another machine, for example a
+large-memory Mac on your tailnet, so a small laptop runs big models without
+loading them:
+
+```yaml
+models:
+  local-big: ollama/<tag-on-server>
+litellm_params:
+  local-big:
+    api_base: http://<server-ip>:11434
+    think: false
+```
+
+Use the server's IP address: Ollama rejects requests that carry a non-local host
+name. The fallback ladder is unchanged, so a server that is off falls through to
+`local-big-remote`. The full steps, for a person or an agent, are in
+[`AGENTS.md`](AGENTS.md#optional-use-a-shared-inference-server).
+
 ## Costs & honesty
 
 The fallback ladder can turn "local" into metered without telling you. A crashed Ollama, a

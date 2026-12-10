@@ -34,7 +34,14 @@ env_key = "LITELLM_MASTER_KEY"
 # Must be "responses", not "chat". Codex CLI dropped support for the chat wire
 # API (verified against codex-cli 0.145.0, which refuses to start with
 # `wire_api = "chat" is no longer supported`). LiteLLM serves /v1/responses and
-# bridges it to the Ollama backend, so the aliases work unchanged.
+# bridges text generation to the Ollama backend.
+#
+# Text-only turns work. Agentic tool use does not currently work through this
+# bridge: Codex 0.149.0 sends its tools as Responses `namespace` entries, and
+# LiteLLM 1.96.0 drops those entries while converting Responses to Ollama chat.
+# The model may print a plausible tool call as text, but Codex cannot execute it.
+# Use `bin/local` for bounded local offload until the bridge can flatten namespace
+# tools into ordinary functions; do not treat this profile as a local Codex agent.
 wire_api = "responses"
 
 # Local models are slower than a hosted frontier endpoint, and on the 32GB tier

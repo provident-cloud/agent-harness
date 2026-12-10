@@ -62,7 +62,7 @@ def resolve_litellm_bin() -> str:
 
 def main() -> None:
     cfg = h.load_config()
-    profile = cfg.profile_path
+    profile = h.runtime_profile(cfg.tier)
     if not profile.is_file():
         sys.exit(f"no LiteLLM profile at {profile} (tier {cfg.tier})")
 

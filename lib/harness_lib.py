@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -45,6 +46,7 @@ __all__ = [
     "detect_tier",
     "resolve_tier",
     "tier_models",
+    "runtime_profile",
     "load_config",
     "load_repos",
     "save_yaml",
@@ -434,6 +436,56 @@ def tier_models(tier: str, overrides_path: Path | None = None) -> dict[str, str]
         if data.get("keep_alive"):
             models["keep_alive"] = data["keep_alive"]
     return models
+
+
+def runtime_profile(tier: str) -> Path:
+    """Apply private model pins to the proxy, without modifying tracked profiles.
+
+    Both proxy launch paths must use this: resolving pins only in tier_models()
+    changes downloads and diagnostics while silently serving the old model.
+    """
+    tier = resolve_tier(tier)
+    source = harness_root() / "litellm" / "profiles" / f"{tier}.yaml"
+    overrides = load_yaml(config_dir() / "tier-overrides.yaml", default={}) or {}
+    if not isinstance(overrides, dict):
+        raise HarnessError("tier-overrides.yaml must contain a mapping")
+    models = overrides.get("models") or {}
+    parameters = overrides.get("litellm_params") or {}
+    if not isinstance(models, dict) or not isinstance(parameters, dict):
+        raise HarnessError("models and litellm_params overrides must be mappings")
+    keep_alive = overrides.get("keep_alive")
+    if not (models or parameters or keep_alive):
+        return source
+
+    profile = load_yaml(source)
+    entries = {entry["model_name"]: entry for entry in profile["model_list"]}
+    unknown = (models.keys() | parameters.keys()) - entries.keys()
+    if unknown:
+        raise HarnessError(f"unknown aliases in tier overrides: {', '.join(sorted(unknown))}")
+    for alias, entry in entries.items():
+        params = entry["litellm_params"]
+        if models.get(alias):
+            params["model"] = models[alias]
+        extra = parameters.get(alias, {})
+        if not isinstance(extra, dict) or "model" in extra:
+            raise HarnessError(
+                f"litellm_params.{alias} must be a mapping; set model tags under models"
+            )
+        if keep_alive and str(params["model"]).startswith(("ollama/", "ollama_chat/")):
+            params["keep_alive"] = keep_alive
+        params.update(extra)
+
+    destination = var_dir() / f"litellm-{tier}.yaml"
+    # A restart must never observe a partially written YAML file.
+    with tempfile.NamedTemporaryFile(mode="w", dir=destination.parent, delete=False) as fh:
+        temporary = Path(fh.name)
+        try:
+            _require_yaml().safe_dump(profile, fh, sort_keys=False)
+            fh.flush()
+            os.replace(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return destination
 
 
 # --------------------------------------------------------------------------
