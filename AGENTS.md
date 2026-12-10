@@ -83,6 +83,51 @@ bin/litellm-agent install  # LaunchAgent: proxy survives reboots and crashes
 > Check `~/.claude.json`'s project list against `config/harness.yaml` before
 > trusting a search result.
 
+### Optional: use a shared inference server
+
+A bigger machine on the same tailnet can run Ollama for this one. The harness
+needs no code change: point an alias at the server in the gitignored
+`config/tier-overrides.yaml`. The fallback ladder still applies, so when the
+server is off, `local-big` falls back to `local-big-remote`, then to
+`local-big-degraded`.
+
+Ask the user for the server's Tailscale IP. Do not guess it, and do not write it
+into a tracked file. Then:
+
+```sh
+# 1. Reachable? Lists the models on the server. Use the IP, not the MagicDNS
+#    name: Ollama answers 403 to a non-local host name.
+curl -s -m 10 http://<server-ip>:11434/api/tags | jq -r '.models[].name'
+```
+
+```yaml
+# 2. config/tier-overrides.yaml -- merge into what is there, do not overwrite.
+#    Pick the tag from step 1.
+models:
+  local-big: ollama/<tag-on-server>
+litellm_params:
+  local-big:
+    api_base: http://<server-ip>:11434
+    think: false      # thinking models otherwise return an empty answer
+    num_ctx: 32768
+```
+
+```sh
+# 3. Restart the proxy and check.
+bin/litellm-agent restart   # or ./setup.sh --restart without the agent
+bin/local health            # local-big must answer
+```
+
+- `setup.sh` pulls every `ollama/` tag, a remote one too. On later runs use
+  `./setup.sh --skip-pull`, or the server's model lands on this disk as well.
+- Keep `local-fast` and `local-embed` local: short calls, and they work offline.
+- A server that is off costs one connection timeout before the fallback. Add
+  `timeout: 60` under `litellm_params.local-big` if that wait hurts. Go no lower:
+  a cold load of a large model takes seconds.
+- The server only needs its Ollama port open to this machine over the tailnet.
+  The proxy (`:4000`) stays per machine and loopback only.
+- Undo: delete those keys from `config/tier-overrides.yaml` and restart.
+
 ## If it breaks
 
 - **`No module named 'proxy_server'`** — not a missing module. litellm swallows the

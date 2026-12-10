@@ -705,6 +705,9 @@ start_proxy() {
   local cmd="$LITELLM_BIN --config $PROFILE --host $LITELLM_HOST --port $LITELLM_PORT"
   dry "$cmd  >> $LOG_FILE 2>&1 &" && return 0
 
+  # Resolve private pins for the actual proxy, as bin/litellm-serve does.
+  PROFILE="$(run_py 'import os, sys; sys.path.insert(0, os.path.join(os.environ["HARNESS_ROOT"], "lib")); import harness_lib as h; print(h.runtime_profile(sys.argv[1]))' "$TIER")" || return 1
+  cmd="$LITELLM_BIN --config $PROFILE --host $LITELLM_HOST --port $LITELLM_PORT"
   mkdir -p "$VAR_DIR"
   info "  starting: $cmd"
   {

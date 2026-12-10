@@ -51,6 +51,9 @@ model_list:
       model: ollama/qwen2.5-coder:14b
       api_base: http://127.0.0.1:11434
       keep_alive: 10m
+      # Codex Responses requests may include a structured reasoning summary.
+      # Ollama chat models expect reasoning_effort to be a string, so drop it.
+      additional_drop_params: [reasoning_effort]
     model_info:
       mode: chat
 
@@ -61,6 +64,7 @@ model_list:
       model: ollama/qwen2.5-coder:7b
       api_base: http://127.0.0.1:11434
       keep_alive: 10m
+      additional_drop_params: [reasoning_effort]
     model_info:
       mode: chat
 
