@@ -81,8 +81,9 @@ must keep), `forbid` (regexes that mean something was made up).
 - A fact with no `match` needs the judge. Without one it is reported unscored,
   never passed, and the run is not fully graded.
 - The judge reply must name exactly the facts asked about, each `true` or
-  `false` (not `"false"`), plus an `unsupported` list of strings. Any other
-  reply counts as a judge failure: the run is not fully graded.
+  `false` (not `"false"`), plus an `unsupported` list of strings, and be that
+  JSON object alone. Any other reply counts as a judge failure: the run is not
+  fully graded.
 - Every quoted span in the output (`"..."`, or a line starting with `>`) must
   appear word for word in the source. That is the cheapest test there is for a
   made-up deadline.
@@ -152,6 +153,9 @@ answer: keep that job on the frontier model.
 Empty answers are almost always a reasoning model that spent its budget thinking
 (see the note above `DEFAULT_MODELS` in `lib/harness_lib.py`). Try a lower
 `reasoning_effort` or a higher `max_tokens` before ruling the model out.
+
+`--report` trusts a recorded run only if it says it was fully graded. Results
+written before that field existed do not route: run the bench again.
 
 Every run is journaled (`tool=bench`) and its full results, outputs included,
 go to `var/bench/<UTC time>.jsonl`.

@@ -404,6 +404,26 @@ def _(b, cases):  # noqa: ANN001, ANN202
     return not r["complete"]
 
 
+@unit("summarize: a JSON verdict followed by prose is not a verdict")
+def _(b, cases):  # noqa: ANN001, ANN202
+    good = verdict(lambda ids: {i: True for i in ids})
+    r = judge_says(b, cases["planning-sync-summary"], lambda ids: good(ids) + "\nI cannot grade this.")
+    return not r["complete"] and "standalone" in r["incomplete_why"]
+
+
+@unit("--report: a row from before complete grading was tracked does not route")
+def _(b, cases):  # noqa: ANN001, ANN202
+    # The shape 81ee351 wrote: every fact matched by a pattern, judge failed.
+    old = {"score": 1.0, "facts": {"a": True}, "missed": [], "unscored": [], "quotes": 0,
+           "bad_quotes": [], "forbidden": [], "invented": [], "invented_n": 0, "format_ok": True,
+           "judged": False, "judge_note": "judge answer was not JSON"}
+    old_classify = {"score": 1.0, "format_ok": True, "invented_n": 0}
+    failed_judge = {**FULL, "judge_note": "judge failed: HTTP 500"}
+    routing, _t = routed(b, [row("summarize", "x", 100, old), row("classify", "x", 100, old_classify),
+                             row("extract", "x", 100, failed_judge)])
+    return routing == {"summarize": None, "classify": None, "extract": None}
+
+
 # -- summarize: the judge never sees a cut source; long cases are labeled ------
 
 LONG_TAIL = "\nalice: Correction -- bob's API merge moves to 2027-01-29."

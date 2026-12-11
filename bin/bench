@@ -452,7 +452,10 @@ def judge_summary(judge: Endpoint | None, case: dict[str, Any], output: str,
     reply = call(judge, JUDGE_SYSTEM, prompt, 1500, cfg, timeout)
     if not reply.ok:
         return {"ok": False, "why": f"judge failed: {reply.error}"}
-    verdict = parse_json(reply.text, dict)[0]
+    verdict, strict = parse_json(reply.text, dict)
+    if not strict:
+        # A JSON example followed by "I cannot grade this" is not a verdict.
+        return {"ok": False, "why": "judge reply is not one standalone JSON object"}
     problem = verdict_problem(verdict, [f["id"] for f in need])
     if problem:
         return {"ok": False, "why": problem}
@@ -590,8 +593,14 @@ def _identity(rs: list[dict[str, Any]]) -> str:
 
 
 def _complete(result: dict[str, Any]) -> bool:
-    # Rows written before "complete" existed: unscored facts mean incomplete.
-    return bool(result.get("complete", not result.get("unscored")))
+    """A recorded run counts only if it proves it was fully graded.
+
+    Rows written before "complete" existed prove nothing: they were scored by
+    looser rules (a judge failure with every fact matched by a pattern still
+    passed). A recorded judge failure is never complete.
+    """
+    note = str(result.get("judge_note") or "")
+    return result.get("complete") is True and note in ("", "no judge")
 
 
 def route_problem(t: dict[str, Any], bar: float) -> str:
