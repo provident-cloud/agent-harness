@@ -156,6 +156,9 @@ have marked the output the same way by hand.
 | p50_ms, tok_s | median latency and generation speed, live answers only |
 | raw_score | the same score for raw long-context summarize cases; not used for routing |
 
+`bar` (config or `--bar`) must be a number from 0 to 1; anything else, NaN
+included, is refused.
+
 Routing picks, per task, the free-before-metered, then fastest, candidate with
 `score >= bar`, no fails, nothing invented, and every run fully graded (all
 facts scored, a valid judge verdict when a judge is set). The report lists each

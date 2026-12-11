@@ -555,6 +555,17 @@ def _(b, cases):  # noqa: ANN001, ANN202
     return routing["classify"] is None and t["a"]["cases"] == "1/2" and "no live answer" in t["a"]["why"]
 
 
+@unit("bar must be a finite number in [0, 1]")
+def _(b, cases):  # noqa: ANN001, ANN202
+    refused = 0
+    for bad in (float("nan"), float("inf"), -0.1, 1.5, "high", None, True):
+        try:
+            b.summarize_rows([row("classify", "z", 100, {**FULL, "score": 0.0})], {}, bad)
+        except b.h.HarnessError:
+            refused += 1
+    return refused == 7 and b.check_bar("0.8", "t") == 0.8 and b.check_bar(1, "t") == 1.0
+
+
 # -- destinations: where case text goes ----------------------------------------
 
 @unit("destination labels for direct endpoints")
@@ -712,6 +723,13 @@ def main() -> int:
                   and r["candidate"] == "bad"]
         expect(bool(broken) and not any(r["result"]["format_ok"] for r in broken),
                "broken JSON is a format failure")
+
+        rc_cli, _o, err_cli = run(["--list", "--bar", "nan"], config, out)
+        nan_config = Path(tmp) / "nan.yaml"
+        nan_config.write_text(config.read_text().replace('"bar": 0.8', '"bar": .nan'))
+        rc_conf, _o, err_conf = run(["--list"], nan_config, out)
+        expect(rc_cli != 0 and "0 to 1" in err_cli and rc_conf != 0 and "0 to 1" in err_conf,
+               "a NaN bar is refused from the CLI and from the config")
 
         rc, listed, _ = run(["--list"], config, out)
         expect(rc == 0 and "case text goes to:" in listed and "judge: judge" in listed

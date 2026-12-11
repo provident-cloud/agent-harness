@@ -19,6 +19,7 @@ import importlib.util
 import inspect
 import ipaddress
 import json
+import math
 import os
 import re
 import statistics
@@ -676,7 +677,19 @@ def route_problem(t: dict[str, Any], bar: float) -> str:
     return ""
 
 
+def check_bar(value: Any, where: str) -> float:
+    """A finite number in [0, 1]. NaN compares false both ways, so it would let anything route."""
+    try:
+        bar = float(value)
+    except (TypeError, ValueError):
+        raise h.HarnessError(f"{where}: {value!r} is not a number") from None
+    if isinstance(value, bool) or not math.isfinite(bar) or not 0.0 <= bar <= 1.0:
+        raise h.HarnessError(f"{where}: {value!r} must be a number from 0 to 1")
+    return bar
+
+
 def summarize_rows(rows: list[dict[str, Any]], endpoints: dict[str, bool], bar: float) -> dict[str, Any]:
+    bar = check_bar(bar, "bar")
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for r in rows:
         groups.setdefault((r["task"], r["candidate"]), []).append(r)
@@ -812,7 +825,8 @@ def main(argv: list[str] | None = None) -> int:
     conf = (h.load_yaml(conf_path, default={}) or {}) if conf_path.exists() else {}
     if not isinstance(conf, dict):
         raise h.HarnessError(f"{conf_path}: must be a mapping")
-    bar = args.bar if args.bar is not None else float(conf.get("bar", DEFAULT_BAR))
+    bar = check_bar(args.bar, "--bar") if args.bar is not None else \
+        check_bar(conf.get("bar", DEFAULT_BAR), f"{conf_path.name} bar")
 
     if args.report:
         rows = [json.loads(ln) for ln in Path(args.report).read_text().splitlines() if ln.strip()]
