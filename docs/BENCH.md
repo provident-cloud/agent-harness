@@ -91,8 +91,9 @@ must keep), `forbid` (regexes that mean something was made up).
   never passed, and the run is not fully graded.
 - The judge reply must name exactly the facts asked about, each `true` or
   `false` (not `"false"`), plus an `unsupported` list of strings, and be that
-  JSON object alone. Any other reply counts as a judge failure: the run is not
-  fully graded.
+  JSON object alone: no other keys, no `NaN`. Any other reply counts as a judge
+  failure: the run is not fully graded. So does an alias judge that a fallback
+  rung answered.
 - Every quoted span in the output (`"..."`, or a line starting with `>`) must
   appear word for word in the source. That is the cheapest test there is for a
   made-up deadline.
@@ -122,7 +123,8 @@ invented. An item counts as found only if all three agree:
 
 **classify**: `fields` (name and allowed values) and `expected` labels. The
 score is the share of fields you agree on. Values compare as JSON values, type
-included: with allowed values `[1, 2]`, the answer `"1"` or `true` is wrong.
+included, all the way down: with allowed values `[1, 2]`, the answer `"1"` or
+`true` is wrong, and `1.0` is right (JSON has one number type).
 
 **Strict format (extract and classify).** A run passes the format check only if
 the whole answer is the JSON value and nothing else: exactly the requested

@@ -188,17 +188,18 @@ def judge_endpoint(b):  # noqa: ANN001, ANN201
     return b.Endpoint(name="judge", kind="openai", base_url="http://127.0.0.1:9", model="judge")
 
 
-def judge_says(b, case: dict, reply: Callable[[list[str]], str], output: str = THIN) -> dict:  # noqa: ANN001
+def judge_says(b, case: dict, reply: Callable[[list[str]], str], output: str = THIN,  # noqa: ANN001
+               judge=None, served: str = "judge") -> dict:  # noqa: ANN001
     """Score a summary with the judge call replaced by `reply(ids)` (raw reply text)."""
     real_call = b.call
 
     def fake(_ep, _system, prompt, *_a):  # noqa: ANN001, ANN002
         ids = [ln.split(":", 1)[0][2:] for ln in prompt.split("must keep:\n", 1)[1]
                .split("\n\nReturn", 1)[0].splitlines() if ln.startswith("- ")]
-        return b.Reply(text=reply(ids), ok=True)
+        return b.Reply(text=reply(ids), ok=True, model_resolved=served)
     b.call = fake
     try:
-        return b.score(case, output, judge_endpoint(b), None, 1)
+        return b.score(case, output, judge or judge_endpoint(b), None, 1)
     finally:
         b.call = real_call
 
@@ -250,6 +251,16 @@ def _(b, cases):  # noqa: ANN001, ANN202
     as_int = b.score(numeric, '{"priority":1}', None, None, 1)
     return (not as_text["format_ok"] and as_text["score"] == 0.0 and not as_bool["format_ok"]
             and as_bool["score"] == 0.0 and as_int["format_ok"] and as_int["score"] == 1.0)
+
+
+@unit("classify: typed comparison is recursive; 1 equals 1.0; true is not 1")
+def _(b, cases):  # noqa: ANN001, ANN202
+    nested = {**cases["triage-checkout-flake"], "fields": {"v": [[1], [2]]}, "expected": {"v": [1]}}
+    as_bool = b.score(nested, '{"v":[true]}', None, None, 1)
+    num = {**cases["triage-checkout-flake"], "fields": {"v": [1, 2]}, "expected": {"v": 1}}
+    as_float = b.score(num, '{"v":1.0}', None, None, 1)
+    return (not as_bool["format_ok"] and as_bool["score"] == 0.0
+            and as_float["format_ok"] and as_float["score"] == 1.0)
 
 
 @unit("extract: due must be a real calendar date")
@@ -409,6 +420,32 @@ def _(b, cases):  # noqa: ANN001, ANN202
     good = verdict(lambda ids: {i: True for i in ids})
     r = judge_says(b, cases["planning-sync-summary"], lambda ids: good(ids) + "\nI cannot grade this.")
     return not r["complete"] and "standalone" in r["incomplete_why"]
+
+
+@unit("judge: NaN in the reply is not JSON")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = judge_says(b, cases["planning-sync-summary"],
+                   lambda ids: '{"facts": %s, "unsupported": [], "conf": NaN}'
+                   % json.dumps({i: True for i in ids}))
+    nan_only = judge_says(b, cases["planning-sync-summary"],
+                          lambda ids: '{"facts": %s, "unsupported": [NaN]}' % json.dumps({i: True for i in ids}))
+    return not r["complete"] and not nan_only["complete"]
+
+
+@unit("judge: an unasked top-level key is refused")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = judge_says(b, cases["planning-sync-summary"],
+                   lambda ids: json.dumps({"facts": {i: True for i in ids}, "unsupported": [], "note": "ok"}))
+    return not r["complete"] and "unasked keys" in r["incomplete_why"]
+
+
+@unit("judge: an alias judge answered by a fallback rung does not grade")
+def _(b, cases):  # noqa: ANN001, ANN202
+    judge = b.Endpoint.parse("local-big", "judge")
+    ok = verdict(lambda ids: {i: True for i in ids})
+    fell = judge_says(b, cases["planning-sync-summary"], ok, judge=judge, served="local-big-degraded")
+    own = judge_says(b, cases["planning-sync-summary"], ok, judge=judge, served="local-big")
+    return not fell["complete"] and "fallback" in fell["incomplete_why"] and own["complete"]
 
 
 @unit("--report: a row from before complete grading was tracked does not route")

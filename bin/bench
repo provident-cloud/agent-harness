@@ -371,19 +371,28 @@ def parse_json(text: str, want: type) -> tuple[Any, bool]:
     """
     body = LOCAL.strip_fences(text).strip()
     try:
-        value = json.loads(body)
+        value = _strict_loads(body)
         return (value, True) if isinstance(value, want) else (None, False)
-    except json.JSONDecodeError:
+    except ValueError:
         pass
     opener, closer = ("[", "]") if want is list else ("{", "}")
     start, end = body.find(opener), body.rfind(closer)
     if start < 0 or end <= start:
         return None, False
     try:
-        value = json.loads(body[start:end + 1])
-    except json.JSONDecodeError:
+        value = _strict_loads(body[start:end + 1])
+    except ValueError:
         return None, False
     return (value if isinstance(value, want) else None), False
+
+
+def _refuse_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _strict_loads(text: str) -> Any:
+    """json.loads, minus Python's NaN/Infinity extension, which no strict consumer accepts."""
+    return json.loads(text, parse_constant=_refuse_constant)
 
 
 def _matches(patterns: Any, text: str) -> bool:
@@ -414,7 +423,16 @@ def is_date(value: Any) -> bool:
 
 
 def same_json(a: Any, b: Any) -> bool:
-    """Equal as JSON values: "1" is not 1, and true is not 1 (bool is an int in Python)."""
+    """Equal as JSON values, all the way down: "1" is not 1, true is not 1 (bool
+    is an int in Python), and 1 equals 1.0 (JSON has one number type)."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(same_json(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(same_json(a[k], b[k]) for k in a)
     return type(a) is type(b) and a == b
 
 
@@ -460,6 +478,9 @@ def verdict_problem(verdict: Any, ids: list[str]) -> str:
     """
     if not isinstance(verdict, dict):
         return "judge answer was not a JSON object"
+    extra = sorted(set(verdict) - {"facts", "unsupported"})
+    if extra:
+        return f"judge reply has unasked keys {extra}"
     facts = verdict.get("facts", None if ids else {})
     if not isinstance(facts, dict):
         return "judge facts is not an object"
@@ -496,6 +517,10 @@ def judge_summary(judge: Endpoint | None, case: dict[str, Any], output: str,
     reply = call(judge, JUDGE_SYSTEM, prompt, 1500, cfg, timeout)
     if not reply.ok:
         return {"ok": False, "why": f"judge failed: {reply.error}"}
+    if fell_back({"candidate": judge.name, "kind": judge.kind, "ok": True,
+                  "model_resolved": reply.model_resolved}):
+        return {"ok": False, "why": f"judge {judge.name} was answered by {reply.model_resolved} "
+                                    "(fallback rung), not the judge you chose"}
     verdict, strict = parse_json(reply.text, dict)
     if not strict:
         # A JSON example followed by "I cannot grade this" is not a verdict.
