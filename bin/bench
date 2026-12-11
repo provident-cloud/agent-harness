@@ -672,7 +672,7 @@ def route_problem(t: dict[str, Any], bar: float) -> str:
         return f"{t['fails']} failed run(s)"
     if t["invented"]:
         return f"{t['invented']} made-up item(s)"
-    if t["score"] < bar:
+    if t["score_exact"] < bar:  # unrounded: 0.6666 must not pass a 0.667 bar
         return f"score {t['score']} < bar {bar}"
     return ""
 
@@ -722,7 +722,12 @@ def summarize_rows(rows: list[dict[str, Any]], endpoints: dict[str, bool], bar: 
         case_means = [statistics.mean(v) for v in per_case.values()]
         scores = [x for v in per_case.values() for x in v]
         spread = [statistics.pstdev(v) for v in per_case.values() if len(v) > 1]
-        lat = [r["latency_ms"] for r in live]
+        # Median per case, then mean over cases: a case with more live
+        # repeats must not weigh more in the speed ranking.
+        case_lat: dict[str, list[int]] = {}
+        for r in live:
+            case_lat.setdefault(r["case"], []).append(r["latency_ms"])
+        lat = [statistics.median(v) for v in case_lat.values()]
         tps = [r["completion_tokens"] / (r["latency_ms"] / 1000) for r in live
                if r["latency_ms"] and r["completion_tokens"]]
         fails = sum(1 for r in rs if not r["ok"] or not r["result"].get("format_ok", True))
@@ -733,6 +738,7 @@ def summarize_rows(rows: list[dict[str, Any]], endpoints: dict[str, bool], bar: 
             "cases": f"{len(per_case)}/{len({r['case'] for r in routable})}",
             "unmeasured_cases": len({r["case"] for r in routable} - set(per_case)),
             "score": round(statistics.mean(case_means), 3) if case_means else None,
+            "score_exact": statistics.mean(case_means) if case_means else None,
             "worst": round(min(scores), 3) if scores else None,
             "spread": round(statistics.mean(spread), 3) if spread else 0.0,
             "facts": (f"{sum(r['result'].get('facts_scored', 0) for r in done)}/{facts_total}"
@@ -746,7 +752,7 @@ def summarize_rows(rows: list[dict[str, Any]], endpoints: dict[str, bool], bar: 
                           if raw_case_scores else None),
             "unjudged": sum(1 for r in done if r["task"] == "summarize"
                             and not r["result"].get("judged")),
-            "p50_ms": int(statistics.median(lat)) if lat else None,
+            "p50_ms": int(statistics.mean(lat)) if lat else None,
             "tok_s": round(statistics.median(tps), 1) if tps else None,
             "metered": endpoints.get(cand, False),
         }

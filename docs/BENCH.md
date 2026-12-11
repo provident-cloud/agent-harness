@@ -153,7 +153,7 @@ have marked the output the same way by hand.
 | invented | made-up claims, forbidden matches, bad quotes, extra action items |
 | fails | errors, empty answers, broken output format |
 | cached, fallback | runs replayed from the proxy cache; runs a fallback rung answered |
-| p50_ms, tok_s | median latency and generation speed, live answers only |
+| p50_ms, tok_s | latency (median per case, then mean over cases) and median generation speed, live answers only |
 | raw_score | the same score for raw long-context summarize cases; not used for routing |
 
 `bar` (config or `--bar`) must be a number from 0 to 1; anything else, NaN

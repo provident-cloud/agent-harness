@@ -566,6 +566,22 @@ def _(b, cases):  # noqa: ANN001, ANN202
     return refused == 7 and b.check_bar("0.8", "t") == 0.8 and b.check_bar(1, "t") == 1.0
 
 
+@unit("the bar compares the unrounded score: 2 of 3 does not pass 0.667")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = b.score(cases["triage-checkout-flake"], '{"type":"bug","priority":"p2","team":"api"}',
+                None, None, 1)
+    routing, _t = routed(b, [row("classify", "x", 100, r)], 0.667)
+    return routing["classify"] is None
+
+
+@unit("latency: median per case, then mean over cases, so repeats do not skew speed")
+def _(b, cases):  # noqa: ANN001, ANN202
+    rows = ([row("classify", "A", 50, FULL, case="easy")] * 3 + [row("classify", "A", 1000, FULL, case="hard")]
+            + [row("classify", "B", 40, FULL, case="easy"), row("classify", "B", 900, FULL, case="hard")])
+    routing, t = routed(b, rows)
+    return routing["classify"] == "B" and t["A"]["p50_ms"] == 525 and t["B"]["p50_ms"] == 470
+
+
 # -- destinations: where case text goes ----------------------------------------
 
 @unit("destination labels for direct endpoints")
