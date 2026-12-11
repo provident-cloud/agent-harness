@@ -65,6 +65,13 @@ must keep), `forbid` (regexes that mean something was made up).
   made-up deadline.
 - The judge also lists every claim the source does not support. Those, forbidden
   matches and bad quotes add up to `invented`.
+- The judge reads the whole source or nothing. A source over 60,000 characters
+  is not sent cut, because a correction near the end would then look made up.
+  The case is reported not fully graded, so it cannot route.
+- The bench sends one call. `bin/local summarize` splits input over 6,000
+  characters into chunks and map-reduces them. A longer case is labeled `raw
+  single call` in its result row and the report warns: its score is for the
+  model on raw long context, not for the production path.
 
 **extract**: `expected` action items. Output must be a JSON array of objects
 with exactly `owner`, `task` and `due`. Scored as F1. Extra items count as

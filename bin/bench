@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import importlib.machinery
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -38,7 +39,7 @@ DEFAULT_CASES = "bench/cases"          # under config/
 DEFAULT_BAR = 0.8
 DEFAULT_TIMEOUT = 600.0
 MAX_TOKENS = {"summarize": 1500, "extract": 1500, "classify": 400}
-JUDGE_SOURCE_LIMIT = 60_000            # chars of source text the judge reads
+JUDGE_SOURCE_LIMIT = 60_000            # longest source the judge is sent; never cut
 
 
 def _load_local_module():
@@ -52,6 +53,9 @@ def _load_local_module():
 
 
 LOCAL = _load_local_module()
+# bin/local summarize splits input longer than this and map-reduces it; the
+# bench sends one call, so a longer case does not measure the production path.
+PROD_CHUNK_CHARS = int(inspect.signature(h.chunk_text).parameters["size"].default)
 
 EXTRACT_SYSTEM = """\
 You extract action items from meeting notes and transcripts.
@@ -368,9 +372,13 @@ def judge_summary(judge: Endpoint | None, case: dict[str, Any], output: str,
                   need: list[dict[str, Any]], cfg: h.Config, timeout: float) -> dict[str, Any]:
     if judge is None:
         return {"ok": False, "why": "no judge"}
+    if len(case["input"]) > JUDGE_SOURCE_LIMIT:
+        # A cut source would make a correction near the end look unsupported.
+        return {"ok": False, "why": f"source is {len(case['input']):,} chars, over the judge "
+                                    f"limit of {JUDGE_SOURCE_LIMIT:,}; not sent"}
     facts = "\n".join(f'- {f["id"]}: {f["text"]}' for f in need) or "(none)"
     prompt = (
-        "Source text:\n---\n" + case["input"][:JUDGE_SOURCE_LIMIT] + "\n---\n\n"
+        "Source text:\n---\n" + case["input"] + "\n---\n\n"
         "Summary under test:\n---\n" + output + "\n---\n\n"
         "Facts the summary must keep:\n" + facts + "\n\n"
         'Return {"facts": {"<id>": true|false, ...}, "unsupported": ["<claim>", ...]}.\n'
@@ -386,6 +394,16 @@ def judge_summary(judge: Endpoint | None, case: dict[str, Any], output: str,
     if problem:
         return {"ok": False, "why": problem}
     return {"ok": True, "facts": verdict.get("facts") or {}, "unsupported": verdict["unsupported"]}
+
+
+def prod_chunks(text: str) -> int:
+    return sum(1 for _ in h.chunk_text(text))
+
+
+def context_label(text: str) -> str:
+    n = prod_chunks(text)
+    return ("single call" if n == 1 else
+            f"raw single call; bin/local summarize would map-reduce {n} chunks")
 
 
 def score(case: dict[str, Any], output: str, judge: Endpoint | None,
@@ -428,6 +446,8 @@ def score(case: dict[str, Any], output: str, judge: Endpoint | None,
             "format_ok": True, "judged": verdict["ok"],
             "judge_note": "" if verdict["ok"] else verdict.get("why", ""),
             "complete": not why, "incomplete_why": "; ".join(why),
+            "prod_chunks": prod_chunks(case["input"]),
+            "context": context_label(case["input"]),
         }
     if task == "extract":
         items, strict = parse_json(output, list)
@@ -529,6 +549,7 @@ def summarize_rows(rows: list[dict[str, Any]], endpoints: dict[str, bool], bar: 
             "fails": fails,
             "ungraded": sum(1 for r in done if not _complete(r["result"])),
             "cached": sum(1 for r in rs if r.get("cached")),
+            "raw_context": sum(1 for r in done if r["result"].get("prod_chunks", 1) > 1),
             "unjudged": sum(1 for r in done if r["task"] == "summarize"
                             and not r["result"].get("judged")),
             "p50_ms": int(statistics.median(lat)) if lat else None,
@@ -556,6 +577,10 @@ def print_summary(summary: dict[str, Any]) -> None:
     for t in summary["table"]:
         if t["cached"]:
             h.warn(f"{t['candidate']}: {t['cached']} answer(s) came from the proxy cache -- latency is not real")
+        if t.get("raw_context"):
+            h.warn(f"{t['candidate']} {t['task']}: {t['raw_context']} run(s) on input over "
+                   f"{PROD_CHUNK_CHARS:,} chars were one raw call -- bin/local summarize would "
+                   "map-reduce it, so this score does not measure that path")
         if t["unjudged"]:
             h.warn(f"{t['candidate']} {t['task']}: {t['unjudged']} run(s) not judged -- "
                    "facts without a match pattern are unscored and made-up claims uncounted")
@@ -635,7 +660,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.list:
         for c in cases:
-            print(f"{c['id']:<28} {c['task']:<10} {c['_file']}")
+            note = (f"  {len(c['input']):,} chars: {context_label(c['input'])}"
+                    if c["task"] == "summarize" and prod_chunks(c["input"]) > 1 else "")
+            if c["task"] == "summarize" and judge and len(c["input"]) > JUDGE_SOURCE_LIMIT:
+                note += f"; over the judge limit ({JUDGE_SOURCE_LIMIT:,}), cannot be graded"
+            print(f"{c['id']:<28} {c['task']:<10} {c['_file']}{note}")
         print()
         for ep in candidates:
             print(f"{ep.name:<28} {ep.kind:<10} {ep.model or '(alias)'}{'  metered' if ep.metered else ''}")

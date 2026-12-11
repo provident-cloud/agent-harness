@@ -221,6 +221,26 @@ def units(expect: Callable[[bool, str], None]) -> None:
     r = judge_says(lambda ids: ["not", "an", "object"])
     expect(not r["complete"], "summarize: a non-object judge reply leaves the run incomplete")
 
+    # Finding 5: never judge a cut source; say when a case is not the production path.
+    tail = "\nalice: Correction -- bob's API merge moves to 2027-01-29."
+    long_case = {**summary_case, "input": "x" * b.JUDGE_SOURCE_LIMIT + tail}
+    asked: list[int] = []
+    b.call = lambda *_a: asked.append(1) or b.Reply(text="{}", ok=True)  # noqa: E731
+    try:
+        r = b.score(long_case, thin, judge, None, 1)
+    finally:
+        b.call = real_call
+    expect(not asked and not r["complete"] and "judge limit" in r["incomplete_why"],
+           "summarize: a source over the judge limit is not sent cut; run incomplete")
+    expect(r["prod_chunks"] > 1 and r["context"].startswith("raw single call"),
+           "summarize: input over the production chunk size is labeled raw single call")
+    s = b.summarize_rows([row("summarize", "long", 100, r)], {}, 0.8)
+    expect(s["table"][0]["raw_context"] == 1 and s["routing"]["summarize"] is None,
+           "summarize: report counts raw-context runs; ungradable case not routable")
+    r = b.score(summary_case, thin, None, None, 1)
+    expect(r["prod_chunks"] == 1 and r["context"] == "single call",
+           "summarize: a short case is labeled single call")
+
 
 def units_main() -> int:
     failures: list[str] = []
