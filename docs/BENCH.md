@@ -56,7 +56,10 @@ must keep), `forbid` (regexes that mean something was made up).
 - A fact with `match` regexes is checked by script first. If none match and a
   judge is set, the judge decides, since the fact may be there in other words.
 - A fact with no `match` needs the judge. Without one it is reported unscored,
-  never passed.
+  never passed, and the run is not fully graded.
+- The judge reply must name exactly the facts asked about, each `true` or
+  `false` (not `"false"`), plus an `unsupported` list of strings. Any other
+  reply counts as a judge failure: the run is not fully graded.
 - Every quoted span in the output (`"..."`, or a line starting with `>`) must
   appear word for word in the source. That is the cheapest test there is for a
   made-up deadline.
@@ -95,12 +98,15 @@ have marked the output the same way by hand.
 | score | mean over runs (0-1) |
 | worst | lowest single run, since a model that is usually right can still bite |
 | spread | how much the same case moves between repeats (needs `--repeat 2+`) |
+| facts | summary facts scored / facts required, over all runs |
 | invented | made-up claims, forbidden matches, bad quotes, extra action items |
 | fails | errors, empty answers, broken output format |
 | p50_ms, tok_s | median latency and generation speed |
 
 Routing picks, per task, the free-before-metered, then fastest, candidate with
-`score >= bar`, no fails and nothing invented. "Nothing clears the bar" is a real
+`score >= bar`, no fails, nothing invented, and every run fully graded (all
+facts scored, a valid judge verdict when a judge is set). The report lists each
+candidate it held back, and why. "Nothing clears the bar" is a real
 answer: keep that job on the frontier model.
 
 Empty answers are almost always a reasoning model that spent its budget thinking

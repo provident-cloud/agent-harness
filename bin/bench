@@ -340,6 +340,30 @@ def item_matches(want: dict[str, Any], got: dict[str, Any]) -> bool:
             and _matches_all(want.get("match"), str(got.get("task") or "")))
 
 
+def verdict_problem(verdict: Any, ids: list[str]) -> str:
+    """Why a judge reply cannot be used; "" when it can.
+
+    facts must name exactly the requested ids, each a real true/false (the
+    string "false" is truthy in Python, so it is refused, not coerced), and
+    unsupported must be a list of strings.
+    """
+    if not isinstance(verdict, dict):
+        return "judge answer was not a JSON object"
+    facts = verdict.get("facts", None if ids else {})
+    if not isinstance(facts, dict):
+        return "judge facts is not an object"
+    if set(facts) != set(ids):
+        missing, extra = sorted(set(ids) - set(facts)), sorted(set(facts) - set(ids))
+        return f"judge facts: missing {missing}, unasked {extra}"
+    bad = sorted(k for k, v in facts.items() if not isinstance(v, bool))
+    if bad:
+        return f"judge facts not true/false: {bad}"
+    unsupported = verdict.get("unsupported")
+    if not isinstance(unsupported, list) or not all(isinstance(x, str) for x in unsupported):
+        return "judge unsupported is not a list of strings"
+    return ""
+
+
 def judge_summary(judge: Endpoint | None, case: dict[str, Any], output: str,
                   need: list[dict[str, Any]], cfg: h.Config, timeout: float) -> dict[str, Any]:
     if judge is None:
@@ -355,15 +379,18 @@ def judge_summary(judge: Endpoint | None, case: dict[str, Any], output: str,
         "(wrong owner, wrong date, invented decision, invented number). Do not list omissions."
     )
     reply = call(judge, JUDGE_SYSTEM, prompt, 1500, cfg, timeout)
-    verdict = parse_json(reply.text, dict)[0] if reply.ok else None
-    if verdict is None:
-        return {"ok": False, "why": reply.error or "judge answer was not JSON"}
-    return {"ok": True, "facts": verdict.get("facts") or {},
-            "unsupported": [str(x) for x in verdict.get("unsupported") or []]}
+    if not reply.ok:
+        return {"ok": False, "why": f"judge failed: {reply.error}"}
+    verdict = parse_json(reply.text, dict)[0]
+    problem = verdict_problem(verdict, [f["id"] for f in need])
+    if problem:
+        return {"ok": False, "why": problem}
+    return {"ok": True, "facts": verdict.get("facts") or {}, "unsupported": verdict["unsupported"]}
 
 
 def score(case: dict[str, Any], output: str, judge: Endpoint | None,
           cfg: h.Config, timeout: float) -> dict[str, Any]:
+    """One run's grade. complete: every required check ran, so the run can count for routing."""
     task = case["task"]
     if task == "summarize":
         facts = case.get("facts") or []
@@ -377,29 +404,36 @@ def score(case: dict[str, Any], output: str, judge: Endpoint | None,
         verdict = judge_summary(judge, case, output, need, cfg, timeout)
         for f in need:
             if verdict["ok"]:
-                hits[f["id"]] = bool(verdict["facts"].get(f["id"]))
+                hits[f["id"]] = verdict["facts"][f["id"]]
             else:
-                # No judge: a fact with patterns that none matched is missed;
-                # a fact with no patterns cannot be scored by a script.
+                # No usable verdict: a fact with patterns that none matched is
+                # missed; a fact with no patterns cannot be scored by a script.
                 hits[f["id"]] = False if f.get("match") else None
         scored = [v for v in hits.values() if v is not None]
         quotes, bad_quotes = check_quotes(output, case["input"])
         forbidden = [p for p in case.get("forbid") or [] if re.search(p, output, re.IGNORECASE)]
         invented = (verdict.get("unsupported") or []) if verdict["ok"] else []
+        unscored = [k for k, v in hits.items() if v is None]
+        why = []
+        if unscored:
+            why.append(f"{len(unscored)} of {len(hits)} facts unscored")
+        if judge is not None and not verdict["ok"]:
+            why.append(verdict.get("why", "judge failed"))
         return {
             "score": (sum(scored) / len(scored)) if scored else None,
             "facts": hits, "missed": [k for k, v in hits.items() if v is False],
-            "unscored": [k for k, v in hits.items() if v is None],
+            "unscored": unscored, "facts_scored": len(scored), "facts_total": len(hits),
             "quotes": quotes, "bad_quotes": bad_quotes, "forbidden": forbidden,
             "invented": invented, "invented_n": len(invented) + len(forbidden) + len(bad_quotes),
             "format_ok": True, "judged": verdict["ok"],
             "judge_note": "" if verdict["ok"] else verdict.get("why", ""),
+            "complete": not why, "incomplete_why": "; ".join(why),
         }
     if task == "extract":
         items, strict = parse_json(output, list)
         if items is None:
             return {"score": 0.0, "format_ok": False, "format_errors": ["no JSON array"],
-                    "invented_n": 0}
+                    "invented_n": 0, "complete": True}
         errors = [] if strict else ["not a bare JSON array (prose or extra text around it)"]
         errors += [f"item {i}: {e}" for i, got in enumerate(items) for e in item_problems(got)]
         items = [i if isinstance(i, dict) else {} for i in items]
@@ -417,7 +451,8 @@ def score(case: dict[str, Any], output: str, judge: Endpoint | None,
         f1 = 0.0 if recall + precision == 0 else 2 * recall * precision / (recall + precision)
         extra = [items[i] for i in range(len(items)) if i not in used]
         return {"score": f1, "recall": recall, "precision": precision, "format_ok": not errors,
-                "format_errors": errors, "invented": extra, "invented_n": len(extra)}
+                "format_errors": errors, "invented": extra, "invented_n": len(extra),
+                "complete": True}
     # classify. format_ok: the whole answer is one JSON object with exactly the
     # requested fields, each set to an allowed value. Labels are still scored
     # from an object recovered out of prose, but that run fails for routing.
@@ -425,7 +460,7 @@ def score(case: dict[str, Any], output: str, judge: Endpoint | None,
     got, strict = parse_json(output, dict)
     if got is None:
         return {"score": 0.0, "format_ok": False, "format_errors": ["no JSON object"],
-                "invented_n": 0, "got": None}
+                "invented_n": 0, "got": None, "complete": True}
     errors = [] if strict else ["not a bare JSON object (prose or extra text around it)"]
     if set(got) != set(fields):
         extra, missing = sorted(set(got) - set(fields)), sorted(set(fields) - set(got))
@@ -436,12 +471,33 @@ def score(case: dict[str, Any], output: str, judge: Endpoint | None,
     right = [k for k in expected if str(got.get(k)) == str(expected[k])]
     return {"score": len(right) / len(expected) if expected else None,
             "format_ok": not errors, "format_errors": errors, "got": got,
-            "wrong": {k: got.get(k) for k in expected if k not in right}, "invented_n": 0}
+            "wrong": {k: got.get(k) for k in expected if k not in right}, "invented_n": 0,
+            "complete": True}
 
 
 # --------------------------------------------------------------------------
 # Reporting
 # --------------------------------------------------------------------------
+
+
+def _complete(result: dict[str, Any]) -> bool:
+    # Rows written before "complete" existed: unscored facts mean incomplete.
+    return bool(result.get("complete", not result.get("unscored")))
+
+
+def route_problem(t: dict[str, Any], bar: float) -> str:
+    """Why a table row cannot be routed to; "" when it can."""
+    if t["ungraded"]:
+        return f"{t['ungraded']} run(s) not fully graded"
+    if t["score"] is None:
+        return "no scored run"
+    if t["fails"]:
+        return f"{t['fails']} failed run(s)"
+    if t["invented"]:
+        return f"{t['invented']} made-up item(s)"
+    if t["score"] < bar:
+        return f"score {t['score']} < bar {bar}"
+    return ""
 
 
 def summarize_rows(rows: list[dict[str, Any]], endpoints: dict[str, bool], bar: float) -> dict[str, Any]:
@@ -450,41 +506,47 @@ def summarize_rows(rows: list[dict[str, Any]], endpoints: dict[str, bool], bar: 
         groups.setdefault((r["task"], r["candidate"]), []).append(r)
     table = []
     for (task, cand), rs in sorted(groups.items()):
-        scores = [r["result"]["score"] for r in rs if r["ok"] and r["result"].get("score") is not None]
+        done = [r for r in rs if r["ok"]]
+        scores = [r["result"]["score"] for r in done if r["result"].get("score") is not None]
         per_case: dict[str, list[float]] = {}
-        for r in rs:
-            if r["ok"] and r["result"].get("score") is not None:
+        for r in done:
+            if r["result"].get("score") is not None:
                 per_case.setdefault(r["case"], []).append(r["result"]["score"])
         spread = [statistics.pstdev(v) for v in per_case.values() if len(v) > 1]
-        lat = [r["latency_ms"] for r in rs if r["ok"]]
-        tps = [r["completion_tokens"] / (r["latency_ms"] / 1000) for r in rs
-               if r["ok"] and r["latency_ms"] and r["completion_tokens"]]
+        lat = [r["latency_ms"] for r in done]
+        tps = [r["completion_tokens"] / (r["latency_ms"] / 1000) for r in done
+               if r["latency_ms"] and r["completion_tokens"]]
         fails = sum(1 for r in rs if not r["ok"] or not r["result"].get("format_ok", True))
-        table.append({
+        facts_total = sum(r["result"].get("facts_total", 0) for r in done)
+        t = {
             "task": task, "candidate": cand, "runs": len(rs),
             "score": round(statistics.mean(scores), 3) if scores else None,
             "worst": round(min(scores), 3) if scores else None,
             "spread": round(statistics.mean(spread), 3) if spread else 0.0,
-            "invented": sum(r["result"].get("invented_n", 0) for r in rs if r["ok"]),
+            "facts": (f"{sum(r['result'].get('facts_scored', 0) for r in done)}/{facts_total}"
+                      if facts_total else None),
+            "invented": sum(r["result"].get("invented_n", 0) for r in done),
             "fails": fails,
+            "ungraded": sum(1 for r in done if not _complete(r["result"])),
             "cached": sum(1 for r in rs if r.get("cached")),
-            "unjudged": sum(1 for r in rs if r["ok"] and r["task"] == "summarize"
+            "unjudged": sum(1 for r in done if r["task"] == "summarize"
                             and not r["result"].get("judged")),
             "p50_ms": int(statistics.median(lat)) if lat else None,
             "tok_s": round(statistics.median(tps), 1) if tps else None,
             "metered": endpoints.get(cand, False),
-        })
+        }
+        t["why"] = route_problem(t, bar)
+        table.append(t)
     routing = {}
     for task in sorted({t["task"] for t in table}):
-        good = [t for t in table if t["task"] == task and t["score"] is not None
-                and t["score"] >= bar and t["fails"] == 0 and t["invented"] == 0]
+        good = [t for t in table if t["task"] == task and not t["why"]]
         good.sort(key=lambda t: (t["metered"], t["p50_ms"] or 10**9))
         routing[task] = good[0]["candidate"] if good else None
     return {"bar": bar, "table": table, "routing": routing}
 
 
 def print_summary(summary: dict[str, Any]) -> None:
-    cols = ("task", "candidate", "runs", "score", "worst", "spread", "invented",
+    cols = ("task", "candidate", "runs", "score", "worst", "spread", "facts", "invented",
             "fails", "p50_ms", "tok_s")
     rows = [[("-" if t[c] is None else str(t[c])) for c in cols] for t in summary["table"]]
     widths = [max(len(c), *(len(r[i]) for r in rows)) if rows else len(c) for i, c in enumerate(cols)]
@@ -498,9 +560,15 @@ def print_summary(summary: dict[str, Any]) -> None:
             h.warn(f"{t['candidate']} {t['task']}: {t['unjudged']} run(s) not judged -- "
                    "facts without a match pattern are unscored and made-up claims uncounted")
     print()
-    print(f"routing (score >= {summary['bar']}, no fails, nothing made up; free before metered, then fastest):")
+    print(f"routing (score >= {summary['bar']}, fully graded, no fails, nothing made up; "
+          "free before metered, then fastest):")
     for task, cand in summary["routing"].items():
         print(f"  {task:<10} {cand or 'nothing clears the bar'}")
+    held = [t for t in summary["table"] if t["why"]]
+    if held:
+        print("not routable:")
+        for t in held:
+            print(f"  {t['task']:<10} {t['candidate']}: {t['why']}")
 
 
 # --------------------------------------------------------------------------

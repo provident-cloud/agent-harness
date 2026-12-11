@@ -131,6 +131,12 @@ def load_bench():
     return module
 
 
+def row(task: str, cand: str, latency_ms: int, result: dict, case: str = "c", **extra) -> dict:
+    return {"case": case, "task": task, "candidate": cand, "ok": True, "latency_ms": latency_ms,
+            "completion_tokens": 10, "cached": False, "model_resolved": cand, "result": result,
+            **extra}
+
+
 def units(expect: Callable[[bool, str], None]) -> None:
     b = load_bench()
     cases = {c["id"]: c for c in b.load_cases(CASES)}
@@ -177,6 +183,43 @@ def units(expect: Callable[[bool, str], None]) -> None:
     r = b.score(aliased, json.dumps([{"owner": "Bob B.", "task": "Merge the endpoint",
                                       "due": None}]), None, None, 1)
     expect(r["score"] == 1.0 and r["format_ok"], "extract: aliases and any-of entries match")
+
+    # Finding 2: a run that was not fully graded cannot win routing.
+    summary_case = cases["planning-sync-summary"]
+    thin = "CSV only. 2027-01-15. 2027-01-09. TimeoutError: waiting for selector #pay-button exceeded 30000ms"
+    r = b.score(summary_case, thin, None, None, 1)
+    expect(not r["complete"] and (r["facts_scored"], r["facts_total"]) == (4, 8),
+           "summarize: no judge leaves 4 of 8 facts unscored, run incomplete")
+    s = b.summarize_rows([row("summarize", "thin", 100, r)], {}, 0.8)
+    expect(s["routing"]["summarize"] is None and s["table"][0]["facts"] == "4/8",
+           f"summarize: incomplete run is not routable ({s['routing']})")
+
+    judge = b.Endpoint(name="judge", kind="openai", base_url="http://127.0.0.1:9", model="judge")
+    real_call = b.call
+
+    def judge_says(fn: Callable[[list[str]], object]) -> dict:
+        def fake(_ep, _system, prompt, *_a):  # noqa: ANN001, ANN002
+            ids = [ln.split(":", 1)[0][2:] for ln in prompt.split("must keep:\n", 1)[1]
+                   .split("\n\nReturn", 1)[0].splitlines() if ln.startswith("- ")]
+            return b.Reply(text=json.dumps(fn(ids)), ok=True)
+        b.call = fake
+        try:
+            return b.score(summary_case, thin, judge, None, 1)
+        finally:
+            b.call = real_call
+
+    r = judge_says(lambda ids: {"facts": {i: True for i in ids}, "unsupported": []})
+    expect(r["complete"] and r["score"] == 1.0, "summarize: a valid verdict completes the run")
+    r = judge_says(lambda ids: {"facts": {i: "false" for i in ids}, "unsupported": []})
+    expect(not r["complete"] and "true/false" in r["incomplete_why"],
+           "summarize: judge string 'false' is refused, not counted as kept")
+    r = judge_says(lambda ids: {"facts": {i: True for i in ids[1:]}, "unsupported": []})
+    expect(not r["complete"] and "missing" in r["incomplete_why"],
+           "summarize: judge verdict missing a fact id is refused")
+    r = judge_says(lambda ids: {"facts": {i: True for i in ids}, "unsupported": "none"})
+    expect(not r["complete"], "summarize: judge unsupported must be a list of strings")
+    r = judge_says(lambda ids: ["not", "an", "object"])
+    expect(not r["complete"], "summarize: a non-object judge reply leaves the run incomplete")
 
 
 def units_main() -> int:
@@ -259,6 +302,9 @@ def main() -> int:
                == ["alice-rota", "carol-quarantine", "open-dave", "open-rate-limits"],
                "facts without patterns stay unscored without a judge")
         expect("unscored" in stderr3, "--no-judge warns loudly")
+        expect(rc == 0 and nj["routing"]["summarize"] is None
+               and nj["table"][0]["facts"] == "4/8",
+               "--no-judge: a summary with unscored facts is not routable")
 
     httpd.shutdown()
     rc, out = run_units()
