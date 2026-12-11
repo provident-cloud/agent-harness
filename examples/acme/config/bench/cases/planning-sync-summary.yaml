@@ -8,14 +8,16 @@ facts:
   - id: csv-only
     text: The export endpoint is CSV only for v1 (no Excel).
     match: ['csv only', 'csv[- ]only', 'no excel']
+  # A date alone proves nothing ("Dates discussed: January 15"): the owner,
+  # the action and the date must share one line, in any order.
   - id: bob-api-date
     text: Bob merges the API side of the export endpoint by 2027-01-15.
-    match: ['(2027-01-15|january 15|jan 15)']
+    match: ['(?m)^(?=.*\bbob\b)(?=.*(merg|\bapi\b))(?=.*(2027-01-15|jan(uary)?\.? 15\b)).*']
   - id: carol-quarantine
     text: Carol quarantines the flaky checkout test today.
   - id: carol-root-cause
     text: Carol finds the checkout test root cause by 2027-01-09.
-    match: ['2027-01-09']
+    match: ['(?m)^(?=.*\bcarol\b)(?=.*root cause)(?=.*2027-01-09).*']
   - id: error-verbatim
     text: The error message is kept word for word.
     match: ['TimeoutError: waiting for selector #pay-button exceeded 30000ms']

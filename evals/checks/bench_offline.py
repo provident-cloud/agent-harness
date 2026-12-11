@@ -343,6 +343,15 @@ def _(b, cases):  # noqa: ANN001, ANN202
     return reassigned["score"] == 0.0 and reassigned["invented_n"] == 1 and rota["recall"] == 0.0
 
 
+@unit("extract: a noun that looks like the action is not the action")
+def _(b, cases):  # noqa: ANN001, ANN202
+    draft = b.score(cases["thread-deadline-corrected"], json.dumps(
+        [{"owner": "erin", "task": "Cancel the draft migration plan", "due": "2027-02-10"}]), None, None, 1)
+    merge = b.score(cases["planning-sync-actions"], json.dumps(
+        [{"owner": "bob", "task": "Revert the merge of the export API", "due": "2027-01-15"}]), None, None, 1)
+    return draft["score"] == 0.0 and merge["recall"] == 0.0
+
+
 # Per email thread: the right answer, and a wrong answer that the first scorer
 # (81ee351) passed with 1.0 -- substring owner, any-one pattern, prose around
 # the JSON, a missing due key read as null.
@@ -386,6 +395,16 @@ for _case_id in THREAD_ANSWERS:
 def _(b, cases):  # noqa: ANN001, ANN202
     r = b.score(cases["planning-sync-summary"], THIN, None, None, 1)
     return not r["complete"] and (r["facts_scored"], r["facts_total"]) == (4, 8)
+
+
+@unit("summarize: dates alone do not prove who does what by when")
+def _(b, cases):  # noqa: ANN001, ANN202
+    case = cases["planning-sync-summary"]
+    dates = b.score(case, "Dates discussed: January 15 and 2027-01-09.", None, None, 1)["facts"]
+    lines = b.score(case, "- Bob merges the export API by January 15.\n"
+                          "- carol: root cause of the checkout flake by 2027-01-09.", None, None, 1)["facts"]
+    keys = ("bob-api-date", "carol-root-cause")
+    return not any(dates[k] for k in keys) and all(lines[k] for k in keys)
 
 
 @unit("summarize: an incomplete run is not routable; table shows coverage")

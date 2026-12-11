@@ -1,19 +1,21 @@
 # Each expected item: owner (exact, case-insensitive; add `aliases` for other
 # spellings), due (YYYY-MM-DD or null; the key must be present in the answer),
 # match (every entry must hit the task; an entry that is a list hits if any does).
+# The first entry is the action, anchored at the start of the task (^) so a
+# noun ("the draft", "the merge") cannot stand in for the verb.
 id: planning-sync-actions
 task: extract
 input_file: planning-sync.md
 expected:
   - owner: bob
     due: "2027-01-15"
-    match: ['merge', 'export', 'api']
+    match: ['^\s*merg', 'export', 'api']
   - owner: carol
     due: null
-    match: ['quarantin', 'test|checkout']
+    match: ['^\s*quarantin', 'test|checkout']
   - owner: carol
     due: "2027-01-09"
-    match: ['(find|investigat|identif|determin|diagnos|fix|debug)', 'root cause', 'checkout']
+    match: ['^\s*(find|investigat|identif|determin|diagnos|fix|debug)', 'root cause', 'checkout']
   - owner: alice
     due: null
-    match: ['(send|shar|circulat|distribut|email)', 'rota']
+    match: ['^\s*(send|shar|circulat|distribut|email)', 'rota']

@@ -86,7 +86,10 @@ the bench sends the exact prompt and token budget that tool sends, `max_words`
 included), `facts` (what a good summary
 must keep), `forbid` (regexes that mean something was made up).
 
-- A fact with `match` regexes is checked by script first. If none match and a
+- A fact with `match` regexes is checked by script first. A pattern must prove
+  the whole fact: a date alone does not show who does what. Put owner, action
+  and date in one pattern (the acme case uses lookaheads on one line), or give
+  the fact no `match` and let the judge decide. If none match and a
   judge is set, the judge decides, since the fact may be there in other words.
 - A fact with no `match` needs the judge. Without one it is reported unscored,
   never passed, and the run is not fully graded.
@@ -123,7 +126,9 @@ as found only if all three agree:
 - `match`: every regex must hit the task text. An entry that is itself a list
   hits if any regex in it does: `match: [merge, [api, endpoint]]`. Name the
   action as well as its object, so "delete the runbook" is not credited for
-  "update the runbook": `match: ['(updat|revis)', runbook]`.
+  "update the runbook". Anchor the action at the start of the task, since the
+  prompt asks for an imperative and a noun can look like a verb ("the draft
+  plan"): `match: ['^\s*(updat|revis)', runbook]`.
 
 **classify**: `fields` (name and allowed values) and `expected` labels. The
 score is the share of fields you agree on. Values compare as JSON values, type
