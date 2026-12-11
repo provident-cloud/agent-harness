@@ -717,6 +717,41 @@ def _(b, cases):  # noqa: ANN001, ANN202
     return where == "other machine" and "192.168.1.20" in detail
 
 
+@unit("params may not reroute a request (model, api_base, base_url, fallbacks)")
+def _(b, cases):  # noqa: ANN001, ANN202
+    refused = 0
+    for key in ("model", "api_base", "base_url", "fallbacks"):
+        try:
+            b.Endpoint.parse({"name": "local-fast", "params": {key: "local-big-remote"}}, "t")
+        except b.h.HarnessError:
+            refused += 1
+    return refused == 4
+
+
+@unit("a direct entry aimed at the harness proxy is labeled as the alias it names")
+def _(b, cases):  # noqa: ANN001, ANN202
+    cfg = _tier_cfg(b, "64gb")
+    proxied = b.Endpoint.parse({"name": "d", "base_url": "http://localhost:4000/v1",
+                                "model": "local-big-remote"}, "t")
+    where, detail = b.destination(proxied, cfg, overrides={})
+    other = b.Endpoint.parse({"name": "o", "base_url": "http://127.0.0.1:11434/v1", "model": "m"}, "t")
+    return where == "hosted" and "harness proxy" in detail and b.destination(other, cfg, overrides={})[0] == "local"
+
+
+@unit("an upstream read from the proxy's environment is never labeled local")
+def _(b, cases):  # noqa: ANN001, ANN202
+    remote = b.Endpoint.parse("local-big-remote", "t")
+    saved = os.environ.get("OSS_API_BASE")
+    try:
+        os.environ["OSS_API_BASE"] = "http://127.0.0.1:8000/v1"
+        where, detail = b.destination(remote, _tier_cfg(b, "128gb"), overrides={})
+    finally:
+        os.environ.pop("OSS_API_BASE", None)
+        if saved is not None:
+            os.environ["OSS_API_BASE"] = saved
+    return where == "unknown" and "unverified" in detail
+
+
 @unit("an override that points a rung at another machine is labeled from its api_base")
 def _(b, cases):  # noqa: ANN001, ANN202
     fast = b.Endpoint.parse("local-fast", "t")

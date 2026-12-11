@@ -40,8 +40,11 @@ destination: `local`, `other machine` (a private address, such as a tailnet
 server) or `hosted`. For an alias it reads the proxy address and every rung's
 upstream (`api_base`, after `config/tier-overrides.yaml`) and reports the
 farthest. A proxy on a non-loopback address counts as `other machine`, since
-the bench cannot prove it is this one. A run also warns for each endpoint that
-is not `local`.
+the bench cannot prove it is this one. A direct `openai` entry whose
+`base_url` is the harness proxy is labeled as the alias it names. A rung whose
+`api_base` is `os.environ/VAR` is never `local`: the proxy reads `VAR` from its
+own environment, which the bench cannot see, so the label says `unverified`. A
+run also warns for each endpoint that is not `local`.
 
 ## Candidates
 
@@ -54,7 +57,8 @@ Three kinds, set in `config/bench.yaml`:
 | `anthropic` | the Anthropic Messages API | the ceiling to compare against, and the judge |
 
 `params` is merged into the request (`reasoning_effort`, `max_tokens`,
-`temperature`). `metered: true` puts a candidate behind every free one in the
+`temperature`). It may not set `model`, `api_base`, `base_url` or `fallbacks`:
+those choose where the request goes, so they belong in the entry itself. `metered: true` puts a candidate behind every free one in the
 routing order; `anthropic` is metered by default.
 
 Concrete model names live only in `config/bench.yaml`. When a candidate wins, pin

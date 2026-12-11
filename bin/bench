@@ -87,6 +87,11 @@ JUDGE_SYSTEM = (
 # --------------------------------------------------------------------------
 
 
+# Request keys that choose where a request goes (the proxy honors fallbacks
+# per request). They belong in the entry itself, where destination() sees them.
+ROUTING_PARAMS = {"model", "api_base", "base_url", "fallbacks"}
+
+
 @dataclass
 class Endpoint:
     name: str
@@ -115,6 +120,10 @@ class Endpoint:
             metered=bool(raw.get("metered", kind == "anthropic")),
             params=dict(raw.get("params") or {}),
         )
+        routing = sorted(ROUTING_PARAMS & set(ep.params))
+        if routing:
+            # They would send the request somewhere other than what --list shows.
+            raise h.HarnessError(f"{where} {ep.name}: params may not set {', '.join(routing)}")
         if kind == "alias" and ep.model and ep.model != ep.name:
             raise h.HarnessError(f"{where} {ep.name}: an alias entry takes no model")
         if kind == "openai" and not (ep.base_url and ep.model):
@@ -153,9 +162,14 @@ def _upstream_where(params: dict[str, Any]) -> tuple[str, str]:
     model = str(params.get("model") or "?")
     base = str(params.get("api_base") or "")
     if base.startswith("os.environ/"):
+        # The proxy reads VAR from its own environment, which the bench cannot
+        # see. Never call that local: unset here is hosted (what the stock
+        # profiles put there), and a value here is at best unverified.
         var = base.split("/", 1)[1]
         url = os.environ.get(var, "")
-        return (_where(url), f"{model} at {url}") if url else ("hosted", f"{model} at ${var} (unset here)")
+        if not url:
+            return "hosted", f"{model} at ${var} (unset here; unverified)"
+        return _farthest(_where(url), "unknown"), f"{model} at ${var}={url} here (unverified)"
     if base:
         return _where(base), f"{model} at {base}"
     if model.startswith(("ollama/", "ollama_chat/")):
@@ -186,6 +200,14 @@ def _ladder(alias: str, cfg: h.Config, overrides: dict[str, Any] | None) -> list
     return [(r, entries[r]) for r in rungs if r in entries]
 
 
+def _same_server(a: str, b: str) -> bool:
+    def key(url: str) -> tuple[str, int | None]:
+        u = urlparse(url)
+        host = "loopback" if (u.hostname or "") in h.LOOPBACK_HOSTS else (u.hostname or "")
+        return host, u.port or {"http": 80, "https": 443}.get(u.scheme)
+    return key(a) == key(b)
+
+
 def destination(ep: Endpoint, cfg: h.Config,
                 overrides: dict[str, Any] | None = None) -> tuple[str, str]:
     """(where, detail): where case text sent to this endpoint can end up.
@@ -194,6 +216,10 @@ def destination(ep: Endpoint, cfg: h.Config,
     proxy that is not on loopback), hosted, or unknown. For an alias it is the
     farthest of the proxy address and every rung of its fallback ladder.
     """
+    if ep.kind == "openai" and _same_server(ep.base_url, cfg.base_url):
+        # A direct entry aimed at the harness proxy is an alias in disguise.
+        where, detail = destination(Endpoint(name=ep.model), cfg, overrides)
+        return where, f"direct to the harness proxy as {ep.model}: {detail}"
     if ep.kind != "alias":
         url = ep.base_url or ("https://api.anthropic.com" if ep.kind == "anthropic" else "")
         return _where(url), url
