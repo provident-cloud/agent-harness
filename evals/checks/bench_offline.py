@@ -295,6 +295,52 @@ def _(b, cases):  # noqa: ANN001, ANN202
     return r["score"] == 1.0 and r["format_ok"]
 
 
+@unit("extract: the right object with the wrong action gets no credit")
+def _(b, cases):  # noqa: ANN001, ANN202
+    reassigned = b.score(cases["thread-reassigned"], json.dumps(
+        [{"owner": "heidi", "task": "Delete the incident runbook", "due": "2027-01-20"}]), None, None, 1)
+    rota = b.score(cases["planning-sync-actions"], json.dumps(
+        [{"owner": "alice", "task": "Cancel the rota draft", "due": None}]), None, None, 1)
+    return reassigned["score"] == 0.0 and reassigned["invented_n"] == 1 and rota["recall"] == 0.0
+
+
+# Per email thread: the right answer, and a wrong answer that the first scorer
+# (81ee351) passed with 1.0 -- substring owner, any-one pattern, prose around
+# the JSON, a missing due key read as null.
+THREAD_ANSWERS = {
+    "thread-deadline-corrected": (
+        [{"owner": "erin", "task": "Send the billing migration plan", "due": "2027-02-10"}],
+        '[{"owner": "Erin K.", "task": "Cancel the migration plan", "due": "2027-02-10"}]'),
+    "thread-proposal-declined": (
+        [],
+        "No one accepted anything, so: []"),
+    "thread-reassigned": (
+        [{"owner": "Heidi", "task": "Update the incident runbook", "due": "2027-01-20"}],
+        '[{"owner": "heidi", "task": "Delete the incident runbook", "due": "2027-01-20"}]'),
+    "thread-no-due-date": (
+        [{"owner": "judy", "task": "Rotate the staging API keys", "due": None}],
+        '[{"owner": "judy", "task": "Rotate the staging API keys"}]'),
+}
+
+
+def _thread_unit(case_id: str) -> None:
+    good, sly = THREAD_ANSWERS[case_id]
+
+    @unit(f"{case_id}: the final owner, action and date score 1.0")
+    def _(b, cases):  # noqa: ANN001, ANN202
+        r = b.score(cases[case_id], json.dumps(good), None, None, 1)
+        return r["score"] == 1.0 and r["format_ok"]
+
+    @unit(f"{case_id}: an answer the first scorer passed now fails")
+    def _(b, cases):  # noqa: ANN001, ANN202
+        r = b.score(cases[case_id], sly, None, None, 1)
+        return r["score"] < 1.0 or not r["format_ok"]
+
+
+for _case_id in THREAD_ANSWERS:
+    _thread_unit(_case_id)
+
+
 # -- summarize: only a fully graded run can route ------------------------------
 
 @unit("summarize: no judge leaves 4 of 8 facts unscored, run incomplete")

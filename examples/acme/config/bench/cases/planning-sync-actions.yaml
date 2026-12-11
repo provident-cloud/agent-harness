@@ -10,10 +10,10 @@ expected:
     match: ['merge', 'export', 'api']
   - owner: carol
     due: null
-    match: ['quarantin']
+    match: ['quarantin', 'test|checkout']
   - owner: carol
     due: "2027-01-09"
-    match: ['root cause', 'checkout']
+    match: ['(find|investigat|identif|determin|diagnos|fix|debug)', 'root cause', 'checkout']
   - owner: alice
     due: null
-    match: ['rota']
+    match: ['(send|shar|circulat|distribut|email)', 'rota']

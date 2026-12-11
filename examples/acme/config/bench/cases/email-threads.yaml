@@ -1,5 +1,7 @@
 # Email threads where the right action item is the one the thread ends on, not
 # the first one proposed. Labels: final owner, action (match), due date.
+# Each match names the action and its object, so "delete the runbook" is not
+# credited for "update the runbook".
 cases:
   # (a) The deadline is corrected in the last reply. Final: erin, 2027-02-10.
   - id: thread-deadline-corrected
@@ -7,7 +9,7 @@ cases:
     expected:
       - owner: erin
         due: "2027-02-10"
-        match: ['migration', 'plan']
+        match: ['(send|writ|draft|prepar|finish|deliver|complet)', 'migration plan|plan']
     input: |
       Subject: Billing migration plan
 
@@ -32,7 +34,7 @@ cases:
     expected:
       - owner: heidi
         due: "2027-01-20"
-        match: ['runbook']
+        match: ['(updat|revis|edit|rewrit|refresh)', 'runbook']
     input: |
       Subject: Incident runbook update
 
@@ -46,7 +48,7 @@ cases:
     expected:
       - owner: judy
         due: null
-        match: ['rotat', 'key']
+        match: ['rotat', 'key']   # action, object
     input: |
       Subject: Staging API keys
 

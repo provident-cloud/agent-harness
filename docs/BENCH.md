@@ -105,7 +105,9 @@ invented. An item counts as found only if all three agree:
 - `due`: `YYYY-MM-DD` or null, equal to the answer's. An answer item with no
   `due` key is a format failure and never matches `due: null`.
 - `match`: every regex must hit the task text. An entry that is itself a list
-  hits if any regex in it does: `match: [merge, [api, endpoint]]`.
+  hits if any regex in it does: `match: [merge, [api, endpoint]]`. Name the
+  action as well as its object, so "delete the runbook" is not credited for
+  "update the runbook": `match: ['(updat|revis)', runbook]`.
 
 **classify**: `fields` (name and allowed values) and `expected` labels. The
 score is the share of fields you agree on.
