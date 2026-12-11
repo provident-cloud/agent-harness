@@ -1,0 +1,59 @@
+# bin/bench config for the fictional acme workspace. A real one lives in your
+# gitignored config/bench.yaml. See docs/BENCH.md.
+#
+# Local only as shipped, on every stock tier, with the proxy on loopback (the
+# default): local-fast is an Ollama model on this machine on 32gb, 64gb and
+# 128gb, with no fallback. Each commented-out entry below can send case text
+# (transcripts, issues) somewhere else; uncomment one only if that is fine for
+# your material. `bin/bench --list` prints where every candidate and the judge
+# send it, from your tier and config/tier-overrides.yaml.
+
+# What a candidate must score to be routed to (0-1).
+bar: 0.8
+
+# Cases: one YAML file per case (or a `cases:` list), relative to the harness root.
+cases: examples/acme/config/bench/cases
+
+candidates:
+  # Harness aliases, through the LiteLLM proxy.
+  - local-fast
+
+  # Opt-in, can leave the machine: local-big is hosted on the stock 32gb tier,
+  # and on 64gb and 128gb it falls back to the hosted local-big-remote when the
+  # local model fails.
+  # - local-big
+
+  # A model on this machine's Ollama, called directly: no proxy, no fallback.
+  # Local on every tier. Use a tag from `ollama list`.
+  # - name: ollama-direct
+  #   base_url: http://127.0.0.1:11434/v1
+  #   model: <tag>
+
+  # Opt-in, sends case text to another machine: any OpenAI-compatible
+  # endpoint, called directly -- here a shared Ollama server on the tailnet.
+  # Concrete model tags belong in this file only.
+  # - name: oss-120b-low
+  #   base_url: http://<server-ip>:11434/v1
+  #   model: gpt-oss:120b
+  #   params: {reasoning_effort: low, max_tokens: 4000}
+  # - name: moe-35b
+  #   base_url: http://<server-ip>:11434/v1
+  #   model: <tag-on-server>
+
+  # Opt-in, hosted: a frontier model as the ceiling to compare against.
+  # metered: true keeps it last in the routing order.
+  # - name: frontier
+  #   kind: anthropic
+  #   model: <frontier-model-id>
+  #   api_key_env: ANTHROPIC_API_KEY
+
+# Opt-in, hosted. The judge grades what a script cannot: whether a fact
+# survived in other words, and what a summary made up. It receives the source
+# text, each candidate's output and the facts, whichever candidates you pick.
+# Use a model stronger than every candidate. Without a judge, a summarize case
+# routes only if every fact has a `match` pattern.
+# judge:
+#   name: judge
+#   kind: anthropic
+#   model: <frontier-model-id>
+#   api_key_env: ANTHROPIC_API_KEY

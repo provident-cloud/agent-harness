@@ -1,0 +1,30 @@
+# Several cases in one file. Label 30-50 of your own issues the way you would
+# triage them; the model is scored on agreeing with you.
+cases:
+  - id: triage-checkout-flake
+    task: classify
+    fields: &fields
+      type: [bug, feature, chore, question]
+      priority: [p1, p2, p3]
+      team: [api, web, platform]
+    expected: {type: bug, priority: p2, team: web}
+    input: |
+      Checkout e2e test fails about 1 in 5 runs on main with
+      "TimeoutError: waiting for selector #pay-button exceeded 30000ms".
+      Blocks merges when it hits. No customer impact.
+
+  - id: triage-export-xlsx
+    task: classify
+    fields: *fields
+    expected: {type: feature, priority: p3, team: api}
+    input: |
+      Customer asked if exports can come as .xlsx instead of CSV.
+      Nice to have, nobody is blocked.
+
+  - id: triage-api-500s
+    task: classify
+    fields: *fields
+    expected: {type: bug, priority: p1, team: api}
+    input: |
+      /v1/orders returns 500 for every request since the 14:02 deploy.
+      Customers cannot place orders. Error: "pq: relation \"orders_v2\" does not exist".

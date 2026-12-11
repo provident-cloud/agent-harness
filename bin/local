@@ -208,6 +208,11 @@ def summarize_instructions(focus: str | None, max_words: int | None) -> str:
     return ("\n\n".join(parts) + "\n\n") if parts else ""
 
 
+def summarize_budget(max_words: int | None) -> int:
+    """max_tokens for a summarize call. bin/bench sends the same, so it measures this call."""
+    return max(512, (max_words * 2 + 256) if max_words else 1500)
+
+
 def cmd_summarize(args: argparse.Namespace) -> int:
     cfg = h.load_config(required=False)
     model = validate_alias(args.model, cfg, "local-big")
@@ -218,7 +223,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
     require_proxy(cfg)
     chunks = list(h.chunk_text(text))
     tail = summarize_instructions(args.focus, args.max_words)
-    budget = max(512, (args.max_words * 2 + 256) if args.max_words else 1500)
+    budget = summarize_budget(args.max_words)
 
     if len(chunks) == 1:
         h.step(f"summarizing {len(text):,} chars with {model}")
