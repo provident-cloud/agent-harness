@@ -82,7 +82,8 @@ One YAML file per case, or several under `cases:`. Input inline (`input:`) or
 from a file next to it (`input_file:`).
 
 **summarize**: `focus` (the same `--focus` text you give `bin/local summarize`;
-the bench sends the exact prompt that tool sends), `facts` (what a good summary
+the bench sends the exact prompt and token budget that tool sends, `max_words`
+included), `facts` (what a good summary
 must keep), `forbid` (regexes that mean something was made up).
 
 - A fact with `match` regexes is checked by script first. If none match and a

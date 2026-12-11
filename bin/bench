@@ -41,7 +41,7 @@ DEFAULT_CONFIG = "bench.yaml"          # under config/
 DEFAULT_CASES = "bench/cases"          # under config/
 DEFAULT_BAR = 0.8
 DEFAULT_TIMEOUT = 600.0
-MAX_TOKENS = {"summarize": 1500, "extract": 1500, "classify": 400}
+MAX_TOKENS = {"extract": 1500, "classify": 400}   # summarize: LOCAL.summarize_budget
 JUDGE_SOURCE_LIMIT = 60_000            # longest source the judge is sent; never cut
 
 
@@ -330,7 +330,7 @@ def build_prompt(case: dict[str, Any]) -> tuple[str, str, int]:
         tail = LOCAL.summarize_instructions(case.get("focus"), case.get("max_words"))
         return (LOCAL.SUMMARIZE_SYSTEM,
                 f"{tail}Summarize the material below.\n\n---\n{text}\n---",
-                MAX_TOKENS["summarize"])
+                LOCAL.summarize_budget(case.get("max_words")))
     if task == "extract":
         return EXTRACT_SYSTEM, f"Extract the action items.\n\n---\n{text}\n---", MAX_TOKENS["extract"]
     fields = case.get("fields") or {}

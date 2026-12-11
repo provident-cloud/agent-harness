@@ -480,6 +480,13 @@ def _(b, cases):  # noqa: ANN001, ANN202
     return n == 2 and bad == ["ship today", "ship it now"] and good_n == 1 and not good_bad
 
 
+@unit("summarize: the bench sends bin/local summarize's token budget for max_words")
+def _(b, cases):  # noqa: ANN001, ANN202
+    case = cases["planning-sync-summary"]
+    budgets = [b.build_prompt({**case, "max_words": w})[2] for w in (None, 100, 1000)]
+    return budgets == [b.LOCAL.summarize_budget(w) for w in (None, 100, 1000)] and budgets[1] == 512
+
+
 # -- summarize: the judge never sees a cut source; long cases are labeled ------
 
 LONG_TAIL = "\nalice: Correction -- bob's API merge moves to 2027-01-29."
