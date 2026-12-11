@@ -262,20 +262,29 @@ def check_quotes(output: str, source: str) -> tuple[int, list[str]]:
     return len(spans), bad
 
 
-def parse_json(text: str, want: type) -> Any:
-    body = LOCAL.strip_fences(text).strip() if hasattr(LOCAL, "strip_fences") else text.strip()
+def parse_json(text: str, want: type) -> tuple[Any, bool]:
+    """(value, strict). strict: the whole answer is the JSON value, alone.
+
+    One code fence around the whole answer is allowed, since the harness's own
+    consumers strip it (bin/local strip_fences). Prose around the value is not:
+    a JSON consumer would reject it. A value embedded in prose is still
+    recovered, so accuracy can be reported, but strict is False.
+    """
+    body = LOCAL.strip_fences(text).strip()
     try:
         value = json.loads(body)
+        return (value, True) if isinstance(value, want) else (None, False)
     except json.JSONDecodeError:
-        opener, closer = ("[", "]") if want is list else ("{", "}")
-        start, end = body.find(opener), body.rfind(closer)
-        if start < 0 or end <= start:
-            return None
-        try:
-            value = json.loads(body[start:end + 1])
-        except json.JSONDecodeError:
-            return None
-    return value if isinstance(value, want) else None
+        pass
+    opener, closer = ("[", "]") if want is list else ("{", "}")
+    start, end = body.find(opener), body.rfind(closer)
+    if start < 0 or end <= start:
+        return None, False
+    try:
+        value = json.loads(body[start:end + 1])
+    except json.JSONDecodeError:
+        return None, False
+    return (value if isinstance(value, want) else None), False
 
 
 def _matches(patterns: Any, text: str) -> bool:
@@ -298,7 +307,7 @@ def judge_summary(judge: Endpoint | None, case: dict[str, Any], output: str,
         "(wrong owner, wrong date, invented decision, invented number). Do not list omissions."
     )
     reply = call(judge, JUDGE_SYSTEM, prompt, 1500, cfg, timeout)
-    verdict = parse_json(reply.text, dict) if reply.ok else None
+    verdict = parse_json(reply.text, dict)[0] if reply.ok else None
     if verdict is None:
         return {"ok": False, "why": reply.error or "judge answer was not JSON"}
     return {"ok": True, "facts": verdict.get("facts") or {},
@@ -339,7 +348,7 @@ def score(case: dict[str, Any], output: str, judge: Endpoint | None,
             "judge_note": "" if verdict["ok"] else verdict.get("why", ""),
         }
     if task == "extract":
-        items = parse_json(output, list)
+        items, strict = parse_json(output, list)
         if items is None or not all(isinstance(i, dict) for i in items):
             return {"score": 0.0, "format_ok": False, "invented_n": 0}
         expected = case.get("expected") or []
@@ -360,16 +369,26 @@ def score(case: dict[str, Any], output: str, judge: Endpoint | None,
         precision = matched / len(items) if items else (1.0 if not expected else 0.0)
         f1 = 0.0 if recall + precision == 0 else 2 * recall * precision / (recall + precision)
         extra = [items[i] for i in range(len(items)) if i not in used]
-        return {"score": f1, "recall": recall, "precision": precision, "format_ok": True,
+        return {"score": f1, "recall": recall, "precision": precision, "format_ok": strict,
                 "invented": extra, "invented_n": len(extra)}
-    # classify
+    # classify. format_ok: the whole answer is one JSON object with exactly the
+    # requested fields, each set to an allowed value. Labels are still scored
+    # from an object recovered out of prose, but that run fails for routing.
     fields = case.get("fields") or {}
-    got = parse_json(output, dict)
-    if got is None or any(str(got.get(k)) not in [str(x) for x in v] for k, v in fields.items()):
-        return {"score": 0.0, "format_ok": False, "invented_n": 0, "got": got}
+    got, strict = parse_json(output, dict)
+    if got is None:
+        return {"score": 0.0, "format_ok": False, "format_errors": ["no JSON object"],
+                "invented_n": 0, "got": None}
+    errors = [] if strict else ["not a bare JSON object (prose or extra text around it)"]
+    if set(got) != set(fields):
+        extra, missing = sorted(set(got) - set(fields)), sorted(set(fields) - set(got))
+        errors.append(f"fields: extra {extra}, missing {missing}")
+    errors += [f"{k}: {got.get(k)!r} is not allowed" for k, v in fields.items()
+               if k in got and str(got.get(k)) not in [str(x) for x in v]]
     expected = case.get("expected") or {}
     right = [k for k in expected if str(got.get(k)) == str(expected[k])]
-    return {"score": len(right) / len(expected) if expected else None, "format_ok": True,
+    return {"score": len(right) / len(expected) if expected else None,
+            "format_ok": not errors, "format_errors": errors, "got": got,
             "wrong": {k: got.get(k) for k in expected if k not in right}, "invented_n": 0}
 
 

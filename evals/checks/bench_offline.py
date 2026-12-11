@@ -13,6 +13,9 @@ Expect: every task routes to good; bad shows made-up claims, a bad quote and
 format failures; empty fails every run; --no-judge leaves the pattern-less facts
 unscored; --report reprints the same summary from the results file.
 
+Then `--units` (run under uv with pyyaml) loads bin/bench as a module and pins
+the scorer and router on scenarios a review found passing when they must not.
+
 Target tree: $HARNESS_EVAL_TARGET (bin/eval sets it), else the cwd.
 Exit 0 pass, 1 fail, 77 when uv is unavailable.
 """
@@ -25,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -112,6 +116,58 @@ def run(args: list[str], config: Path, out: Path) -> tuple[int, str, str]:
     return p.returncode, p.stdout, p.stderr
 
 
+# --------------------------------------------------------------------------
+# Units: the scorer and router in-process, one scenario per review finding.
+# --------------------------------------------------------------------------
+
+
+def load_bench():
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("bench", str(TARGET / "bin/bench"))
+    spec = importlib.util.spec_from_loader("bench", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def units(expect: Callable[[bool, str], None]) -> None:
+    b = load_bench()
+    cases = {c["id"]: c for c in b.load_cases(CASES)}
+    flake = cases["triage-checkout-flake"]
+
+    # Finding 6: format_ok means a JSON consumer would accept the whole answer.
+    r = b.score(flake, 'Sure! {"type":"bug","priority":"p2","team":"web"} Hope that helps.',
+                None, None, 1)
+    expect(not r["format_ok"] and r["score"] == 1.0,
+           "classify: prose around the object fails format, labels still scored")
+    r = b.score(flake, '{"type":"bug","priority":"p2","team":"web","confidence":"high"}',
+                None, None, 1)
+    expect(not r["format_ok"], "classify: an extra unrequested key fails format")
+    r = b.score(flake, '{"type":"bug","priority":"p2"}', None, None, 1)
+    expect(not r["format_ok"], "classify: a missing field fails format")
+    r = b.score(flake, '```json\n{"type":"bug","priority":"p2","team":"web"}\n```', None, None, 1)
+    expect(r["format_ok"] and r["score"] == 1.0, "classify: one fence around the whole answer is fine")
+    r = b.score(cases["planning-sync-actions"], 'Here you go: [] done', None, None, 1)
+    expect(not r["format_ok"], "extract: prose around the array fails format")
+
+
+def units_main() -> int:
+    failures: list[str] = []
+    units(lambda cond, what: None if cond else failures.append(what))
+    for f in failures:
+        print(f"FAIL {f}")
+    return 1 if failures else 0
+
+
+def run_units() -> tuple[int, str]:
+    cmd = ["uv", "run", "--quiet", "--with", "pyyaml", "python", "-I", __file__, "--units"]
+    env = {**os.environ, "HARNESS_NO_USAGE_LOG": "1", "NO_COLOR": "1",
+           "HARNESS_EVAL_TARGET": str(TARGET)}
+    p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300)
+    return p.returncode, (p.stdout + p.stderr)[-4000:]
+
+
 def main() -> int:
     if not shutil.which("uv"):
         print("skip: uv not installed")
@@ -178,6 +234,9 @@ def main() -> int:
         expect("unscored" in stderr3, "--no-judge warns loudly")
 
     httpd.shutdown()
+    rc, out = run_units()
+    if rc != 0:
+        failures.append(f"units exited {rc}:\n{out}")
     if failures:
         for f in failures:
             print(f"FAIL {f}")
@@ -187,4 +246,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(units_main() if "--units" in sys.argv[1:] else main())

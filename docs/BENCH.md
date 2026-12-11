@@ -67,9 +67,16 @@ must keep), `forbid` (regexes that mean something was made up).
 `match` regexes for the task. Output must be a JSON array. Scored as F1. Extra
 items count as invented, and broken JSON as a failure.
 
-**classify**: `fields` (name and allowed values) and `expected` labels. Output
-must be one JSON object with allowed values only. The score is the share of
-fields you agree on.
+**classify**: `fields` (name and allowed values) and `expected` labels. The
+score is the share of fields you agree on.
+
+**Strict format (extract and classify).** A run passes the format check only if
+the whole answer is the JSON value and nothing else: exactly the requested
+fields, allowed values only. One code fence around the whole answer is
+accepted, because the harness's own consumers strip it. Prose around the JSON,
+or an extra key, is a format failure. The bench still recovers JSON from inside
+prose and scores it, so you can see the accuracy, but that run counts under
+`fails` and blocks routing.
 
 Write the answers before you run anything. A case is only useful if you would
 have marked the output the same way by hand.
