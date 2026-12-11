@@ -96,8 +96,9 @@ must keep), `forbid` (regexes that mean something was made up).
   The case is reported not fully graded, so it cannot route.
 - The bench sends one call. `bin/local summarize` splits input over 6,000
   characters into chunks and map-reduces them. A longer case is labeled `raw
-  single call` in its result row and the report warns: its score is for the
-  model on raw long context, not for the production path.
+  single call` in its result row. Its score is for the model on raw long
+  context, not for the production path, so it shows only under `raw_score`
+  and is kept out of routing. A candidate with only such cases cannot route.
 
 **extract**: `expected` action items. Output must be a JSON array of objects
 with exactly `owner`, `task` and `due`. Scored as F1. Extra items count as
@@ -146,6 +147,7 @@ have marked the output the same way by hand.
 | fails | errors, empty answers, broken output format |
 | cached, fallback | runs replayed from the proxy cache; runs a fallback rung answered |
 | p50_ms, tok_s | median latency and generation speed, live answers only |
+| raw_score | the same score for raw long-context summarize cases; not used for routing |
 
 Routing picks, per task, the free-before-metered, then fastest, candidate with
 `score >= bar`, no fails, nothing invented, and every run fully graded (all

@@ -449,6 +449,27 @@ def _(b, cases):  # noqa: ANN001, ANN202
     return r["prod_chunks"] == 1 and r["context"] == "single call"
 
 
+@unit("summarize: a fully graded raw long-context run is reported, not routed")
+def _(b, cases):  # noqa: ANN001, ANN202
+    long_case = {**cases["planning-sync-summary"],
+                 "input": cases["planning-sync-summary"]["input"] + "\n" + "x" * 6006}
+    r = judge_says(b, long_case, verdict(lambda ids: {i: True for i in ids}))
+    routing, t = routed(b, [row("summarize", "long", 100, r, prod_chunks=r["prod_chunks"])], 0.5)
+    t = t["long"]
+    return (r["complete"] and r["prod_chunks"] > 1 and routing["summarize"] is None
+            and t["raw_score"] == 1.0 and t["raw_context"] == 1 and "raw long-context" in t["why"])
+
+
+@unit("summarize: raw long-context runs do not change a mixed candidate's score")
+def _(b, cases):  # noqa: ANN001, ANN202
+    raw = {**HALF, "prod_chunks": 3}
+    routing, t = routed(b, [row("summarize", "m", 100, FULL, case="short"),
+                            row("summarize", "m", 900, raw, case="long", prod_chunks=3)])
+    t = t["m"]
+    return (routing["summarize"] == "m" and t["score"] == 1.0 and t["raw_score"] == 0.5
+            and t["p50_ms"] == 100 and t["cases"] == "1/1")
+
+
 # -- routing: a cache replay or a fallback rung never wins under the alias -----
 
 def _direct():  # noqa: ANN202
