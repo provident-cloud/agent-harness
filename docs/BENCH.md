@@ -63,9 +63,16 @@ must keep), `forbid` (regexes that mean something was made up).
 - The judge also lists every claim the source does not support. Those, forbidden
   matches and bad quotes add up to `invented`.
 
-**extract**: `expected` action items: `owner`, `due` (`YYYY-MM-DD` or null) and
-`match` regexes for the task. Output must be a JSON array. Scored as F1. Extra
-items count as invented, and broken JSON as a failure.
+**extract**: `expected` action items. Output must be a JSON array of objects
+with exactly `owner`, `task` and `due`. Scored as F1. Extra items count as
+invented. An item counts as found only if all three agree:
+
+- `owner`: equal after case and space folding. `bob` does not match `Bobette`.
+  List other spellings under `aliases`.
+- `due`: `YYYY-MM-DD` or null, equal to the answer's. An answer item with no
+  `due` key is a format failure and never matches `due: null`.
+- `match`: every regex must hit the task text. An entry that is itself a list
+  hits if any regex in it does: `match: [merge, [api, endpoint]]`.
 
 **classify**: `fields` (name and allowed values) and `expected` labels. The
 score is the share of fields you agree on.

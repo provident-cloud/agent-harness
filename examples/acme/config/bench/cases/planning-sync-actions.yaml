@@ -1,10 +1,13 @@
+# Each expected item: owner (exact, case-insensitive; add `aliases` for other
+# spellings), due (YYYY-MM-DD or null; the key must be present in the answer),
+# match (every entry must hit the task; an entry that is a list hits if any does).
 id: planning-sync-actions
 task: extract
 input_file: planning-sync.md
 expected:
   - owner: bob
     due: "2027-01-15"
-    match: ['export', 'api']
+    match: ['merge', 'export', 'api']
   - owner: carol
     due: null
     match: ['quarantin']

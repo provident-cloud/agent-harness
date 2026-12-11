@@ -220,6 +220,10 @@ def load_cases(directory: Path) -> list[dict[str, Any]]:
                 case["input"] = src.read_text(errors="replace")
             if not str(case.get("input") or "").strip():
                 raise h.HarnessError(f"{case['id']}: input is empty")
+            if case["task"] == "extract":
+                for want in case.get("expected") or []:
+                    if not isinstance(want, dict) or not want.get("owner") or not want.get("match"):
+                        raise h.HarnessError(f"{case['id']}: each expected item needs owner and match")
             case["_file"] = path.name
             cases.append(case)
     return cases
@@ -288,8 +292,52 @@ def parse_json(text: str, want: type) -> tuple[Any, bool]:
 
 
 def _matches(patterns: Any, text: str) -> bool:
+    """Summary facts: any one pattern is enough."""
     pats = [patterns] if isinstance(patterns, str) else list(patterns or [])
     return any(re.search(p, text, re.IGNORECASE) for p in pats)
+
+
+def _matches_all(patterns: Any, text: str) -> bool:
+    """Action items: every entry must hit. An entry that is a list hits if any of it does."""
+    pats = [patterns] if isinstance(patterns, str) else list(patterns or [])
+    return bool(pats) and all(_matches(p, text) for p in pats)
+
+
+ITEM_KEYS = {"owner", "task", "due"}
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def item_problems(item: Any) -> list[str]:
+    """Why an action item is not the exact shape the prompt asks for."""
+    if not isinstance(item, dict):
+        return ["not an object"]
+    errors = []
+    if set(item) != ITEM_KEYS:
+        errors.append(f"keys {sorted(item)} (want exactly owner, task, due)")
+    for key in ("owner", "task"):
+        if key in item and not (isinstance(item[key], str) and item[key].strip()):
+            errors.append(f"{key} must be a non-empty string")
+    due = item.get("due")
+    if "due" in item and due is not None and not (isinstance(due, str) and _DATE_RE.fullmatch(due)):
+        errors.append(f"due {due!r} is not YYYY-MM-DD or null")
+    return errors
+
+
+def _owner_names(want: dict[str, Any]) -> set[str]:
+    names = [want.get("owner", "")] + list(want.get("aliases") or [])
+    return {_norm(str(n)) for n in names if str(n).strip()}
+
+
+def _due_text(value: Any) -> str | None:
+    # YAML reads an unquoted 2027-01-15 as a date; compare as text.
+    return None if value is None else str(value)
+
+
+def item_matches(want: dict[str, Any], got: dict[str, Any]) -> bool:
+    """Same owner (or a listed alias), same due (a missing key never matches), task patterns all hit."""
+    return (_norm(str(got.get("owner") or "")) in _owner_names(want)
+            and "due" in got and _due_text(got["due"]) == _due_text(want.get("due"))
+            and _matches_all(want.get("match"), str(got.get("task") or "")))
 
 
 def judge_summary(judge: Endpoint | None, case: dict[str, Any], output: str,
@@ -349,19 +397,18 @@ def score(case: dict[str, Any], output: str, judge: Endpoint | None,
         }
     if task == "extract":
         items, strict = parse_json(output, list)
-        if items is None or not all(isinstance(i, dict) for i in items):
-            return {"score": 0.0, "format_ok": False, "invented_n": 0}
+        if items is None:
+            return {"score": 0.0, "format_ok": False, "format_errors": ["no JSON array"],
+                    "invented_n": 0}
+        errors = [] if strict else ["not a bare JSON array (prose or extra text around it)"]
+        errors += [f"item {i}: {e}" for i, got in enumerate(items) for e in item_problems(got)]
+        items = [i if isinstance(i, dict) else {} for i in items]
         expected = case.get("expected") or []
         used: set[int] = set()
         matched = 0
         for want in expected:
             for i, got in enumerate(items):
-                if i in used:
-                    continue
-                owner_ok = _norm(str(want.get("owner", ""))) in _norm(str(got.get("owner") or ""))
-                due_ok = str(want.get("due") or "null") == str(got.get("due") or "null")
-                task_ok = _matches(want.get("match") or [], str(got.get("task") or ""))
-                if owner_ok and due_ok and task_ok:
+                if i not in used and item_matches(want, got):
                     used.add(i)
                     matched += 1
                     break
@@ -369,8 +416,8 @@ def score(case: dict[str, Any], output: str, judge: Endpoint | None,
         precision = matched / len(items) if items else (1.0 if not expected else 0.0)
         f1 = 0.0 if recall + precision == 0 else 2 * recall * precision / (recall + precision)
         extra = [items[i] for i in range(len(items)) if i not in used]
-        return {"score": f1, "recall": recall, "precision": precision, "format_ok": strict,
-                "invented": extra, "invented_n": len(extra)}
+        return {"score": f1, "recall": recall, "precision": precision, "format_ok": not errors,
+                "format_errors": errors, "invented": extra, "invented_n": len(extra)}
     # classify. format_ok: the whole answer is one JSON object with exactly the
     # requested fields, each set to an allowed value. Labels are still scored
     # from an object recovered out of prose, but that run fails for routing.

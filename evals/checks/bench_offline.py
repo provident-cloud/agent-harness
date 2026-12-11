@@ -151,6 +151,33 @@ def units(expect: Callable[[bool, str], None]) -> None:
     r = b.score(cases["planning-sync-actions"], 'Here you go: [] done', None, None, 1)
     expect(not r["format_ok"], "extract: prose around the array fails format")
 
+    # Finding 1: extract gives no credit for the wrong person, action or date.
+    actions = cases["planning-sync-actions"]
+    wrong = [
+        {"owner": "Bobette", "task": "Merge the export API", "due": "2027-01-15"},
+        {"owner": "Carolina", "task": "Quarantine the checkout test", "due": None},
+        {"owner": "carol", "task": "Find the checkout root cause", "due": "2027-01-09"},
+        {"owner": "Alice", "task": "Send the rota draft"},
+    ]
+    r = b.score(actions, json.dumps(wrong), None, None, 1)
+    expect(r["recall"] == 0.25 and r["invented_n"] == 3,
+           f"extract: owner is equality, not substring (recall {r['recall']})")
+    expect(not r["format_ok"], "extract: a missing due key fails format")
+    r = b.score(actions, json.dumps([{"owner": "bob", "task": "Cancel export API",
+                                      "due": "2027-01-15"}]), None, None, 1)
+    expect(r["recall"] == 0.0, "extract: every match pattern must hit the task")
+    r = b.score(actions, json.dumps([{"owner": "alice", "task": "Send the rota draft"}]),
+                None, None, 1)
+    expect(r["recall"] == 0.0, "extract: a missing due key never equals due: null")
+    r = b.score(actions, json.dumps([{"owner": "alice", "task": "Send the rota draft",
+                                      "due": None, "priority": "high"}]), None, None, 1)
+    expect(not r["format_ok"], "extract: an extra key on an item fails format")
+    aliased = {**actions, "expected": [{"owner": "bob", "aliases": ["Bob B."], "due": None,
+                                        "match": ["merge", ["api", "endpoint"]]}]}
+    r = b.score(aliased, json.dumps([{"owner": "Bob B.", "task": "Merge the endpoint",
+                                      "due": None}]), None, None, 1)
+    expect(r["score"] == 1.0 and r["format_ok"], "extract: aliases and any-of entries match")
+
 
 def units_main() -> int:
     failures: list[str] = []
