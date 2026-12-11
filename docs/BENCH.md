@@ -15,13 +15,26 @@ cp examples/acme/config/bench.yaml config/bench.yaml     # then edit candidates 
 cp examples/acme/config/bench/cases/* config/bench/cases/ # replace with your own
 sed -i '' 's#^cases: .*#cases: config/bench/cases#' config/bench.yaml
 
-bin/bench --list                 # what will run
+bin/bench --list                 # what will run, and where case text goes
 bin/bench --repeat 3             # every case x every candidate, 3 times each
-bin/bench --task summarize --candidate oss-120b-low
+bin/bench --task summarize --candidate local-fast
 bin/bench --report var/bench/<file>.jsonl   # reprint an earlier run
 ```
 
-`config/` is gitignored, so real transcripts and issues stay on your machine.
+`config/` is gitignored, so your cases are not committed. That does not keep
+them on your machine. Every call sends case text to its endpoint:
+
+- a candidate gets the input;
+- the judge gets the source, each candidate's output and the facts, for every
+  candidate you run, local ones too;
+- an alias can be hosted on your tier, or fall back to a hosted rung.
+
+The acme starter config is local only: the shared-server candidates, the
+frontier candidate and the judge are commented out as opt-in. Run `bin/bench
+--list` before a real run. It prints each candidate's and the judge's
+destination: `local`, `other machine` (a private address, such as a tailnet
+server) or `hosted`. A run also warns for each endpoint that can send text off
+this machine.
 
 ## Candidates
 

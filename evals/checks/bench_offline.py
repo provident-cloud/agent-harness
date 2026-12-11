@@ -291,6 +291,24 @@ def units(expect: Callable[[bool, str], None]) -> None:
     expect(s["routing"]["classify"] is None and "only by a fallback" in s["table"][0]["why"],
            "mixed: a case measured only through a fallback blocks routing")
 
+    # Finding 4: --list says where case text goes, for every candidate and the judge.
+    cfg = b.h.Config()
+    dest = {name: b.destination(b.Endpoint.parse(raw, "t"), cfg) for name, raw in {
+        "loop": {"name": "loop", "base_url": "http://127.0.0.1:11434/v1", "model": "m"},
+        "tailnet": {"name": "tailnet", "base_url": "http://100.101.102.103:11434/v1", "model": "m"},
+        "lan": {"name": "lan", "base_url": "http://192.168.1.20:11434/v1", "model": "m"},
+        "vendor": {"name": "vendor", "base_url": "https://api.example.com/v1", "model": "m"},
+        "frontier": {"name": "frontier", "kind": "anthropic", "model": "m"},
+    }.items()}
+    expect(dest["loop"].startswith("local ") and dest["tailnet"].startswith("other machine")
+           and dest["lan"].startswith("other machine") and dest["vendor"].startswith("hosted")
+           and dest["frontier"].startswith("hosted") and "api.anthropic.com" in dest["frontier"],
+           f"destination labels: {dest}")
+    acme = b.h.load_yaml(TARGET / "examples/acme/config/bench.yaml")
+    eps = [b.Endpoint.parse(c, "candidates") for c in acme["candidates"]]
+    expect(not acme.get("judge") and all(e.kind == "alias" for e in eps),
+           "the acme starter config is local only: no judge, no direct or hosted candidate")
+
 
 def units_main() -> int:
     failures: list[str] = []
@@ -362,6 +380,11 @@ def main() -> int:
                "a quote not in the source is caught by the script")
         expect(bool(bad_rows) and len(bad_rows[0]["result"]["forbidden"]) == 2,
                "forbidden claims are caught by the script")
+
+        rc, listed, _ = run(["--list"], config, out)
+        expect(rc == 0 and "case text goes to:" in listed and "judge: judge" in listed
+               and f"local         {base}" in listed,
+               "--list prints each candidate's and the judge's destination")
 
         rc, stdout2, _ = run(["--json", "--report", str(results[0])], config, out)
         expect(rc == 0 and json.loads(stdout2) == summary, "--report reprints the same summary")

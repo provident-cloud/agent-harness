@@ -17,6 +17,7 @@ import argparse
 import importlib.machinery
 import importlib.util
 import inspect
+import ipaddress
 import json
 import os
 import re
@@ -29,6 +30,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 import harness_lib as h  # noqa: E402
@@ -116,6 +118,48 @@ class Endpoint:
         if kind == "anthropic" and not ep.model:
             raise h.HarnessError(f"{where} {ep.name}: kind anthropic needs model")
         return ep
+
+
+def _where(url: str) -> str:
+    """local (this machine), other machine (private network), or hosted."""
+    host = urlparse(url).hostname or ""
+    if host in h.LOOPBACK_HOSTS:
+        return "local"
+    try:
+        return "hosted" if ipaddress.ip_address(host).is_global else "other machine"
+    except ValueError:
+        return "hosted"
+
+
+def _alias_where(alias: str, cfg: h.Config) -> tuple[str, str]:
+    model = cfg.models.get(alias)
+    if not model:
+        return "unknown", f"{alias} is not an alias on tier {cfg.tier}"
+    if alias in h.remote_aliases():
+        return "other machine", str(model)
+    return ("hosted" if LOCAL.is_hosted(model) else "local"), str(model)
+
+
+def _fallback_rungs(alias: str, cfg: h.Config) -> list[str]:
+    try:
+        profile = h.load_yaml(cfg.profile_path, default={}) or {}
+    except Exception:  # noqa: BLE001 -- best effort, only for --list
+        return []
+    for entry in (profile.get("litellm_settings") or {}).get("fallbacks") or []:
+        if isinstance(entry, dict) and alias in entry:
+            return [str(x) for x in entry[alias] or []]
+    return []
+
+
+def destination(ep: Endpoint, cfg: h.Config) -> str:
+    """Where a call to this endpoint sends the case text, for --list and the run banner."""
+    if ep.kind == "alias":
+        where, model = _alias_where(ep.name, cfg)
+        line = f"{where:<13} {cfg.base_url} -> {model}"
+        rungs = [f"{r} ({_alias_where(r, cfg)[0]})" for r in _fallback_rungs(ep.name, cfg)]
+        return line + (f"; falls back to {', '.join(rungs)}" if rungs else "")
+    url = ep.base_url or ("https://api.anthropic.com" if ep.kind == "anthropic" else "")
+    return f"{_where(url):<13} {url}"
 
 
 @dataclass
@@ -708,15 +752,25 @@ def main(argv: list[str] | None = None) -> int:
                 note += f"; over the judge limit ({JUDGE_SOURCE_LIMIT:,}), cannot be graded"
             print(f"{c['id']:<28} {c['task']:<10} {c['_file']}{note}")
         print()
+        print("case text goes to:")
         for ep in candidates:
-            print(f"{ep.name:<28} {ep.kind:<10} {ep.model or '(alias)'}{'  metered' if ep.metered else ''}")
-        print(f"judge: {judge.name if judge else 'none -- script checks only'}")
+            print(f"  {ep.name:<26} {ep.kind:<10} {destination(ep, cfg)}"
+                  f"{'  metered' if ep.metered else ''}")
+        if judge:
+            print(f"  judge: {judge.name:<19} {judge.kind:<10} {destination(judge, cfg)}"
+                  "  (gets source, output and facts)")
+        else:
+            print("  judge: none -- script checks only")
         return 0
 
     if any(c.kind == "alias" for c in candidates + ([judge] if judge else [])) and not h.litellm_up(cfg):
         raise h.HarnessError(f"LiteLLM proxy is not answering at {cfg.base_url} (bin/local health)")
     if judge is None:
         h.warn("no judge: summary facts without a match pattern stay unscored, made-up claims uncounted")
+    for ep in candidates + ([judge] if judge else []):
+        dest = destination(ep, cfg)
+        if "hosted" in dest or "other machine" in dest:
+            h.warn(f"{ep.name}: case text can leave this machine -- {' '.join(dest.split())}")
 
     out_dir = Path(args.out).expanduser() if args.out else h.var_dir() / "bench"
     out_dir.mkdir(parents=True, exist_ok=True)
