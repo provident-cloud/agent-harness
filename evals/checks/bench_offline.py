@@ -560,7 +560,7 @@ def _(b, cases):  # noqa: ANN001, ANN202
 @unit("destination labels for direct endpoints")
 def _(b, cases):  # noqa: ANN001, ANN202
     cfg = b.h.Config()
-    dest = {name: b.destination(b.Endpoint.parse(raw, "t"), cfg) for name, raw in {
+    dest = {name: " ".join(b.destination(b.Endpoint.parse(raw, "t"), cfg)) for name, raw in {
         "loop": {"name": "loop", "base_url": "http://127.0.0.1:11434/v1", "model": "m"},
         "tailnet": {"name": "tailnet", "base_url": "http://100.101.102.103:11434/v1", "model": "m"},
         "lan": {"name": "lan", "base_url": "http://192.168.1.20:11434/v1", "model": "m"},
@@ -572,9 +572,48 @@ def _(b, cases):  # noqa: ANN001, ANN202
             and dest["frontier"].startswith("hosted") and "api.anthropic.com" in dest["frontier"])
 
 
-@unit("the acme starter config has no judge")
+def _tier_cfg(b, tier: str, host: str = "127.0.0.1"):  # noqa: ANN001, ANN202
+    return b.h.Config(tier_setting=tier, host=host)
+
+
+@unit("the acme starter config is local on every stock tier: candidates and judge")
 def _(b, cases):  # noqa: ANN001, ANN202
-    return not b.h.load_yaml(TARGET / "examples/acme/config/bench.yaml").get("judge")
+    acme = b.h.load_yaml(TARGET / "examples/acme/config/bench.yaml")
+    eps = [b.Endpoint.parse(c, "candidates") for c in acme["candidates"]]
+    eps += [b.Endpoint.parse(acme["judge"], "judge")] if acme.get("judge") else []
+    wheres = {(t, e.name): b.destination(e, _tier_cfg(b, t), overrides={})[0]
+              for t in b.h.TIERS for e in eps}
+    return bool(eps) and set(wheres.values()) == {"local"}
+
+
+@unit("local-big leaves the machine on every stock tier (hosted, or a hosted fallback)")
+def _(b, cases):  # noqa: ANN001, ANN202
+    big = b.Endpoint.parse("local-big", "t")
+    saved = os.environ.pop("OSS_API_BASE", None)
+    try:
+        unset = all(b.destination(big, _tier_cfg(b, t), overrides={})[0] == "hosted" for t in b.h.TIERS)
+        os.environ["OSS_API_BASE"] = "https://oss.example.com/v1"
+        set_ = all(b.destination(big, _tier_cfg(b, t), overrides={})[0] == "hosted" for t in b.h.TIERS)
+    finally:
+        os.environ.pop("OSS_API_BASE", None)
+        if saved is not None:
+            os.environ["OSS_API_BASE"] = saved
+    return unset and set_
+
+
+@unit("a proxy on a LAN address is not local, even for a local model")
+def _(b, cases):  # noqa: ANN001, ANN202
+    fast = b.Endpoint.parse("local-fast", "t")
+    where, detail = b.destination(fast, _tier_cfg(b, "128gb", host="192.168.1.20"), overrides={})
+    return where == "other machine" and "192.168.1.20" in detail
+
+
+@unit("an override that points a rung at another machine is labeled from its api_base")
+def _(b, cases):  # noqa: ANN001, ANN202
+    fast = b.Endpoint.parse("local-fast", "t")
+    overrides = {"litellm_params": {"local-fast": {"api_base": "http://100.101.102.103:11434"}}}
+    where, detail = b.destination(fast, _tier_cfg(b, "64gb"), overrides=overrides)
+    return where == "other machine" and "100.101.102.103" in detail
 
 
 def units_main() -> int:

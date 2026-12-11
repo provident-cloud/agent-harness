@@ -1,10 +1,12 @@
 # bin/bench config for the fictional acme workspace. A real one lives in your
 # gitignored config/bench.yaml. See docs/BENCH.md.
 #
-# Local only as shipped: every case is sent to a model on this machine. Each
-# commented-out entry below sends case text (transcripts, issues) somewhere
-# else; uncomment one only if that is fine for your material. `bin/bench --list`
-# prints where every candidate and the judge send it.
+# Local only as shipped, on every stock tier, with the proxy on loopback (the
+# default): local-fast is an Ollama model on this machine on 32gb, 64gb and
+# 128gb, with no fallback. Each commented-out entry below can send case text
+# (transcripts, issues) somewhere else; uncomment one only if that is fine for
+# your material. `bin/bench --list` prints where every candidate and the judge
+# send it, from your tier and config/tier-overrides.yaml.
 
 # What a candidate must score to be routed to (0-1).
 bar: 0.8
@@ -13,10 +15,19 @@ bar: 0.8
 cases: examples/acme/config/bench/cases
 
 candidates:
-  # Harness aliases, through the LiteLLM proxy. On some tiers an alias is
-  # itself hosted, or falls back to a hosted rung: check `bin/bench --list`.
-  - local-big
+  # Harness aliases, through the LiteLLM proxy.
   - local-fast
+
+  # Opt-in, can leave the machine: local-big is hosted on the stock 32gb tier,
+  # and on 64gb and 128gb it falls back to the hosted local-big-remote when the
+  # local model fails.
+  # - local-big
+
+  # A model on this machine's Ollama, called directly: no proxy, no fallback.
+  # Local on every tier. Use a tag from `ollama list`.
+  # - name: ollama-direct
+  #   base_url: http://127.0.0.1:11434/v1
+  #   model: <tag>
 
   # Opt-in, sends case text to another machine: any OpenAI-compatible
   # endpoint, called directly -- here a shared Ollama server on the tailnet.

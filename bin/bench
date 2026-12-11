@@ -134,35 +134,78 @@ def _where(url: str) -> str:
         return "hosted"
 
 
-def _alias_where(alias: str, cfg: h.Config) -> tuple[str, str]:
-    model = cfg.models.get(alias)
-    if not model:
-        return "unknown", f"{alias} is not an alias on tier {cfg.tier}"
-    if alias in h.remote_aliases():
-        return "other machine", str(model)
-    return ("hosted" if LOCAL.is_hosted(model) else "local"), str(model)
+_WHERE_RANK = {"local": 0, "unknown": 1, "other machine": 2, "hosted": 3}
 
 
-def _fallback_rungs(alias: str, cfg: h.Config) -> list[str]:
-    try:
-        profile = h.load_yaml(cfg.profile_path, default={}) or {}
-    except Exception:  # noqa: BLE001 -- best effort, only for --list
-        return []
+def _farthest(*wheres: str) -> str:
+    return max(wheres, key=lambda w: _WHERE_RANK[w])
+
+
+def _upstream_where(params: dict[str, Any]) -> tuple[str, str]:
+    """Where one LiteLLM model entry sends a request: (where, target).
+
+    api_base decides. "os.environ/VAR" is read from this environment; unset
+    here counts as hosted, since that is what the stock profiles put there
+    (OSS_API_BASE, a hosted endpoint). With no api_base, an ollama model goes
+    to Ollama on this machine and anything else to its provider.
+    """
+    model = str(params.get("model") or "?")
+    base = str(params.get("api_base") or "")
+    if base.startswith("os.environ/"):
+        var = base.split("/", 1)[1]
+        url = os.environ.get(var, "")
+        return (_where(url), f"{model} at {url}") if url else ("hosted", f"{model} at ${var} (unset here)")
+    if base:
+        return _where(base), f"{model} at {base}"
+    if model.startswith(("ollama/", "ollama_chat/")):
+        return "local", f"{model} at this machine's Ollama"
+    return "hosted", f"{model} at its provider"
+
+
+def _ladder(alias: str, cfg: h.Config, overrides: dict[str, Any] | None) -> list[tuple[str, dict[str, Any]]]:
+    """The alias, then its fallback rungs, each with its LiteLLM params as the proxy runs them.
+
+    Mirrors h.runtime_profile (tier profile plus config/tier-overrides.yaml)
+    without writing the runtime file.
+    """
+    if overrides is None:
+        path = h.config_dir() / "tier-overrides.yaml"
+        overrides = (h.load_yaml(path, default={}) or {}) if path.exists() else {}
+    profile = h.load_yaml(cfg.profile_path, default={}) or {}
+    entries = {e["model_name"]: dict(e.get("litellm_params") or {})
+               for e in profile.get("model_list") or [] if isinstance(e, dict) and e.get("model_name")}
+    for name, params in entries.items():
+        if (overrides.get("models") or {}).get(name):
+            params["model"] = overrides["models"][name]
+        params.update((overrides.get("litellm_params") or {}).get(name) or {})
+    rungs = [alias]
     for entry in (profile.get("litellm_settings") or {}).get("fallbacks") or []:
         if isinstance(entry, dict) and alias in entry:
-            return [str(x) for x in entry[alias] or []]
-    return []
+            rungs += [str(x) for x in entry[alias] or []]
+    return [(r, entries[r]) for r in rungs if r in entries]
 
 
-def destination(ep: Endpoint, cfg: h.Config) -> str:
-    """Where a call to this endpoint sends the case text, for --list and the run banner."""
-    if ep.kind == "alias":
-        where, model = _alias_where(ep.name, cfg)
-        line = f"{where:<13} {cfg.base_url} -> {model}"
-        rungs = [f"{r} ({_alias_where(r, cfg)[0]})" for r in _fallback_rungs(ep.name, cfg)]
-        return line + (f"; falls back to {', '.join(rungs)}" if rungs else "")
-    url = ep.base_url or ("https://api.anthropic.com" if ep.kind == "anthropic" else "")
-    return f"{_where(url):<13} {url}"
+def destination(ep: Endpoint, cfg: h.Config,
+                overrides: dict[str, Any] | None = None) -> tuple[str, str]:
+    """(where, detail): where case text sent to this endpoint can end up.
+
+    where is local, other machine (a private address, a tailnet server, or a
+    proxy that is not on loopback), hosted, or unknown. For an alias it is the
+    farthest of the proxy address and every rung of its fallback ladder.
+    """
+    if ep.kind != "alias":
+        url = ep.base_url or ("https://api.anthropic.com" if ep.kind == "anthropic" else "")
+        return _where(url), url
+    proxy = _where(cfg.base_url)
+    ladder = _ladder(ep.name, cfg, overrides)
+    if not ladder:
+        return _farthest(proxy, "unknown"), f"proxy {cfg.base_url}; {ep.name} is not in {cfg.profile_path.name}"
+    parts, wheres = [f"proxy {cfg.base_url} ({proxy})"], [proxy]
+    for i, (rung, params) in enumerate(ladder):
+        where, target = _upstream_where(params)
+        wheres.append(where)
+        parts.append(f"{'fallback ' if i else ''}{rung}: {where}, {target}")
+    return _farthest(*wheres), "; ".join(parts)
 
 
 @dataclass
@@ -810,10 +853,12 @@ def main(argv: list[str] | None = None) -> int:
         print()
         print("case text goes to:")
         for ep in candidates:
-            print(f"  {ep.name:<26} {ep.kind:<10} {destination(ep, cfg)}"
+            where, detail = destination(ep, cfg)
+            print(f"  {ep.name:<26} {ep.kind:<10} {where:<13} {detail}"
                   f"{'  metered' if ep.metered else ''}")
         if judge:
-            print(f"  judge: {judge.name:<19} {judge.kind:<10} {destination(judge, cfg)}"
+            where, detail = destination(judge, cfg)
+            print(f"  judge: {judge.name:<19} {judge.kind:<10} {where:<13} {detail}"
                   "  (gets source, output and facts)")
         else:
             print("  judge: none -- script checks only")
@@ -824,9 +869,9 @@ def main(argv: list[str] | None = None) -> int:
     if judge is None:
         h.warn("no judge: summary facts without a match pattern stay unscored, made-up claims uncounted")
     for ep in candidates + ([judge] if judge else []):
-        dest = destination(ep, cfg)
-        if "hosted" in dest or "other machine" in dest:
-            h.warn(f"{ep.name}: case text can leave this machine -- {' '.join(dest.split())}")
+        where, detail = destination(ep, cfg)
+        if where != "local":
+            h.warn(f"{ep.name}: case text can leave this machine ({where}) -- {detail}")
 
     out_dir = Path(args.out).expanduser() if args.out else h.var_dir() / "bench"
     out_dir.mkdir(parents=True, exist_ok=True)

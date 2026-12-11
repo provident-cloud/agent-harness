@@ -27,14 +27,21 @@ them on your machine. Every call sends case text to its endpoint:
 - a candidate gets the input;
 - the judge gets the source, each candidate's output and the facts, for every
   candidate you run, local ones too;
-- an alias can be hosted on your tier, or fall back to a hosted rung.
+- an alias goes through the proxy, then to the model behind each rung of its
+  fallback ladder. On the stock tiers, `local-big` is hosted on 32gb, and on
+  64gb and 128gb it falls back to the hosted `local-big-remote` when the local
+  model fails. `local-fast` stays on this machine on every stock tier.
 
-The acme starter config is local only: the shared-server candidates, the
+The acme starter config is local only on every stock tier: it runs
+`local-fast`, with no judge. `local-big`, the shared-server candidates, the
 frontier candidate and the judge are commented out as opt-in. Run `bin/bench
 --list` before a real run. It prints each candidate's and the judge's
 destination: `local`, `other machine` (a private address, such as a tailnet
-server) or `hosted`. A run also warns for each endpoint that can send text off
-this machine.
+server) or `hosted`. For an alias it reads the proxy address and every rung's
+upstream (`api_base`, after `config/tier-overrides.yaml`) and reports the
+farthest. A proxy on a non-loopback address counts as `other machine`, since
+the bench cannot prove it is this one. A run also warns for each endpoint that
+is not `local`.
 
 ## Candidates
 
