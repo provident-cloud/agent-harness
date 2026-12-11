@@ -102,7 +102,7 @@ invented. An item counts as found only if all three agree:
 
 - `owner`: equal after case and space folding. `bob` does not match `Bobette`.
   List other spellings under `aliases`.
-- `due`: `YYYY-MM-DD` or null, equal to the answer's. An answer item with no
+- `due`: a real `YYYY-MM-DD` calendar date or null, equal to the answer's. An answer item with no
   `due` key is a format failure and never matches `due: null`.
 - `match`: every regex must hit the task text. An entry that is itself a list
   hits if any regex in it does: `match: [merge, [api, endpoint]]`. Name the
@@ -110,7 +110,8 @@ invented. An item counts as found only if all three agree:
   "update the runbook": `match: ['(updat|revis)', runbook]`.
 
 **classify**: `fields` (name and allowed values) and `expected` labels. The
-score is the share of fields you agree on.
+score is the share of fields you agree on. Values compare as JSON values, type
+included: with allowed values `[1, 2]`, the answer `"1"` or `true` is wrong.
 
 **Strict format (extract and classify).** A run passes the format check only if
 the whole answer is the JSON value and nothing else: exactly the requested

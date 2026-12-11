@@ -242,6 +242,23 @@ def _(b, cases):  # noqa: ANN001, ANN202
     return not b.score(cases["planning-sync-actions"], "Here you go: [] done", None, None, 1)["format_ok"]
 
 
+@unit("classify: values compare with their JSON type (\"1\" is not 1, true is not 1)")
+def _(b, cases):  # noqa: ANN001, ANN202
+    numeric = {**cases["triage-checkout-flake"], "fields": {"priority": [1, 2]}, "expected": {"priority": 1}}
+    as_text = b.score(numeric, '{"priority":"1"}', None, None, 1)
+    as_bool = b.score(numeric, '{"priority":true}', None, None, 1)
+    as_int = b.score(numeric, '{"priority":1}', None, None, 1)
+    return (not as_text["format_ok"] and as_text["score"] == 0.0 and not as_bool["format_ok"]
+            and as_bool["score"] == 0.0 and as_int["format_ok"] and as_int["score"] == 1.0)
+
+
+@unit("extract: due must be a real calendar date")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = b.score(cases["thread-deadline-corrected"], json.dumps(
+        [{"owner": "erin", "task": "Send the migration plan", "due": "2027-02-31"}]), None, None, 1)
+    return not r["format_ok"] and b.is_date("2028-02-29") and not b.is_date("2027-02-29")
+
+
 # -- extract: no credit for the wrong person, action or date -------------------
 
 WRONG_PEOPLE = [

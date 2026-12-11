@@ -27,7 +27,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -358,6 +358,22 @@ ITEM_KEYS = {"owner", "task", "due"}
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
+def is_date(value: Any) -> bool:
+    """YYYY-MM-DD and a real calendar day: 2027-02-31 is not one."""
+    if not (isinstance(value, str) and _DATE_RE.fullmatch(value)):
+        return False
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def same_json(a: Any, b: Any) -> bool:
+    """Equal as JSON values: "1" is not 1, and true is not 1 (bool is an int in Python)."""
+    return type(a) is type(b) and a == b
+
+
 def item_problems(item: Any) -> list[str]:
     """Why an action item is not the exact shape the prompt asks for."""
     if not isinstance(item, dict):
@@ -369,8 +385,8 @@ def item_problems(item: Any) -> list[str]:
         if key in item and not (isinstance(item[key], str) and item[key].strip()):
             errors.append(f"{key} must be a non-empty string")
     due = item.get("due")
-    if "due" in item and due is not None and not (isinstance(due, str) and _DATE_RE.fullmatch(due)):
-        errors.append(f"due {due!r} is not YYYY-MM-DD or null")
+    if "due" in item and due is not None and not is_date(due):
+        errors.append(f"due {due!r} is not a YYYY-MM-DD calendar date or null")
     return errors
 
 
@@ -533,9 +549,9 @@ def score(case: dict[str, Any], output: str, judge: Endpoint | None,
         extra, missing = sorted(set(got) - set(fields)), sorted(set(fields) - set(got))
         errors.append(f"fields: extra {extra}, missing {missing}")
     errors += [f"{k}: {got.get(k)!r} is not allowed" for k, v in fields.items()
-               if k in got and str(got.get(k)) not in [str(x) for x in v]]
+               if k in got and not any(same_json(got[k], x) for x in v)]
     expected = case.get("expected") or {}
-    right = [k for k in expected if str(got.get(k)) == str(expected[k])]
+    right = [k for k in expected if k in got and same_json(got[k], expected[k])]
     return {"score": len(right) / len(expected) if expected else None,
             "format_ok": not errors, "format_errors": errors, "got": got,
             "wrong": {k: got.get(k) for k in expected if k not in right}, "invented_n": 0,
