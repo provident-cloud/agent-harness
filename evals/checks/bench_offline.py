@@ -314,6 +314,17 @@ def _(b, cases):  # noqa: ANN001, ANN202
     return not r["format_ok"]
 
 
+@unit("extract: matching is maximum one-to-one, so answer order does not matter")
+def _(b, cases):  # noqa: ANN001, ANN202
+    case = {**cases["thread-reassigned"], "expected": [
+        {"owner": "erin", "due": None, "match": ["^review", "plan"]},
+        {"owner": "erin", "due": None, "match": ["^review", "launch plan"]}]}
+    answer = [{"owner": "erin", "task": "review the migration plan", "due": None},
+              {"owner": "erin", "task": "review the launch plan", "due": None}]
+    scores = [b.score(case, json.dumps(a), None, None, 1)["score"] for a in (answer, answer[::-1])]
+    return scores == [1.0, 1.0]
+
+
 @unit("extract: aliases and any-of entries match")
 def _(b, cases):  # noqa: ANN001, ANN202
     aliased = {**cases["planning-sync-actions"], "expected": [
@@ -459,6 +470,14 @@ def _(b, cases):  # noqa: ANN001, ANN202
     routing, _t = routed(b, [row("summarize", "x", 100, old), row("classify", "x", 100, old_classify),
                              row("extract", "x", 100, failed_judge)])
     return routing == {"summarize": None, "classify": None, "extract": None}
+
+
+@unit("summarize: a short made-up quote is checked; single quoted words are not")
+def _(b, cases):  # noqa: ANN001, ANN202
+    src = cases["planning-sync-summary"]["input"]
+    n, bad = b.check_quotes('Alice said "ship today". The "CSV" format stays.\n  > ship it now', src)
+    good_n, good_bad = b.check_quotes('Bob: "I\'ll have the API side merged by January 15."', src)
+    return n == 2 and bad == ["ship today", "ship it now"] and good_n == 1 and not good_bad
 
 
 # -- summarize: the judge never sees a cut source; long cases are labeled ------

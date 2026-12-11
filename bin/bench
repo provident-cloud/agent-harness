@@ -343,7 +343,8 @@ def build_prompt(case: dict[str, Any]) -> tuple[str, str, int]:
 # Scoring. Scripts first; the judge only for what a script cannot settle.
 # --------------------------------------------------------------------------
 
-_QUOTE_RE = re.compile(r'["“]([^"“”\n]{12,}?)["”]')
+_QUOTE_RE = re.compile(r'["“]([^"“”\n]+?)["”]')
+QUOTE_MIN_WORDS = 2   # a quoted single word is often a term, not a quote
 
 
 def _norm(s: str) -> str:
@@ -354,8 +355,8 @@ def _norm(s: str) -> str:
 def check_quotes(output: str, source: str) -> tuple[int, list[str]]:
     """Quoted spans (double quotes or `> ` lines) that are not word for word in the source."""
     spans = [m.group(1) for m in _QUOTE_RE.finditer(output)]
-    spans += [ln[1:].strip() for ln in output.splitlines()
-              if ln.startswith(">") and len(ln[1:].strip()) >= 12]
+    spans += [ln.lstrip()[1:].strip() for ln in output.splitlines() if ln.lstrip().startswith(">")]
+    spans = [sp for sp in spans if len(sp.split()) >= QUOTE_MIN_WORDS]
     src = _norm(source)
     bad = [s for s in spans if _norm(s).strip(" .,;:") not in src]
     return len(spans), bad
@@ -460,6 +461,30 @@ def _owner_names(want: dict[str, Any]) -> set[str]:
 def _due_text(value: Any) -> str | None:
     # YAML reads an unquoted 2027-01-15 as a date; compare as text.
     return None if value is None else str(value)
+
+
+def max_matching(expected: list[dict[str, Any]], items: list[dict[str, Any]]) -> set[int]:
+    """Answer items in a largest one-to-one matching with expected items.
+
+    First-fit made F1 depend on answer order: an answer item that fits two
+    expected items could take the wrong one. Augmenting paths (Kuhn's
+    algorithm) find the maximum; the lists are a handful of items long.
+    """
+    fits = [[i for i, got in enumerate(items) if item_matches(want, got)] for want in expected]
+    owner: dict[int, int] = {}            # answer item -> expected item
+
+    def assign(w: int, seen: set[int]) -> bool:
+        for i in fits[w]:
+            if i not in seen:
+                seen.add(i)
+                if i not in owner or assign(owner[i], seen):
+                    owner[i] = w
+                    return True
+        return False
+
+    for w in range(len(expected)):
+        assign(w, set())
+    return set(owner)
 
 
 def item_matches(want: dict[str, Any], got: dict[str, Any]) -> bool:
@@ -593,14 +618,8 @@ def score(case: dict[str, Any], output: str, judge: Endpoint | None,
         errors += [f"item {i}: {e}" for i, got in enumerate(items) for e in item_problems(got)]
         items = [i if isinstance(i, dict) else {} for i in items]
         expected = case.get("expected") or []
-        used: set[int] = set()
-        matched = 0
-        for want in expected:
-            for i, got in enumerate(items):
-                if i not in used and item_matches(want, got):
-                    used.add(i)
-                    matched += 1
-                    break
+        used = max_matching(expected, items)
+        matched = len(used)
         recall = matched / len(expected) if expected else 1.0
         precision = matched / len(items) if items else (1.0 if not expected else 0.0)
         f1 = 0.0 if recall + precision == 0 else 2 * recall * precision / (recall + precision)

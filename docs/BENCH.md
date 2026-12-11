@@ -94,8 +94,9 @@ must keep), `forbid` (regexes that mean something was made up).
   JSON object alone: no other keys, no `NaN`. Any other reply counts as a judge
   failure: the run is not fully graded. So does an alias judge that a fallback
   rung answered.
-- Every quoted span in the output (`"..."`, or a line starting with `>`) must
-  appear word for word in the source. That is the cheapest test there is for a
+- Every quoted span in the output (`"..."`, or a line starting with `>`) of two
+  words or more must appear word for word in the source. A quoted single word
+  is skipped: it is often a term, not a quote. That is the cheapest test there is for a
   made-up deadline.
 - The judge also lists every claim the source does not support. Those, forbidden
   matches and bad quotes add up to `invented`.
@@ -110,7 +111,9 @@ must keep), `forbid` (regexes that mean something was made up).
 
 **extract**: `expected` action items. Output must be a JSON array of objects
 with exactly `owner`, `task` and `due`. Scored as F1. Extra items count as
-invented. An item counts as found only if all three agree:
+invented. Answer items are paired with expected items one to one, as many as
+possible, so the order of the answer does not change the score. An item counts
+as found only if all three agree:
 
 - `owner`: equal after case and space folding. `bob` does not match `Bobette`.
   List other spellings under `aliases`.
