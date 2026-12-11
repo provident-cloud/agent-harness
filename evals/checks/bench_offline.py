@@ -131,6 +131,45 @@ class Fake(BaseHTTPRequestHandler):
         self.wfile.write(out)
 
 
+def result_rows(path: Path) -> list[dict]:
+    """The run rows of a results file, without its header and end marker."""
+    return [r for r in map(json.loads, path.read_text().splitlines()) if "case" in r]
+
+
+def replay_checks(results: Path, config: Path, out: Path, tmp: Path,
+                  expect: Callable[[bool, str], None]) -> None:
+    """--report on edited copies of a real results file."""
+    lines = results.read_text().splitlines()
+    header, end = json.loads(lines[0]), json.loads(lines[-1])
+    expect("run" in header and header["run"]["bar"] == 0.8 and "run_end" in end
+           and sorted(header["run"]["candidates"]) == ["bad", "cachey", "empty", "good"],
+           "the results file starts with the run plan and ends with an end marker")
+
+    def report(name: str, keep: list[str], *extra: str) -> dict:
+        path = tmp / name
+        path.write_text("\n".join(keep) + "\n")
+        rc, stdout, stderr = run(["--json", "--report", str(path), *extra], config, out)
+        return {(t["task"], t["candidate"]): t for t in json.loads(stdout)["table"]} if rc == 0 else {}
+
+    strict = json.dumps({"run": {**header["run"], "bar": 0.9}})
+    stored = report("bar.jsonl", [strict, *lines[1:]])
+    given = report("bar.jsonl", [strict, *lines[1:]], "--bar", "0.5")
+    expect("0.9" in stored.get(("classify", "bad"), {}).get("why", "")
+           and given.get(("classify", "bad"), {}).get("why") == "",
+           "--report uses the run's own bar unless --bar is given")
+    cut = report("cut.jsonl", lines[:-1])
+    expect(bool(cut) and all("did not finish" in t["why"] for t in cut.values()),
+           "--report routes nothing from an interrupted run")
+    gone = [ln for ln in lines if not ('"candidate": "good"' in ln and '"triage-api-500s"' in ln)]
+    partial = report("gone.jsonl", gone)
+    expect("planned case" in partial.get(("classify", "good"), {}).get("why", "")
+           and partial.get(("extract", "good"), {}).get("why") == "",
+           "--report refuses a candidate missing a planned case")
+    bare = report("bare.jsonl", lines[1:])
+    expect(bool(bare) and all("no run header" in t["why"] for t in bare.values()),
+           "--report routes nothing from a file with no run header")
+
+
 def run(args: list[str], config: Path, out: Path) -> tuple[int, str, str]:
     cmd = ["uv", "run", "--quiet", "--script", str(TARGET / "bin/bench"),
            "--config", str(config), "--cases", str(CASES), "--out", str(out), *args]
@@ -180,7 +219,8 @@ def unit(what: str) -> Callable[[Callable], Callable]:
 
 
 def routed(b, rows: list[dict], bar: float = 0.8) -> tuple[dict, dict]:  # noqa: ANN001
-    s = b.summarize_rows(rows, {}, bar)
+    # Synthetic rows are graded by today's rules unless a test says otherwise.
+    s = b.summarize_rows([{"grading": b.GRADING_VERSION, **r} for r in rows], {}, bar)
     return s["routing"], {t["candidate"]: t for t in s["table"]}
 
 
@@ -476,6 +516,15 @@ def _(b, cases):  # noqa: ANN001, ANN202
     fell = judge_says(b, cases["planning-sync-summary"], ok, judge=judge, served="local-big-degraded")
     own = judge_says(b, cases["planning-sync-summary"], ok, judge=judge, served="local-big")
     return not fell["complete"] and "fallback" in fell["incomplete_why"] and own["complete"]
+
+
+@unit("a row graded under another rules version does not route")
+def _(b, cases):  # noqa: ANN001, ANN202
+    # 617f67f wrote complete=true for a verdict followed by prose; no version.
+    old = {**FULL, "judged": True, "judge_note": ""}
+    s = b.summarize_rows([row("summarize", "x", 100, old)], {}, 0.8)
+    t = s["table"][0]
+    return s["routing"]["summarize"] is None and "older rules" in t["why"]
 
 
 @unit("--report: a row from before complete grading was tracked does not route")
@@ -842,7 +891,7 @@ def main() -> int:
         expect(bool(bad_rows) and len(bad_rows[0]["result"]["forbidden"]) == 2,
                "forbidden claims are caught by the script")
 
-        all_rows = [json.loads(ln) for ln in results[0].read_text().splitlines()]
+        all_rows = result_rows(results[0])
         threads = [r for r in all_rows if r["case"].startswith("thread-")]
         expect(len({r["case"] for r in threads}) == 4, "the four email-thread cases ran")
         for r in threads:
@@ -869,13 +918,15 @@ def main() -> int:
                and f"local         {base}" in listed,
                "--list prints each candidate's and the judge's destination")
 
+        replay_checks(results[0], config, out, Path(tmp), expect)
+
         rc, stdout2, _ = run(["--json", "--report", str(results[0])], config, out)
         expect(rc == 0 and json.loads(stdout2) == summary, "--report reprints the same summary")
 
         rc, stdout3, stderr3 = run(["--json", "--no-judge", "--task", "summarize",
                                     "--candidate", "good"], config, out)
         nj = json.loads(stdout3) if rc == 0 else {}
-        nj_rows = [json.loads(ln) for ln in sorted(out.glob("*.jsonl"))[-1].read_text().splitlines()]
+        nj_rows = result_rows(sorted(out.glob("*.jsonl"))[-1])
         expect(rc == 0 and nj["table"][0]["unjudged"] == 1, "--no-judge marks runs unjudged")
         expect(bool(nj_rows) and sorted(nj_rows[0]["result"]["unscored"])
                == ["alice-rota", "carol-quarantine", "open-dave", "open-rate-limits"],

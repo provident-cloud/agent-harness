@@ -184,8 +184,12 @@ Empty answers are almost always a reasoning model that spent its budget thinking
 (see the note above `DEFAULT_MODELS` in `lib/harness_lib.py`). Try a lower
 `reasoning_effort` or a higher `max_tokens` before ruling the model out.
 
-`--report` trusts a recorded run only if it says it was fully graded. Results
-written before that field existed do not route: run the bench again.
+A results file starts with the run's plan (cases, candidates, repeats, bar,
+grading-rules version) and ends with an end marker. `--report` routes only
+when the file has both, every planned case has a run for the candidate, and
+each run was graded under today's rules and says it was fully graded. It uses
+the run's own bar unless you pass `--bar`. Anything else is reported, not
+routed, with the reason: run the bench again.
 
 Every run is journaled (`tool=bench`) and its full results, outputs included,
 go to `var/bench/<UTC time>.jsonl`.

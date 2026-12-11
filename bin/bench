@@ -42,6 +42,9 @@ DEFAULT_CASES = "bench/cases"          # under config/
 DEFAULT_BAR = 0.8
 DEFAULT_TIMEOUT = 600.0
 MAX_TOKENS = {"extract": 1500, "classify": 400}   # summarize: LOCAL.summarize_budget
+# Bump when a change to scoring or routing rules would grade the same answer
+# differently. --report never routes on rows graded under another version.
+GRADING_VERSION = 4
 JUDGE_SOURCE_LIMIT = 60_000            # longest source the judge is sent; never cut
 
 
@@ -724,6 +727,11 @@ def _raw_context(r: dict[str, Any]) -> bool:
 
 def route_problem(t: dict[str, Any], bar: float) -> str:
     """Why a table row cannot be routed to; "" when it can."""
+    if t["plan_problem"]:
+        return t["plan_problem"]
+    if t["stale"]:
+        return (f"{t['stale']} run(s) graded under older rules (not v{GRADING_VERSION}); "
+                "run the bench again")
     if t["raw_context"] and t["raw_context"] == t["runs"]:
         return ("only raw long-context runs: bin/local summarize would map-reduce these, "
                 "so they are reported (raw_score), not routed")
@@ -758,7 +766,26 @@ def check_bar(value: Any, where: str) -> float:
     return bar
 
 
-def summarize_rows(rows: list[dict[str, Any]], endpoints: dict[str, bool], bar: float) -> dict[str, Any]:
+def _plan_problem(plan: dict[str, Any] | None, task: str, cand: str,
+                  every: list[dict[str, Any]]) -> str:
+    """Why the run as a whole cannot support routing this candidate; "" when it can."""
+    if plan is None:                       # rows handed in directly, not a results file
+        return ""
+    if plan.get("error"):
+        return plan["error"]
+    if not plan.get("completed"):
+        return "the run did not finish (no end marker): coverage is unknown; run it again"
+    planned = {c for c, t in (plan.get("cases") or {}).items() if t == task}
+    missing = planned - {r["case"] for r in every}
+    if cand not in (plan.get("candidates") or []) or missing:
+        return f"{len(missing)} planned case(s) have no run for this candidate"
+    return ""
+
+
+def summarize_rows(rows: list[dict[str, Any]], endpoints: dict[str, bool], bar: float,
+                   plan: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The table and routing. plan is the run header: planned cases and
+    candidates, and whether the run completed; None skips those checks."""
     bar = check_bar(bar, "bar")
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for r in rows:
@@ -825,6 +852,8 @@ def summarize_rows(rows: list[dict[str, Any]], endpoints: dict[str, bool], bar: 
             "p50_ms": int(statistics.mean(lat)) if lat else None,
             "tok_s": round(statistics.median(tps), 1) if tps else None,
             "metered": endpoints.get(cand, False),
+            "stale": sum(1 for r in every if r.get("grading") != GRADING_VERSION),
+            "plan_problem": _plan_problem(plan, task, cand, every),
         }
         t["why"] = route_problem(t, bar)
         table.append(t)
@@ -905,9 +934,18 @@ def main(argv: list[str] | None = None) -> int:
         check_bar(conf.get("bar", DEFAULT_BAR), f"{conf_path.name} bar")
 
     if args.report:
-        rows = [json.loads(ln) for ln in Path(args.report).read_text().splitlines() if ln.strip()]
+        lines = [json.loads(ln) for ln in Path(args.report).read_text().splitlines() if ln.strip()]
+        header = next((ln["run"] for ln in lines if "run" in ln), None)
+        rows = [ln for ln in lines if "case" in ln]
+        if header is None:
+            plan = {"error": "no run header (written before results recorded their plan); "
+                             "run the bench again"}
+        else:
+            plan = {**header, "completed": any("run_end" in ln for ln in lines)}
+            if args.bar is None:           # the bar the run was made with
+                bar = check_bar(header.get("bar"), f"{args.report} header bar")
         metered = {r["candidate"]: r.get("metered", False) for r in rows}
-        summary = summarize_rows(rows, metered, bar)
+        summary = summarize_rows(rows, metered, bar, plan)
         print(json.dumps(summary, indent=2)) if args.json else print_summary(summary)
         return 0
 
@@ -971,7 +1009,12 @@ def main(argv: list[str] | None = None) -> int:
 
     rows: list[dict[str, Any]] = []
     n = 0
+    # The header lets --report check coverage and reuse the bar; the end
+    # marker, written last, proves the run was not interrupted.
+    plan = {"grading": GRADING_VERSION, "cases": {c["id"]: c["task"] for c in cases},
+            "candidates": [c.name for c in candidates], "repeat": max(1, args.repeat), "bar": bar}
     with out_file.open("w") as fh:
+        fh.write(json.dumps({"run": plan}) + "\n")
         for case in cases:
             system, prompt, budget = build_prompt(case)
             for ep in candidates:
@@ -981,6 +1024,7 @@ def main(argv: list[str] | None = None) -> int:
                     reply = call(ep, system, prompt, budget, cfg, args.timeout)
                     result = score(case, reply.text, judge, cfg, args.timeout) if reply.ok else {}
                     row = {
+                        "grading": GRADING_VERSION,
                         "case": case["id"], "task": case["task"], "candidate": ep.name,
                         "kind": ep.kind, "requested": ep.model or ep.name,
                         "prod_chunks": prod_chunks(case["input"]) if case["task"] == "summarize" else 1,
@@ -1000,8 +1044,10 @@ def main(argv: list[str] | None = None) -> int:
                                 detail=reply.error[:200] if reply.error else "")
                     if not reply.ok:
                         h.warn(f"{case['id']} / {ep.name}: {reply.error}")
+        fh.write(json.dumps({"run_end": {"completed": True, "runs": n}}) + "\n")
 
-    summary = summarize_rows(rows, {c.name: c.metered for c in candidates}, bar)
+    summary = summarize_rows(rows, {c.name: c.metered for c in candidates}, bar,
+                             {**plan, "completed": True})
     if args.json:
         print(json.dumps(summary, indent=2))
     else:
