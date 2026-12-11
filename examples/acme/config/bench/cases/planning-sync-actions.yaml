@@ -1,0 +1,16 @@
+id: planning-sync-actions
+task: extract
+input_file: planning-sync.md
+expected:
+  - owner: bob
+    due: "2027-01-15"
+    match: ['export', 'api']
+  - owner: carol
+    due: null
+    match: ['quarantin']
+  - owner: carol
+    due: "2027-01-09"
+    match: ['root cause', 'checkout']
+  - owner: alice
+    due: null
+    match: ['rota']

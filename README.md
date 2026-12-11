@@ -277,7 +277,10 @@ that were never re-computed.
 - **No more than two chat models + one embedding model** resident.
 - **No custom UI/dashboard.** Terminal output from `usage-report` is enough.
 - **No mandatory context updates on every PR.** Friction-triggered only.
-- **No benchmark harness.** Replay cases + a local judge, on demand.
+- **No leaderboard.** `bin/bench` exists for one question only: which model is good
+  enough for which offload job, on your own material. It is not a general benchmark;
+  cases come from your work, with the answers planted up front. See
+  [`docs/BENCH.md`](docs/BENCH.md).
 - **No plugin/config framework.** One `config/` dir and one overrides file. If genericity
   starts demanding a templating engine, the abstraction line is in the wrong place.
 
@@ -329,6 +332,7 @@ proxy state.
 | `bin/sync-workspace` | Clone or pull every repo in `config/repos.yaml` as a sibling of this checkout. `--dry-run`, `--jobs N`, `--json`. |
 | `bin/local` | The aliases from your shell, outside any agent session: `summarize`, `draft`, `ask`, `search`, `index`, `models`, `health`. |
 | `bin/usage-report` | Token totals for all three rungs: per-route and per-tool breakdown plus the fallback invocation count from `var/usage.jsonl`, frontier usage read from your Claude Code transcripts, and delegated spend read from your Codex rollouts. `--days N`, `--since DATE`, `--by-tool`, `--by-repo`, `--no-codex`, `--json`. |
+| `bin/bench` | Score models (aliases or direct endpoints) on summarize, extract and classify cases from `config/bench/`; scripts check facts, quotes and JSON, a stronger judge model checks the rest, and it prints which model each job should go to. `--repeat N`, `--task`, `--candidate`, `--no-judge`, `--report FILE`. See [`docs/BENCH.md`](docs/BENCH.md). |
 | `bin/eval` | Replay `evals/cases.yaml`; `local-big` judges whether the trap was avoided. `--case ID`, `--filter PATTERN`, `--list`. Run before/after context changes, not in CI. |
 | `bin/litellm-agent` | Install the proxy as a LaunchAgent so it survives reboots and crashes: `install`, `uninstall`, `start`, `stop`, `restart`, `status`. Once installed it **owns** the proxy — `setup.sh --stop` becomes a no-op, so use `restart` here to pick up an edited profile. |
 | `bin/litellm-serve` | Foreground proxy for launchd; takes no arguments and is not meant to be run by hand. `bin/litellm-agent` invokes it. |

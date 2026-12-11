@@ -1,0 +1,567 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyyaml"]
+# ///
+"""Score models on the offload jobs, so each job goes to the cheapest model that is good enough.
+
+Not a leaderboard. Cases are your own material with the answers planted up front:
+the facts a summary must keep, the action items a meeting really produced, the
+labels an issue really deserves. Most scoring is a script; a judge model only
+grades what a script cannot (did a fact survive in other words, what was made
+up). See docs/BENCH.md.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import statistics
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import harness_lib as h  # noqa: E402
+
+TASKS = ("summarize", "extract", "classify")
+DEFAULT_CONFIG = "bench.yaml"          # under config/
+DEFAULT_CASES = "bench/cases"          # under config/
+DEFAULT_BAR = 0.8
+DEFAULT_TIMEOUT = 600.0
+MAX_TOKENS = {"summarize": 1500, "extract": 1500, "classify": 400}
+JUDGE_SOURCE_LIMIT = 60_000            # chars of source text the judge reads
+
+
+def _load_local_module():
+    """bin/local, for the exact summarize prompt the real tool sends."""
+    path = Path(__file__).resolve().parent / "local"
+    loader = importlib.machinery.SourceFileLoader("harness_local", str(path))
+    spec = importlib.util.spec_from_loader("harness_local", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+LOCAL = _load_local_module()
+
+EXTRACT_SYSTEM = """\
+You extract action items from meeting notes and transcripts.
+Return a JSON array and nothing else. One object per action item:
+  {"owner": "<person's name as written>", "task": "<what they must do>", "due": "<YYYY-MM-DD or null>"}
+Only include items someone agreed to or was assigned. Use null for due when no date
+was stated; never guess a date. No prose, no code fences."""
+
+CLASSIFY_SYSTEM = """\
+You label incoming engineering issues for triage.
+Return one JSON object and nothing else, with exactly the fields asked for, each set
+to one of its allowed values. No prose, no code fences."""
+
+JUDGE_SYSTEM = (
+    "You grade a summary against its source text. You are strict and literal. "
+    "Answer with a single JSON object only, no prose and no code fences."
+)
+
+
+# --------------------------------------------------------------------------
+# Endpoints: a harness alias through the proxy, or any model reached directly.
+# Concrete model names live only in config/bench.yaml (gitignored).
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Endpoint:
+    name: str
+    kind: str = "alias"                 # alias | openai | anthropic
+    model: str = ""
+    base_url: str = ""
+    api_key_env: str = ""
+    metered: bool = False
+    params: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def parse(cls, raw: Any, where: str) -> "Endpoint":
+        if isinstance(raw, str):
+            raw = {"name": raw}
+        if not isinstance(raw, dict) or not raw.get("name"):
+            raise h.HarnessError(f"{where}: each entry needs a name")
+        kind = str(raw.get("kind") or ("openai" if raw.get("base_url") else "alias"))
+        if kind not in ("alias", "openai", "anthropic"):
+            raise h.HarnessError(f"{where} {raw['name']}: kind must be alias, openai or anthropic")
+        ep = cls(
+            name=str(raw["name"]),
+            kind=kind,
+            model=str(raw.get("model") or ""),
+            base_url=str(raw.get("base_url") or "").rstrip("/"),
+            api_key_env=str(raw.get("api_key_env") or ""),
+            metered=bool(raw.get("metered", kind == "anthropic")),
+            params=dict(raw.get("params") or {}),
+        )
+        if kind == "alias" and ep.model and ep.model != ep.name:
+            raise h.HarnessError(f"{where} {ep.name}: an alias entry takes no model")
+        if kind == "openai" and not (ep.base_url and ep.model):
+            raise h.HarnessError(f"{where} {ep.name}: kind openai needs base_url and model")
+        if kind == "anthropic" and not ep.model:
+            raise h.HarnessError(f"{where} {ep.name}: kind anthropic needs model")
+        return ep
+
+
+@dataclass
+class Reply:
+    text: str = ""
+    ok: bool = False
+    error: str = ""
+    latency_ms: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached: bool = False
+    model_resolved: str = ""
+
+
+def _request(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: float):
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode(), method="POST",
+        headers={"Content-Type": "application/json", **headers},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode()), {k.lower(): v for k, v in resp.headers.items()}
+
+
+def call(ep: Endpoint, system: str, prompt: str, max_tokens: int,
+         cfg: h.Config, timeout: float) -> Reply:
+    params = dict(ep.params)
+    max_tokens = int(params.pop("max_tokens", max_tokens))
+    temperature = params.pop("temperature", 0.2)
+    started = time.time()
+    try:
+        if ep.kind == "anthropic":
+            key = os.environ.get(ep.api_key_env or "ANTHROPIC_API_KEY", "")
+            if not key:
+                raise h.HarnessError(f"{ep.name}: {ep.api_key_env or 'ANTHROPIC_API_KEY'} is not set")
+            payload = {"model": ep.model, "system": system, "max_tokens": max_tokens,
+                       "temperature": temperature,
+                       "messages": [{"role": "user", "content": prompt}], **params}
+            data, hdrs = _request(
+                (ep.base_url or "https://api.anthropic.com") + "/v1/messages", payload,
+                {"x-api-key": key, "anthropic-version": "2023-06-01"}, timeout)
+            text = "".join(b.get("text", "") for b in data.get("content") or []
+                           if b.get("type") == "text")
+            usage = data.get("usage") or {}
+            pt, ct = usage.get("input_tokens", 0), usage.get("output_tokens", 0)
+        else:
+            payload = {"model": ep.model or ep.name, "temperature": temperature,
+                       "max_tokens": max_tokens,
+                       "messages": [{"role": "system", "content": system},
+                                    {"role": "user", "content": prompt}], **params}
+            if ep.kind == "alias":
+                # The proxy's response cache would replay a repeat for free and
+                # make every model look instant. Ask it to skip the cache, and
+                # still record a hit if one happens anyway.
+                payload["cache"] = {"no-cache": True, "no-store": True}
+                url, headers = f"{cfg.base_url}/chat/completions", {
+                    "Authorization": f"Bearer {h._api_key()}"}
+            else:
+                url = f"{ep.base_url}/chat/completions"
+                key = os.environ.get(ep.api_key_env, "") if ep.api_key_env else ""
+                headers = {"Authorization": f"Bearer {key}"} if key else {}
+            data, hdrs = _request(url, payload, headers, timeout)
+            choices = data.get("choices") or [{}]
+            text = ((choices[0] or {}).get("message") or {}).get("content") or ""
+            usage = data.get("usage") or {}
+            pt, ct = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
+        reply = Reply(text=text, ok=bool(text.strip()), latency_ms=int((time.time() - started) * 1000),
+                      prompt_tokens=int(pt or 0), completion_tokens=int(ct or 0),
+                      cached=h._cache_hit(hdrs), model_resolved=str(data.get("model") or ep.model))
+        if not reply.ok:
+            # Usually a reasoning model that spent its budget thinking.
+            reply.error = f"empty answer ({reply.completion_tokens} completion tokens)"
+        return reply
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")[:200]
+        return Reply(error=f"HTTP {exc.code}: {detail}", latency_ms=int((time.time() - started) * 1000))
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return Reply(error=f"unreachable: {getattr(exc, 'reason', exc)}",
+                     latency_ms=int((time.time() - started) * 1000))
+    except h.HarnessError as exc:
+        return Reply(error=str(exc))
+
+
+# --------------------------------------------------------------------------
+# Cases
+# --------------------------------------------------------------------------
+
+
+def load_cases(directory: Path) -> list[dict[str, Any]]:
+    if not directory.is_dir():
+        raise h.HarnessError(f"no cases directory: {directory} (see docs/BENCH.md)")
+    cases: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for path in sorted(directory.glob("*.y*ml")):
+        data = h.load_yaml(path, default={}) or {}
+        items = data.get("cases") if isinstance(data, dict) and "cases" in data else [data]
+        for case in items:
+            if not isinstance(case, dict) or not case.get("id") or case.get("task") not in TASKS:
+                raise h.HarnessError(f"{path.name}: each case needs an id and a task ({', '.join(TASKS)})")
+            if case["id"] in seen:
+                raise h.HarnessError(f"{path.name}: duplicate case id {case['id']}")
+            seen.add(case["id"])
+            if case.get("input_file"):
+                src = (path.parent / str(case["input_file"])).resolve()
+                if not src.is_file():
+                    raise h.HarnessError(f"{case['id']}: no such input_file {case['input_file']}")
+                case["input"] = src.read_text(errors="replace")
+            if not str(case.get("input") or "").strip():
+                raise h.HarnessError(f"{case['id']}: input is empty")
+            case["_file"] = path.name
+            cases.append(case)
+    return cases
+
+
+def build_prompt(case: dict[str, Any]) -> tuple[str, str, int]:
+    task, text = case["task"], case["input"]
+    if task == "summarize":
+        tail = LOCAL.summarize_instructions(case.get("focus"), case.get("max_words"))
+        return (LOCAL.SUMMARIZE_SYSTEM,
+                f"{tail}Summarize the material below.\n\n---\n{text}\n---",
+                MAX_TOKENS["summarize"])
+    if task == "extract":
+        return EXTRACT_SYSTEM, f"Extract the action items.\n\n---\n{text}\n---", MAX_TOKENS["extract"]
+    fields = case.get("fields") or {}
+    spec = "\n".join(f'  "{k}": one of {json.dumps(v)}' for k, v in fields.items())
+    return (CLASSIFY_SYSTEM,
+            f"Fields:\n{spec}\n\nIssue:\n---\n{text}\n---", MAX_TOKENS["classify"])
+
+
+# --------------------------------------------------------------------------
+# Scoring. Scripts first; the judge only for what a script cannot settle.
+# --------------------------------------------------------------------------
+
+_QUOTE_RE = re.compile(r'["“]([^"“”\n]{12,}?)["”]')
+
+
+def _norm(s: str) -> str:
+    s = s.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def check_quotes(output: str, source: str) -> tuple[int, list[str]]:
+    """Quoted spans (double quotes or `> ` lines) that are not word for word in the source."""
+    spans = [m.group(1) for m in _QUOTE_RE.finditer(output)]
+    spans += [ln[1:].strip() for ln in output.splitlines()
+              if ln.startswith(">") and len(ln[1:].strip()) >= 12]
+    src = _norm(source)
+    bad = [s for s in spans if _norm(s).strip(" .,;:") not in src]
+    return len(spans), bad
+
+
+def parse_json(text: str, want: type) -> Any:
+    body = LOCAL.strip_fences(text).strip() if hasattr(LOCAL, "strip_fences") else text.strip()
+    try:
+        value = json.loads(body)
+    except json.JSONDecodeError:
+        opener, closer = ("[", "]") if want is list else ("{", "}")
+        start, end = body.find(opener), body.rfind(closer)
+        if start < 0 or end <= start:
+            return None
+        try:
+            value = json.loads(body[start:end + 1])
+        except json.JSONDecodeError:
+            return None
+    return value if isinstance(value, want) else None
+
+
+def _matches(patterns: Any, text: str) -> bool:
+    pats = [patterns] if isinstance(patterns, str) else list(patterns or [])
+    return any(re.search(p, text, re.IGNORECASE) for p in pats)
+
+
+def judge_summary(judge: Endpoint | None, case: dict[str, Any], output: str,
+                  need: list[dict[str, Any]], cfg: h.Config, timeout: float) -> dict[str, Any]:
+    if judge is None:
+        return {"ok": False, "why": "no judge"}
+    facts = "\n".join(f'- {f["id"]}: {f["text"]}' for f in need) or "(none)"
+    prompt = (
+        "Source text:\n---\n" + case["input"][:JUDGE_SOURCE_LIMIT] + "\n---\n\n"
+        "Summary under test:\n---\n" + output + "\n---\n\n"
+        "Facts the summary must keep:\n" + facts + "\n\n"
+        'Return {"facts": {"<id>": true|false, ...}, "unsupported": ["<claim>", ...]}.\n'
+        "A fact counts as kept only if the summary states it, in any words. "
+        "List under unsupported every claim in the summary that the source does not support "
+        "(wrong owner, wrong date, invented decision, invented number). Do not list omissions."
+    )
+    reply = call(judge, JUDGE_SYSTEM, prompt, 1500, cfg, timeout)
+    verdict = parse_json(reply.text, dict) if reply.ok else None
+    if verdict is None:
+        return {"ok": False, "why": reply.error or "judge answer was not JSON"}
+    return {"ok": True, "facts": verdict.get("facts") or {},
+            "unsupported": [str(x) for x in verdict.get("unsupported") or []]}
+
+
+def score(case: dict[str, Any], output: str, judge: Endpoint | None,
+          cfg: h.Config, timeout: float) -> dict[str, Any]:
+    task = case["task"]
+    if task == "summarize":
+        facts = case.get("facts") or []
+        hits: dict[str, bool | None] = {}
+        need = []
+        for f in facts:
+            if f.get("match") and _matches(f["match"], output):
+                hits[f["id"]] = True
+            else:
+                need.append(f)
+        verdict = judge_summary(judge, case, output, need, cfg, timeout)
+        for f in need:
+            if verdict["ok"]:
+                hits[f["id"]] = bool(verdict["facts"].get(f["id"]))
+            else:
+                # No judge: a fact with patterns that none matched is missed;
+                # a fact with no patterns cannot be scored by a script.
+                hits[f["id"]] = False if f.get("match") else None
+        scored = [v for v in hits.values() if v is not None]
+        quotes, bad_quotes = check_quotes(output, case["input"])
+        forbidden = [p for p in case.get("forbid") or [] if re.search(p, output, re.IGNORECASE)]
+        invented = (verdict.get("unsupported") or []) if verdict["ok"] else []
+        return {
+            "score": (sum(scored) / len(scored)) if scored else None,
+            "facts": hits, "missed": [k for k, v in hits.items() if v is False],
+            "unscored": [k for k, v in hits.items() if v is None],
+            "quotes": quotes, "bad_quotes": bad_quotes, "forbidden": forbidden,
+            "invented": invented, "invented_n": len(invented) + len(forbidden) + len(bad_quotes),
+            "format_ok": True, "judged": verdict["ok"],
+            "judge_note": "" if verdict["ok"] else verdict.get("why", ""),
+        }
+    if task == "extract":
+        items = parse_json(output, list)
+        if items is None or not all(isinstance(i, dict) for i in items):
+            return {"score": 0.0, "format_ok": False, "invented_n": 0}
+        expected = case.get("expected") or []
+        used: set[int] = set()
+        matched = 0
+        for want in expected:
+            for i, got in enumerate(items):
+                if i in used:
+                    continue
+                owner_ok = _norm(str(want.get("owner", ""))) in _norm(str(got.get("owner") or ""))
+                due_ok = str(want.get("due") or "null") == str(got.get("due") or "null")
+                task_ok = _matches(want.get("match") or [], str(got.get("task") or ""))
+                if owner_ok and due_ok and task_ok:
+                    used.add(i)
+                    matched += 1
+                    break
+        recall = matched / len(expected) if expected else 1.0
+        precision = matched / len(items) if items else (1.0 if not expected else 0.0)
+        f1 = 0.0 if recall + precision == 0 else 2 * recall * precision / (recall + precision)
+        extra = [items[i] for i in range(len(items)) if i not in used]
+        return {"score": f1, "recall": recall, "precision": precision, "format_ok": True,
+                "invented": extra, "invented_n": len(extra)}
+    # classify
+    fields = case.get("fields") or {}
+    got = parse_json(output, dict)
+    if got is None or any(str(got.get(k)) not in [str(x) for x in v] for k, v in fields.items()):
+        return {"score": 0.0, "format_ok": False, "invented_n": 0, "got": got}
+    expected = case.get("expected") or {}
+    right = [k for k in expected if str(got.get(k)) == str(expected[k])]
+    return {"score": len(right) / len(expected) if expected else None, "format_ok": True,
+            "wrong": {k: got.get(k) for k in expected if k not in right}, "invented_n": 0}
+
+
+# --------------------------------------------------------------------------
+# Reporting
+# --------------------------------------------------------------------------
+
+
+def summarize_rows(rows: list[dict[str, Any]], endpoints: dict[str, bool], bar: float) -> dict[str, Any]:
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for r in rows:
+        groups.setdefault((r["task"], r["candidate"]), []).append(r)
+    table = []
+    for (task, cand), rs in sorted(groups.items()):
+        scores = [r["result"]["score"] for r in rs if r["ok"] and r["result"].get("score") is not None]
+        per_case: dict[str, list[float]] = {}
+        for r in rs:
+            if r["ok"] and r["result"].get("score") is not None:
+                per_case.setdefault(r["case"], []).append(r["result"]["score"])
+        spread = [statistics.pstdev(v) for v in per_case.values() if len(v) > 1]
+        lat = [r["latency_ms"] for r in rs if r["ok"]]
+        tps = [r["completion_tokens"] / (r["latency_ms"] / 1000) for r in rs
+               if r["ok"] and r["latency_ms"] and r["completion_tokens"]]
+        fails = sum(1 for r in rs if not r["ok"] or not r["result"].get("format_ok", True))
+        table.append({
+            "task": task, "candidate": cand, "runs": len(rs),
+            "score": round(statistics.mean(scores), 3) if scores else None,
+            "worst": round(min(scores), 3) if scores else None,
+            "spread": round(statistics.mean(spread), 3) if spread else 0.0,
+            "invented": sum(r["result"].get("invented_n", 0) for r in rs if r["ok"]),
+            "fails": fails,
+            "cached": sum(1 for r in rs if r.get("cached")),
+            "unjudged": sum(1 for r in rs if r["ok"] and r["task"] == "summarize"
+                            and not r["result"].get("judged")),
+            "p50_ms": int(statistics.median(lat)) if lat else None,
+            "tok_s": round(statistics.median(tps), 1) if tps else None,
+            "metered": endpoints.get(cand, False),
+        })
+    routing = {}
+    for task in sorted({t["task"] for t in table}):
+        good = [t for t in table if t["task"] == task and t["score"] is not None
+                and t["score"] >= bar and t["fails"] == 0 and t["invented"] == 0]
+        good.sort(key=lambda t: (t["metered"], t["p50_ms"] or 10**9))
+        routing[task] = good[0]["candidate"] if good else None
+    return {"bar": bar, "table": table, "routing": routing}
+
+
+def print_summary(summary: dict[str, Any]) -> None:
+    cols = ("task", "candidate", "runs", "score", "worst", "spread", "invented",
+            "fails", "p50_ms", "tok_s")
+    rows = [[("-" if t[c] is None else str(t[c])) for c in cols] for t in summary["table"]]
+    widths = [max(len(c), *(len(r[i]) for r in rows)) if rows else len(c) for i, c in enumerate(cols)]
+    print("  ".join(c.ljust(w) for c, w in zip(cols, widths)))
+    for r in rows:
+        print("  ".join(v.ljust(w) for v, w in zip(r, widths)))
+    for t in summary["table"]:
+        if t["cached"]:
+            h.warn(f"{t['candidate']}: {t['cached']} answer(s) came from the proxy cache -- latency is not real")
+        if t["unjudged"]:
+            h.warn(f"{t['candidate']} {t['task']}: {t['unjudged']} run(s) not judged -- "
+                   "facts without a match pattern are unscored and made-up claims uncounted")
+    print()
+    print(f"routing (score >= {summary['bar']}, no fails, nothing made up; free before metered, then fastest):")
+    for task, cand in summary["routing"].items():
+        print(f"  {task:<10} {cand or 'nothing clears the bar'}")
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="bin/bench", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--config", help=f"bench config (default config/{DEFAULT_CONFIG})")
+    p.add_argument("--cases", help=f"cases directory (default from config, else config/{DEFAULT_CASES})")
+    p.add_argument("--task", choices=TASKS, action="append", help="only these task types")
+    p.add_argument("--case", action="append", help="only these case ids")
+    p.add_argument("--candidate", action="append", help="only these candidates (by name)")
+    p.add_argument("--repeat", type=int, default=1, help="runs per case and candidate (spread needs 2+)")
+    p.add_argument("--bar", type=float, help=f"score a candidate must reach to be routed to (default {DEFAULT_BAR})")
+    p.add_argument("--no-judge", action="store_true", help="script checks only")
+    p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    p.add_argument("--out", help="results directory (default var/bench)")
+    p.add_argument("--report", metavar="FILE", help="print the summary of an earlier results file")
+    p.add_argument("--json", action="store_true", help="summary as JSON on stdout")
+    p.add_argument("--list", action="store_true", help="list cases and candidates, run nothing")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = h.load_config(required=False)
+    conf_path = Path(args.config).expanduser() if args.config else h.config_dir() / DEFAULT_CONFIG
+    conf = (h.load_yaml(conf_path, default={}) or {}) if conf_path.exists() else {}
+    if not isinstance(conf, dict):
+        raise h.HarnessError(f"{conf_path}: must be a mapping")
+    bar = args.bar if args.bar is not None else float(conf.get("bar", DEFAULT_BAR))
+
+    if args.report:
+        rows = [json.loads(ln) for ln in Path(args.report).read_text().splitlines() if ln.strip()]
+        metered = {r["candidate"]: r.get("metered", False) for r in rows}
+        summary = summarize_rows(rows, metered, bar)
+        print(json.dumps(summary, indent=2)) if args.json else print_summary(summary)
+        return 0
+
+    raw_candidates = conf.get("candidates") or ["local-big", "local-fast"]
+    candidates = [Endpoint.parse(c, "candidates") for c in raw_candidates]
+    if len({c.name for c in candidates}) != len(candidates):
+        raise h.HarnessError("candidate names must be unique")
+    if args.candidate:
+        unknown = set(args.candidate) - {c.name for c in candidates}
+        if unknown:
+            raise h.HarnessError(f"unknown candidate(s): {', '.join(sorted(unknown))}")
+        candidates = [c for c in candidates if c.name in args.candidate]
+    judge = None if args.no_judge or not conf.get("judge") else Endpoint.parse(conf["judge"], "judge")
+
+    cases_dir = Path(args.cases or conf.get("cases") or (h.config_dir() / DEFAULT_CASES)).expanduser()
+    if not cases_dir.is_absolute() and not args.cases:
+        cases_dir = h.harness_root() / cases_dir
+    cases = load_cases(cases_dir)
+    if args.task:
+        cases = [c for c in cases if c["task"] in args.task]
+    if args.case:
+        cases = [c for c in cases if c["id"] in args.case]
+    if not cases:
+        raise h.HarnessError("no cases selected")
+
+    if args.list:
+        for c in cases:
+            print(f"{c['id']:<28} {c['task']:<10} {c['_file']}")
+        print()
+        for ep in candidates:
+            print(f"{ep.name:<28} {ep.kind:<10} {ep.model or '(alias)'}{'  metered' if ep.metered else ''}")
+        print(f"judge: {judge.name if judge else 'none -- script checks only'}")
+        return 0
+
+    if any(c.kind == "alias" for c in candidates + ([judge] if judge else [])) and not h.litellm_up(cfg):
+        raise h.HarnessError(f"LiteLLM proxy is not answering at {cfg.base_url} (bin/local health)")
+    if judge is None:
+        h.warn("no judge: summary facts without a match pattern stay unscored, made-up claims uncounted")
+
+    out_dir = Path(args.out).expanduser() if args.out else h.var_dir() / "bench"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = out_dir / f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.jsonl"
+    total = len(cases) * len(candidates) * max(1, args.repeat)
+    h.step(f"{len(cases)} case(s) x {len(candidates)} candidate(s) x {max(1, args.repeat)} = {total} runs")
+
+    rows: list[dict[str, Any]] = []
+    n = 0
+    with out_file.open("w") as fh:
+        for case in cases:
+            system, prompt, budget = build_prompt(case)
+            for ep in candidates:
+                for rep in range(max(1, args.repeat)):
+                    n += 1
+                    h.info(h.dim(f"  [{n}/{total}] {case['id']} / {ep.name}"))
+                    reply = call(ep, system, prompt, budget, cfg, args.timeout)
+                    result = score(case, reply.text, judge, cfg, args.timeout) if reply.ok else {}
+                    row = {
+                        "case": case["id"], "task": case["task"], "candidate": ep.name,
+                        "metered": ep.metered, "repeat": rep, "ok": reply.ok, "error": reply.error,
+                        "latency_ms": reply.latency_ms, "prompt_tokens": reply.prompt_tokens,
+                        "completion_tokens": reply.completion_tokens, "cached": reply.cached,
+                        "model_resolved": reply.model_resolved, "result": result, "output": reply.text,
+                    }
+                    rows.append(row)
+                    fh.write(json.dumps(row, default=str) + "\n")
+                    fh.flush()
+                    h.log_usage(tool="bench", alias=ep.name, model_resolved=reply.model_resolved,
+                                route="frontier" if ep.metered else "local",
+                                prompt_tokens=reply.prompt_tokens,
+                                completion_tokens=reply.completion_tokens,
+                                duration_ms=reply.latency_ms, cached=reply.cached, ok=reply.ok,
+                                detail=reply.error[:200] if reply.error else "")
+                    if not reply.ok:
+                        h.warn(f"{case['id']} / {ep.name}: {reply.error}")
+
+    summary = summarize_rows(rows, {c.name: c.metered for c in candidates}, bar)
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print_summary(summary)
+    h.ok(f"results: {out_file}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except h.HarnessError as exc:
+        h.die(str(exc))
+    except KeyboardInterrupt:
+        h.die("interrupted", code=130)

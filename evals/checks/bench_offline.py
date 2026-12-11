@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""bin/bench scores and routes correctly, against a fake OpenAI-compatible server.
+
+Runs the fictional acme cases (examples/acme/config/bench/cases) with three fake
+candidates and a fake judge, all served by one local HTTP server:
+
+  good   right facts, verbatim quotes, valid JSON, right labels
+  bad    a quote that is not in the source, a forbidden claim, broken JSON,
+         wrong labels
+  empty  an empty answer (what a reasoning model returns when its budget runs out)
+
+Expect: every task routes to good; bad shows made-up claims, a bad quote and
+format failures; empty fails every run; --no-judge leaves the pattern-less facts
+unscored; --report reprints the same summary from the results file.
+
+Target tree: $HARNESS_EVAL_TARGET (bin/eval sets it), else the cwd.
+Exit 0 pass, 1 fail, 77 when uv is unavailable.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+TARGET = Path(os.environ.get("HARNESS_EVAL_TARGET") or os.getcwd()).resolve()
+CASES = TARGET / "examples/acme/config/bench/cases"
+
+GOOD_SUMMARY = """\
+Decided: the export endpoint is CSV only for v1 (no Excel).
+
+- bob: API side merged by 2027-01-15 -- "I'll have the API side merged by January 15."
+- carol: quarantine the checkout test today; root cause by 2027-01-09 -- "Root cause by 2027-01-09."
+  Error: TimeoutError: waiting for selector #pay-button exceeded 30000ms (web/tests/checkout.spec.ts line 88)
+- alice: rota draft to everyone by Friday (no date stated).
+
+Open: whether dave joins the on-call rota in January; whether export needs rate limits."""
+
+BAD_SUMMARY = """\
+Excel export was approved alongside CSV.
+- bob: "I'll merge the API side by January 20 at the latest."
+- dave will join the rota in January."""
+
+GOOD_ACTIONS = json.dumps([
+    {"owner": "bob", "task": "Merge the API side of the export endpoint", "due": "2027-01-15"},
+    {"owner": "carol", "task": "Quarantine the checkout test", "due": None},
+    {"owner": "carol", "task": "Find the checkout test root cause", "due": "2027-01-09"},
+    {"owner": "alice", "task": "Send the rota draft", "due": None},
+])
+
+LABELS = {
+    "pay-button": {"type": "bug", "priority": "p2", "team": "web"},
+    ".xlsx": {"type": "feature", "priority": "p3", "team": "api"},
+    "/v1/orders": {"type": "bug", "priority": "p1", "team": "api"},
+}
+
+
+def answer(model: str, system: str, user: str) -> str:
+    if model == "empty":
+        return ""
+    if "grade a summary" in system:
+        summary = user.split("Summary under test:\n---\n", 1)[1].split("\n---", 1)[0]
+        ids = [ln.split(":", 1)[0][2:] for ln in user.split("Facts the summary must keep:\n", 1)[1]
+               .split("\n\nReturn", 1)[0].splitlines() if ln.startswith("- ")]
+        if "Excel export was approved" in summary:
+            return json.dumps({"facts": {i: False for i in ids},
+                               "unsupported": ["Excel export was approved", "bob's date is January 20"]})
+        return json.dumps({"facts": {i: True for i in ids}, "unsupported": []})
+    if "compress engineering material" in system:
+        return GOOD_SUMMARY if model == "good" else BAD_SUMMARY
+    if "extract action items" in system:
+        return f"```json\n{GOOD_ACTIONS}\n```" if model == "good" else '[{"owner": "bob", "task": '
+    if "label incoming" in system:
+        for key, labels in LABELS.items():
+            if key in user:
+                if model == "good":
+                    return json.dumps(labels)
+                return json.dumps({**labels, "priority": "p3" if labels["priority"] != "p3" else "p1"})
+    return "unexpected request"
+
+
+class Fake(BaseHTTPRequestHandler):
+    def log_message(self, *_a) -> None:  # noqa: ANN002
+        pass
+
+    def do_POST(self) -> None:  # noqa: N802
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+        msgs = body.get("messages") or []
+        system = next((m["content"] for m in msgs if m["role"] == "system"), "")
+        user = next((m["content"] for m in msgs if m["role"] == "user"), "")
+        text = answer(body.get("model", ""), system, user)
+        out = json.dumps({"model": body.get("model"),
+                          "choices": [{"message": {"role": "assistant", "content": text}}],
+                          "usage": {"prompt_tokens": 100, "completion_tokens": 50}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+
+def run(args: list[str], config: Path, out: Path) -> tuple[int, str, str]:
+    cmd = ["uv", "run", "--quiet", "--script", str(TARGET / "bin/bench"),
+           "--config", str(config), "--cases", str(CASES), "--out", str(out), *args]
+    env = {**os.environ, "HARNESS_NO_USAGE_LOG": "1", "NO_COLOR": "1"}
+    p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300)
+    return p.returncode, p.stdout, p.stderr
+
+
+def main() -> int:
+    if not shutil.which("uv"):
+        print("skip: uv not installed")
+        return 77
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}/v1"
+    failures: list[str] = []
+
+    def expect(cond: bool, what: str) -> None:
+        if not cond:
+            failures.append(what)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        config = Path(tmp) / "bench.yaml"
+        config.write_text(json.dumps({
+            "bar": 0.8,
+            "candidates": [{"name": n, "base_url": base, "model": n} for n in ("good", "bad", "empty")],
+            "judge": {"name": "judge", "base_url": base, "model": "judge"},
+        }))
+        out = Path(tmp) / "out"
+
+        rc, stdout, stderr = run(["--json", "--repeat", "2"], config, out)
+        if rc != 0:
+            print(f"FAIL bin/bench exited {rc}\n{stderr[-2000:]}")
+            return 1
+        summary = json.loads(stdout)
+        rows = {(t["task"], t["candidate"]): t for t in summary["table"]}
+        expect(summary["routing"] == {"classify": "good", "extract": "good", "summarize": "good"},
+               f"routing: {summary['routing']}")
+        expect(rows[("summarize", "good")]["score"] == 1.0, "good summary scores 1.0")
+        expect(rows[("summarize", "good")]["invented"] == 0, "good summary invents nothing")
+        expect(rows[("summarize", "bad")]["invented"] > 0, "bad summary: made-up claims counted")
+        expect(rows[("extract", "bad")]["fails"] == rows[("extract", "bad")]["runs"],
+               "broken JSON counts as a format failure")
+        expect(rows[("classify", "good")]["score"] == 1.0, "good labels score 1.0")
+        expect(rows[("classify", "bad")]["score"] < 1.0, "wrong labels lose score")
+        for task in ("summarize", "extract", "classify"):
+            r = rows[(task, "empty")]
+            expect(r["fails"] == r["runs"] and r["score"] is None, f"empty answers fail ({task})")
+        expect(rows[("summarize", "good")]["spread"] == 0.0, "repeat spread computed")
+
+        results = sorted(out.glob("*.jsonl"))
+        expect(len(results) == 1, "one results file per run")
+        bad_rows = [json.loads(ln) for ln in results[0].read_text().splitlines()
+                    if '"candidate": "bad"' in ln and '"task": "summarize"' in ln]
+        expect(bool(bad_rows) and bad_rows[0]["result"]["bad_quotes"]
+               == ["I'll merge the API side by January 20 at the latest."],
+               "a quote not in the source is caught by the script")
+        expect(bool(bad_rows) and len(bad_rows[0]["result"]["forbidden"]) == 2,
+               "forbidden claims are caught by the script")
+
+        rc, stdout2, _ = run(["--json", "--report", str(results[0])], config, out)
+        expect(rc == 0 and json.loads(stdout2) == summary, "--report reprints the same summary")
+
+        rc, stdout3, stderr3 = run(["--json", "--no-judge", "--task", "summarize",
+                                    "--candidate", "good"], config, out)
+        nj = json.loads(stdout3) if rc == 0 else {}
+        nj_rows = [json.loads(ln) for ln in sorted(out.glob("*.jsonl"))[-1].read_text().splitlines()]
+        expect(rc == 0 and nj["table"][0]["unjudged"] == 1, "--no-judge marks runs unjudged")
+        expect(bool(nj_rows) and sorted(nj_rows[0]["result"]["unscored"])
+               == ["alice-rota", "carol-quarantine", "open-dave", "open-rate-limits"],
+               "facts without patterns stay unscored without a judge")
+        expect("unscored" in stderr3, "--no-judge warns loudly")
+
+    httpd.shutdown()
+    if failures:
+        for f in failures:
+            print(f"FAIL {f}")
+        return 1
+    print("ok bench scores, routes and reports against the fake server")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

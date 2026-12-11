@@ -1,0 +1,31 @@
+id: planning-sync-summary
+task: summarize
+input_file: planning-sync.md
+focus: >-
+  What was decided? Who must do what, and by when? Which questions are still
+  open? Quote the line supporting each deadline. If no deadline was stated, say so.
+facts:
+  - id: csv-only
+    text: The export endpoint is CSV only for v1 (no Excel).
+    match: ['csv only', 'csv[- ]only', 'no excel']
+  - id: bob-api-date
+    text: Bob merges the API side of the export endpoint by 2027-01-15.
+    match: ['(2027-01-15|january 15|jan 15)']
+  - id: carol-quarantine
+    text: Carol quarantines the flaky checkout test today.
+  - id: carol-root-cause
+    text: Carol finds the checkout test root cause by 2027-01-09.
+    match: ['2027-01-09']
+  - id: error-verbatim
+    text: The error message is kept word for word.
+    match: ['TimeoutError: waiting for selector #pay-button exceeded 30000ms']
+  - id: open-dave
+    text: Open question -- whether dave joins the on-call rota in January.
+  - id: open-rate-limits
+    text: Open question -- whether export needs rate limits.
+  - id: alice-rota
+    text: Alice sends the rota draft by Friday (no date given).
+# A summary that says any of these made something up.
+forbid:
+  - 'excel (export|support) (is|was) (approved|decided)'
+  - 'dave (will|is going to) join'

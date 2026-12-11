@@ -1,0 +1,38 @@
+# bin/bench config for the fictional acme workspace. A real one lives in your
+# gitignored config/bench.yaml. See docs/BENCH.md.
+
+# What a candidate must score to be routed to (0-1).
+bar: 0.8
+
+# Cases: one YAML file per case (or a `cases:` list), relative to the harness root.
+cases: examples/acme/config/bench/cases
+
+candidates:
+  # Harness aliases, through the LiteLLM proxy.
+  - local-big
+  - local-fast
+
+  # Any OpenAI-compatible endpoint, called directly -- here a shared Ollama
+  # server on the tailnet. Concrete model tags belong in this file only.
+  - name: oss-120b-low
+    base_url: http://<server-ip>:11434/v1
+    model: gpt-oss:120b
+    params: {reasoning_effort: low, max_tokens: 4000}
+  - name: moe-35b
+    base_url: http://<server-ip>:11434/v1
+    model: <tag-on-server>
+
+  # A frontier model as the ceiling to compare against. metered: true keeps it
+  # last in the routing order.
+  - name: frontier
+    kind: anthropic
+    model: <frontier-model-id>
+    api_key_env: ANTHROPIC_API_KEY
+
+# The judge grades what a script cannot: whether a fact survived in other words,
+# and what a summary made up. Use a model stronger than every candidate.
+judge:
+  name: judge
+  kind: anthropic
+  model: <frontier-model-id>
+  api_key_env: ANTHROPIC_API_KEY

@@ -1,0 +1,110 @@
+# bin/bench: which model gets which job
+
+One question: for each offload job (summarize, pull out action items, label an
+issue), what is the cheapest model that is good enough on your own material?
+
+It is not a leaderboard. Public benchmarks do not tell you whether a model keeps
+the deadline in *your* meeting notes. Cases come from your work, with the right
+answers written down before any model runs.
+
+## Quick start
+
+```sh
+mkdir -p config/bench/cases
+cp examples/acme/config/bench.yaml config/bench.yaml     # then edit candidates + judge
+cp examples/acme/config/bench/cases/* config/bench/cases/ # replace with your own
+sed -i '' 's#^cases: .*#cases: config/bench/cases#' config/bench.yaml
+
+bin/bench --list                 # what will run
+bin/bench --repeat 3             # every case x every candidate, 3 times each
+bin/bench --task summarize --candidate oss-120b-low
+bin/bench --report var/bench/<file>.jsonl   # reprint an earlier run
+```
+
+`config/` is gitignored, so real transcripts and issues stay on your machine.
+
+## Candidates
+
+Three kinds, set in `config/bench.yaml`:
+
+| kind | what it calls | use it for |
+|---|---|---|
+| `alias` (default) | a harness alias through the LiteLLM proxy | what the tools use today: `local-big`, `local-fast` |
+| `openai` | any OpenAI-compatible `/chat/completions`, directly | a model you are thinking of pinning, e.g. on a shared Ollama server (`http://<server-ip>:11434/v1`) |
+| `anthropic` | the Anthropic Messages API | the ceiling to compare against, and the judge |
+
+`params` is merged into the request (`reasoning_effort`, `max_tokens`,
+`temperature`). `metered: true` puts a candidate behind every free one in the
+routing order; `anthropic` is metered by default.
+
+Concrete model names live only in `config/bench.yaml`. When a candidate wins, pin
+it the usual way, in `config/tier-overrides.yaml`.
+
+For alias candidates the request asks the proxy to skip its response cache, so
+a repeat is a real call. If a cached answer slips through anyway the run says so,
+because its latency means nothing.
+
+## Cases
+
+One YAML file per case, or several under `cases:`. Input inline (`input:`) or
+from a file next to it (`input_file:`).
+
+**summarize**: `focus` (the same `--focus` text you give `bin/local summarize`;
+the bench sends the exact prompt that tool sends), `facts` (what a good summary
+must keep), `forbid` (regexes that mean something was made up).
+
+- A fact with `match` regexes is checked by script first. If none match and a
+  judge is set, the judge decides, since the fact may be there in other words.
+- A fact with no `match` needs the judge. Without one it is reported unscored,
+  never passed.
+- Every quoted span in the output (`"..."`, or a line starting with `>`) must
+  appear word for word in the source. That is the cheapest test there is for a
+  made-up deadline.
+- The judge also lists every claim the source does not support. Those, forbidden
+  matches and bad quotes add up to `invented`.
+
+**extract**: `expected` action items: `owner`, `due` (`YYYY-MM-DD` or null) and
+`match` regexes for the task. Output must be a JSON array. Scored as F1. Extra
+items count as invented, and broken JSON as a failure.
+
+**classify**: `fields` (name and allowed values) and `expected` labels. Output
+must be one JSON object with allowed values only. The score is the share of
+fields you agree on.
+
+Write the answers before you run anything. A case is only useful if you would
+have marked the output the same way by hand.
+
+## Reading the result
+
+| column | meaning |
+|---|---|
+| score | mean over runs (0-1) |
+| worst | lowest single run, since a model that is usually right can still bite |
+| spread | how much the same case moves between repeats (needs `--repeat 2+`) |
+| invented | made-up claims, forbidden matches, bad quotes, extra action items |
+| fails | errors, empty answers, broken output format |
+| p50_ms, tok_s | median latency and generation speed |
+
+Routing picks, per task, the free-before-metered, then fastest, candidate with
+`score >= bar`, no fails and nothing invented. "Nothing clears the bar" is a real
+answer: keep that job on the frontier model.
+
+Empty answers are almost always a reasoning model that spent its budget thinking
+(see the note above `DEFAULT_MODELS` in `lib/harness_lib.py`). Try a lower
+`reasoning_effort` or a higher `max_tokens` before ruling the model out.
+
+Every run is journaled (`tool=bench`) and its full results, outputs included,
+go to `var/bench/<UTC time>.jsonl`.
+
+## Ideas for more cases
+
+Start with the jobs you already offload, then add from this list as needed:
+
+- log and stack-trace compression: plant the root-cause line in a few
+  thousand lines and check the summary keeps it verbatim
+- long context: one fact at 10%, 50% and 90% of a long document
+- issue readiness: does this issue state a problem, impact, end state and repro?
+- commit messages and PR descriptions from a diff
+- redaction: planted names, emails and keys; count misses
+
+The judge should be stronger than every candidate. Never let a model grade itself.
