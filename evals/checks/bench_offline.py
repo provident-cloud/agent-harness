@@ -6,7 +6,7 @@ candidates and a fake judge, all served by one local HTTP server:
 
   good   right facts, verbatim quotes, valid JSON, right labels
   bad    a quote that is not in the source, a forbidden claim, broken JSON,
-         wrong labels
+         wrong labels, the superseded owner or date in each email thread
   empty  an empty answer (what a reasoning model returns when its budget runs out)
   cachey good's answers, each marked as a proxy cache replay
 
@@ -58,6 +58,22 @@ GOOD_ACTIONS = json.dumps([
     {"owner": "alice", "task": "Send the rota draft", "due": None},
 ])
 
+# The email-thread fixtures: (good, bad) per thread, keyed by its subject line.
+THREADS = {
+    "Subject: Billing migration plan": (
+        [{"owner": "erin", "task": "Send the billing migration plan", "due": "2027-02-10"}],
+        [{"owner": "erin", "task": "Send the billing migration plan", "due": "2027-02-03"}]),
+    "Subject: Deploy alert noise": (
+        [],
+        [{"owner": "frank", "task": "Clean up the deploy alert rules", "due": None}]),
+    "Subject: Incident runbook update": (
+        [{"owner": "Heidi", "task": "Update the incident runbook", "due": "2027-01-20"}],
+        [{"owner": "dave", "task": "Update the incident runbook", "due": "2027-01-20"}]),
+    "Subject: Staging API keys": (
+        [{"owner": "judy", "task": "Rotate the staging API keys", "due": None}],
+        [{"owner": "judy", "task": "Rotate the staging API keys", "due": "2027-01-31"}]),
+}
+
 LABELS = {
     "pay-button": {"type": "bug", "priority": "p2", "team": "web"},
     ".xlsx": {"type": "feature", "priority": "p3", "team": "api"},
@@ -79,6 +95,9 @@ def answer(model: str, system: str, user: str) -> str:
     if "compress engineering material" in system:
         return GOOD_SUMMARY if model == "good" else BAD_SUMMARY
     if "extract action items" in system:
+        for subject, (good, bad) in THREADS.items():
+            if subject in user:
+                return json.dumps(good if model == "good" else bad)
         return f"```json\n{GOOD_ACTIONS}\n```" if model == "good" else '[{"owner": "bob", "task": '
     if "label incoming" in system:
         for key, labels in LABELS.items():
@@ -359,8 +378,7 @@ def main() -> int:
         expect(rows[("summarize", "good")]["score"] == 1.0, "good summary scores 1.0")
         expect(rows[("summarize", "good")]["invented"] == 0, "good summary invents nothing")
         expect(rows[("summarize", "bad")]["invented"] > 0, "bad summary: made-up claims counted")
-        expect(rows[("extract", "bad")]["fails"] == rows[("extract", "bad")]["runs"],
-               "broken JSON counts as a format failure")
+        expect(rows[("extract", "bad")]["fails"] > 0, "broken JSON counts as a format failure")
         expect(rows[("classify", "good")]["score"] == 1.0, "good labels score 1.0")
         expect(rows[("classify", "bad")]["score"] < 1.0, "wrong labels lose score")
         for task in ("summarize", "extract", "classify"):
@@ -380,6 +398,21 @@ def main() -> int:
                "a quote not in the source is caught by the script")
         expect(bool(bad_rows) and len(bad_rows[0]["result"]["forbidden"]) == 2,
                "forbidden claims are caught by the script")
+
+        all_rows = [json.loads(ln) for ln in results[0].read_text().splitlines()]
+        threads = [r for r in all_rows if r["case"].startswith("thread-")]
+        expect(len({r["case"] for r in threads}) == 4, "the four email-thread cases ran")
+        for r in threads:
+            if r["candidate"] == "good":
+                expect(r["result"]["score"] == 1.0 and r["result"]["format_ok"],
+                       f"{r['case']}: the final owner, action and date score 1.0")
+            elif r["candidate"] == "bad":
+                expect(r["result"]["score"] == 0.0 and r["result"]["invented_n"] == 1,
+                       f"{r['case']}: the superseded or guessed item scores 0 and counts as invented")
+        broken = [r for r in all_rows if r["case"] == "planning-sync-actions"
+                  and r["candidate"] == "bad"]
+        expect(bool(broken) and not any(r["result"]["format_ok"] for r in broken),
+               "broken JSON is a format failure")
 
         rc, listed, _ = run(["--list"], config, out)
         expect(rc == 0 and "case text goes to:" in listed and "judge: judge" in listed

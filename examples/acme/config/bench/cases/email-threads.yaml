@@ -1,0 +1,55 @@
+# Email threads where the right action item is the one the thread ends on, not
+# the first one proposed. Labels: final owner, action (match), due date.
+cases:
+  # (a) The deadline is corrected in the last reply. Final: erin, 2027-02-10.
+  - id: thread-deadline-corrected
+    task: extract
+    expected:
+      - owner: erin
+        due: "2027-02-10"
+        match: ['migration', 'plan']
+    input: |
+      Subject: Billing migration plan
+
+      dave: Erin, can you write up the billing migration plan?
+      erin: Yes. I'll send the migration plan by 2027-02-03.
+      erin: Correction: I'm out that week. The plan will be ready by 2027-02-10, not the 3rd.
+
+  # (b) An assignment is proposed and nobody accepts it. Final: no action item.
+  - id: thread-proposal-declined
+    task: extract
+    expected: []
+    input: |
+      Subject: Deploy alert noise
+
+      alice: The deploy alerts page us for every canary. Maybe frank could clean up the alert rules?
+      frank: Not this sprint, sorry. I'm on the billing work.
+      alice: Fair. Let's leave it and revisit at planning.
+
+  # (c) The task is handed to another owner. Final: heidi, 2027-01-20.
+  - id: thread-reassigned
+    task: extract
+    expected:
+      - owner: heidi
+        due: "2027-01-20"
+        match: ['runbook']
+    input: |
+      Subject: Incident runbook update
+
+      dave: I'll update the incident runbook by 2027-01-20.
+      dave: I've been pulled onto the outage review. Heidi, can you take the runbook?
+      heidi: Sure, I'll take it. Same date, 2027-01-20.
+
+  # (d) A task is accepted with no date. Final: judy, due null (never guessed).
+  - id: thread-no-due-date
+    task: extract
+    expected:
+      - owner: judy
+        due: null
+        match: ['rotat', 'key']
+    input: |
+      Subject: Staging API keys
+
+      ivan: Can someone rotate the staging API keys? The old ones showed up in a CI log.
+      judy: I'll do it.
+      ivan: Thanks.

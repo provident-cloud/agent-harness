@@ -118,6 +118,11 @@ or an extra key, is a format failure. The bench still recovers JSON from inside
 prose and scores it, so you can see the accuracy, but that run counts under
 `fails` and blocks routing.
 
+The acme cases include four email threads where the right item is the one the
+thread ends on: a deadline corrected in the last reply, a proposal nobody
+accepts, a task handed to another owner, and an accepted task with no date.
+Add threads like these from your own mail.
+
 Write the answers before you run anything. A case is only useful if you would
 have marked the output the same way by hand.
 
