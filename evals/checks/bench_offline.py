@@ -8,6 +8,7 @@ candidates and a fake judge, all served by one local HTTP server:
   bad    a quote that is not in the source, a forbidden claim, broken JSON,
          wrong labels
   empty  an empty answer (what a reasoning model returns when its budget runs out)
+  cachey good's answers, each marked as a proxy cache replay
 
 Expect: every task routes to good; bad shows made-up claims, a bad quote and
 format failures; empty fails every run; --no-judge leaves the pattern-less facts
@@ -97,13 +98,16 @@ class Fake(BaseHTTPRequestHandler):
         msgs = body.get("messages") or []
         system = next((m["content"] for m in msgs if m["role"] == "system"), "")
         user = next((m["content"] for m in msgs if m["role"] == "user"), "")
-        text = answer(body.get("model", ""), system, user)
+        model = body.get("model", "")
+        text = answer("good" if model == "cachey" else model, system, user)
         out = json.dumps({"model": body.get("model"),
                           "choices": [{"message": {"role": "assistant", "content": text}}],
                           "usage": {"prompt_tokens": 100, "completion_tokens": 50}}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(out)))
+        if model == "cachey":
+            self.send_header("x-litellm-cache-key", "replayed")
         self.end_headers()
         self.wfile.write(out)
 
@@ -241,6 +245,52 @@ def units(expect: Callable[[bool, str], None]) -> None:
     expect(r["prod_chunks"] == 1 and r["context"] == "single call",
            "summarize: a short case is labeled single call")
 
+    # Finding 3: a cache replay or a fallback rung never wins under the alias's name.
+    full = {"score": 1.0, "format_ok": True, "invented_n": 0, "complete": True}
+    half = {**full, "score": 0.5}
+    direct = row("classify", "direct", 300, full, kind="openai", requested="tag:1")
+
+    s = b.summarize_rows([row("classify", "local-big", 1, full, cached=True), direct], {}, 0.8)
+    t = {x["candidate"]: x for x in s["table"]}
+    expect(s["routing"]["classify"] == "direct" and "cache" in t["local-big"]["why"],
+           f"cache only: replayed answers do not win ({s['routing']})")
+
+    for served in ("ollama/small:7b", "local-big-degraded", "local-big-remote"):
+        s = b.summarize_rows([row("classify", "local-big", 1, full, model_resolved=served,
+                                  kind="alias"), direct], {}, 0.8)
+        t = {x["candidate"]: x for x in s["table"]}
+        expect(s["routing"]["classify"] == "direct" and "fallback" in t["local-big"]["why"]
+               and served in t["local-big"]["served"],
+               f"fallback only: local-big served by {served} does not win")
+    s = b.summarize_rows([row("classify", "local-big", 1, full, kind="alias"), direct], {}, 0.8)
+    expect(s["routing"]["classify"] == "local-big", "an alias served under its own name still wins")
+    s = b.summarize_rows([row("classify", "direct", 1, full, kind="openai", requested="tag:1",
+                              model_resolved="tag:1-q4")], {}, 0.8)
+    expect(s["routing"]["classify"] == "direct", "a direct candidate has no fallback rule")
+
+    mixed = [row("classify", "local-big", 300, full, case="c1", kind="alias"),
+             row("classify", "local-big", 1, full, case="c1", kind="alias", cached=True),
+             row("classify", "fast", 200, full, case="c1")]
+    s = b.summarize_rows(mixed, {}, 0.8)
+    t = {x["candidate"]: x for x in s["table"]}
+    expect(t["local-big"]["p50_ms"] == 300 and t["local-big"]["cached"] == 1
+           and s["routing"]["classify"] == "fast",
+           "mixed: a cached row is left out of latency")
+    mixed = [row("classify", "local-big", 1, full, case="c1", kind="alias",
+                 model_resolved="ollama/small:7b"),
+             row("classify", "local-big", 500, half, case="c1", kind="alias")]
+    s = b.summarize_rows(mixed, {}, 0.8)
+    t = s["table"][0]
+    expect(t["score"] == 0.5 and t["fallback"] == 1 and t["p50_ms"] == 500
+           and s["routing"]["classify"] is None,
+           "mixed: a fallback row is left out of score and latency")
+    mixed = [row("classify", "local-big", 100, full, case="c1", kind="alias"),
+             row("classify", "local-big", 1, full, case="c2", kind="alias",
+                 model_resolved="ollama/small:7b")]
+    s = b.summarize_rows(mixed, {}, 0.8)
+    expect(s["routing"]["classify"] is None and "only by a fallback" in s["table"][0]["why"],
+           "mixed: a case measured only through a fallback blocks routing")
+
 
 def units_main() -> int:
     failures: list[str] = []
@@ -275,7 +325,7 @@ def main() -> int:
         config = Path(tmp) / "bench.yaml"
         config.write_text(json.dumps({
             "bar": 0.8,
-            "candidates": [{"name": n, "base_url": base, "model": n} for n in ("good", "bad", "empty")],
+            "candidates": [{"name": n, "base_url": base, "model": n} for n in ("good", "bad", "empty", "cachey")],
             "judge": {"name": "judge", "base_url": base, "model": "judge"},
         }))
         out = Path(tmp) / "out"
@@ -299,6 +349,9 @@ def main() -> int:
             r = rows[(task, "empty")]
             expect(r["fails"] == r["runs"] and r["score"] is None, f"empty answers fail ({task})")
         expect(rows[("summarize", "good")]["spread"] == 0.0, "repeat spread computed")
+        cachey = [rows[(task, "cachey")] for task in ("summarize", "extract", "classify")]
+        expect(all(c["cached"] == c["runs"] and c["p50_ms"] is None and "cache" in c["why"]
+                   for c in cachey), "cache replays: no latency, not routable")
 
         results = sorted(out.glob("*.jsonl"))
         expect(len(results) == 1, "one results file per run")

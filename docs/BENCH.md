@@ -41,8 +41,18 @@ Concrete model names live only in `config/bench.yaml`. When a candidate wins, pi
 it the usual way, in `config/tier-overrides.yaml`.
 
 For alias candidates the request asks the proxy to skip its response cache, so
-a repeat is a real call. If a cached answer slips through anyway the run says so,
-because its latency means nothing.
+a repeat is a real call. If a cached answer slips through anyway, it still
+counts for score, but not for latency, tok/s or spread. A candidate with no
+live answer left cannot route.
+
+An alias can also be answered by a fallback rung. The proxy reports the alias
+name on a normal answer and the rung's model on a fallback (for example
+`local-big` answered by `ollama/<tag>`, or by `local-big-degraded`). The bench
+uses that rule (`h._is_fallback`, plus the ladder's `<alias>-` rung names). A
+fallback answer belongs to another model, so it is left out of that
+candidate's ranking. If a case has only fallback answers, the candidate cannot
+route. Direct (`openai`, `anthropic`) candidates have no ladder, so this rule
+does not apply to them.
 
 ## Cases
 
@@ -102,13 +112,15 @@ have marked the output the same way by hand.
 
 | column | meaning |
 |---|---|
+| served | requested model, then `-> <served>` when the endpoint reported another |
 | score | mean over runs (0-1) |
 | worst | lowest single run, since a model that is usually right can still bite |
 | spread | how much the same case moves between repeats (needs `--repeat 2+`) |
 | facts | summary facts scored / facts required, over all runs |
 | invented | made-up claims, forbidden matches, bad quotes, extra action items |
 | fails | errors, empty answers, broken output format |
-| p50_ms, tok_s | median latency and generation speed |
+| cached, fallback | runs replayed from the proxy cache; runs a fallback rung answered |
+| p50_ms, tok_s | median latency and generation speed, live answers only |
 
 Routing picks, per task, the free-before-metered, then fastest, candidate with
 `score >= bar`, no fails, nothing invented, and every run fully graded (all

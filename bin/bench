@@ -500,6 +500,32 @@ def score(case: dict[str, Any], output: str, judge: Endpoint | None,
 # --------------------------------------------------------------------------
 
 
+def fell_back(r: dict[str, Any]) -> bool:
+    """True when an alias candidate's answer came from a fallback rung, not the alias.
+
+    Evidence (the usage journal): the proxy reports the alias itself as the
+    model on a normal answer, and the concrete model of the rung that answered
+    on a fallback (e.g. local-big answered by ollama/<tag>). h._is_fallback is
+    that rule; it lets through names that start with the alias, so the
+    ladder's own rung names (local-big-degraded, local-big-remote) are added.
+    Direct candidates have no ladder: a different reported name there is the
+    endpoint's own spelling, not a fallback.
+    """
+    kind = r.get("kind") or ("alias" if r["candidate"] in (*h.ALIASES, h.REMOTE_ALIAS) else "")
+    if kind != "alias" or not r.get("ok"):
+        return False
+    alias = str(r.get("requested") or r["candidate"])
+    served = str(r.get("model_resolved") or "")
+    return h._is_fallback(served, alias) or served.startswith(alias + "-")
+
+
+def _identity(rs: list[dict[str, Any]]) -> str:
+    """requested -> served, as the table shows it."""
+    requested = str(rs[0].get("requested") or rs[0]["candidate"])
+    served = sorted({str(r.get("model_resolved") or "?") for r in rs if r["ok"]})
+    return requested if served in ([], [requested]) else f"{requested} -> {','.join(served)}"
+
+
 def _complete(result: dict[str, Any]) -> bool:
     # Rows written before "complete" existed: unscored facts mean incomplete.
     return bool(result.get("complete", not result.get("unscored")))
@@ -507,6 +533,10 @@ def _complete(result: dict[str, Any]) -> bool:
 
 def route_problem(t: dict[str, Any], bar: float) -> str:
     """Why a table row cannot be routed to; "" when it can."""
+    if t["fallback"] and t["fallback"] == t["runs"]:
+        return f"every answer came from a fallback ({t['served']})"
+    if t["fallback_only_cases"]:
+        return f"{t['fallback_only_cases']} case(s) answered only by a fallback"
     if t["ungraded"]:
         return f"{t['ungraded']} run(s) not fully graded"
     if t["score"] is None:
@@ -515,6 +545,8 @@ def route_problem(t: dict[str, Any], bar: float) -> str:
         return f"{t['fails']} failed run(s)"
     if t["invented"]:
         return f"{t['invented']} made-up item(s)"
+    if t["p50_ms"] is None:
+        return "no live measurement: every answer came from the proxy cache"
     if t["score"] < bar:
         return f"score {t['score']} < bar {bar}"
     return ""
@@ -525,21 +557,27 @@ def summarize_rows(rows: list[dict[str, Any]], endpoints: dict[str, bool], bar: 
     for r in rows:
         groups.setdefault((r["task"], r["candidate"]), []).append(r)
     table = []
-    for (task, cand), rs in sorted(groups.items()):
+    for (task, cand), every in sorted(groups.items()):
+        # A fallback answer is another model's: it never counts for this
+        # candidate. A cache replay is a real answer but not a real timing.
+        rs = [r for r in every if not fell_back(r)]
         done = [r for r in rs if r["ok"]]
+        live = [r for r in done if not r.get("cached")]
         scores = [r["result"]["score"] for r in done if r["result"].get("score") is not None]
         per_case: dict[str, list[float]] = {}
-        for r in done:
+        for r in live:
             if r["result"].get("score") is not None:
                 per_case.setdefault(r["case"], []).append(r["result"]["score"])
         spread = [statistics.pstdev(v) for v in per_case.values() if len(v) > 1]
-        lat = [r["latency_ms"] for r in done]
-        tps = [r["completion_tokens"] / (r["latency_ms"] / 1000) for r in done
+        lat = [r["latency_ms"] for r in live]
+        tps = [r["completion_tokens"] / (r["latency_ms"] / 1000) for r in live
                if r["latency_ms"] and r["completion_tokens"]]
         fails = sum(1 for r in rs if not r["ok"] or not r["result"].get("format_ok", True))
         facts_total = sum(r["result"].get("facts_total", 0) for r in done)
         t = {
-            "task": task, "candidate": cand, "runs": len(rs),
+            "task": task, "candidate": cand, "served": _identity(every), "runs": len(every),
+            "fallback": len(every) - len(rs),
+            "fallback_only_cases": len({r["case"] for r in every} - {r["case"] for r in rs}),
             "score": round(statistics.mean(scores), 3) if scores else None,
             "worst": round(min(scores), 3) if scores else None,
             "spread": round(statistics.mean(spread), 3) if spread else 0.0,
@@ -548,7 +586,7 @@ def summarize_rows(rows: list[dict[str, Any]], endpoints: dict[str, bool], bar: 
             "invented": sum(r["result"].get("invented_n", 0) for r in done),
             "fails": fails,
             "ungraded": sum(1 for r in done if not _complete(r["result"])),
-            "cached": sum(1 for r in rs if r.get("cached")),
+            "cached": sum(1 for r in every if r.get("cached")),
             "raw_context": sum(1 for r in done if r["result"].get("prod_chunks", 1) > 1),
             "unjudged": sum(1 for r in done if r["task"] == "summarize"
                             and not r["result"].get("judged")),
@@ -567,8 +605,8 @@ def summarize_rows(rows: list[dict[str, Any]], endpoints: dict[str, bool], bar: 
 
 
 def print_summary(summary: dict[str, Any]) -> None:
-    cols = ("task", "candidate", "runs", "score", "worst", "spread", "facts", "invented",
-            "fails", "p50_ms", "tok_s")
+    cols = ("task", "candidate", "served", "runs", "score", "worst", "spread", "facts",
+            "invented", "fails", "cached", "fallback", "p50_ms", "tok_s")
     rows = [[("-" if t[c] is None else str(t[c])) for c in cols] for t in summary["table"]]
     widths = [max(len(c), *(len(r[i]) for r in rows)) if rows else len(c) for i, c in enumerate(cols)]
     print("  ".join(c.ljust(w) for c, w in zip(cols, widths)))
@@ -576,7 +614,11 @@ def print_summary(summary: dict[str, Any]) -> None:
         print("  ".join(v.ljust(w) for v, w in zip(r, widths)))
     for t in summary["table"]:
         if t["cached"]:
-            h.warn(f"{t['candidate']}: {t['cached']} answer(s) came from the proxy cache -- latency is not real")
+            h.warn(f"{t['candidate']} {t['task']}: {t['cached']} answer(s) came from the proxy "
+                   "cache -- left out of latency, tok/s and spread")
+        if t["fallback"]:
+            h.warn(f"{t['candidate']} {t['task']}: {t['fallback']} answer(s) served by a fallback "
+                   f"({t['served']}) -- left out of its ranking")
         if t.get("raw_context"):
             h.warn(f"{t['candidate']} {t['task']}: {t['raw_context']} run(s) on input over "
                    f"{PROD_CHUNK_CHARS:,} chars were one raw call -- bin/local summarize would "
@@ -695,6 +737,7 @@ def main(argv: list[str] | None = None) -> int:
                     result = score(case, reply.text, judge, cfg, args.timeout) if reply.ok else {}
                     row = {
                         "case": case["id"], "task": case["task"], "candidate": ep.name,
+                        "kind": ep.kind, "requested": ep.model or ep.name,
                         "metered": ep.metered, "repeat": rep, "ok": reply.ok, "error": reply.error,
                         "latency_ms": reply.latency_ms, "prompt_tokens": reply.prompt_tokens,
                         "completion_tokens": reply.completion_tokens, "cached": reply.cached,
