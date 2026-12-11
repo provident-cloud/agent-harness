@@ -510,6 +510,30 @@ def _(b, cases):  # noqa: ANN001, ANN202
     return routing["classify"] is None and "fallback" in t["local-big"]["why"]
 
 
+@unit("cached answers do not lift the score: one live 0.5 and three cached 1.0")
+def _(b, cases):  # noqa: ANN001, ANN202
+    rows = [row("classify", "a", 100, HALF)] + [row("classify", "a", 1, FULL, cached=True)] * 3
+    routing, t = routed(b, rows)
+    return t["a"]["score"] == 0.5 and routing["classify"] is None
+
+
+@unit("score is the mean of case means, so uneven fallback coverage cannot skew it")
+def _(b, cases):  # noqa: ANN001, ANN202
+    rows = ([row("classify", "local-big", 100, FULL, case="easy", kind="alias")] * 3
+            + [row("classify", "local-big", 100, HALF, case="hard", kind="alias")]
+            + [row("classify", "local-big", 100, FULL, case="hard", kind="alias",
+                   model_resolved="ollama/small:7b")] * 2)
+    routing, t = routed(b, rows)
+    return t["local-big"]["score"] == 0.75 and routing["classify"] is None
+
+
+@unit("every case needs a live answer: a cached-only case blocks routing")
+def _(b, cases):  # noqa: ANN001, ANN202
+    routing, t = routed(b, [row("classify", "a", 100, FULL, case="c1"),
+                            row("classify", "a", 1, FULL, case="c2", cached=True)])
+    return routing["classify"] is None and t["a"]["cases"] == "1/2" and "no live answer" in t["a"]["why"]
+
+
 # -- destinations: where case text goes ----------------------------------------
 
 @unit("destination labels for direct endpoints")

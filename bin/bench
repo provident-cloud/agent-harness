@@ -607,8 +607,11 @@ def route_problem(t: dict[str, Any], bar: float) -> str:
     """Why a table row cannot be routed to; "" when it can."""
     if t["fallback"] and t["fallback"] == t["runs"]:
         return f"every answer came from a fallback ({t['served']})"
-    if t["fallback_only_cases"]:
-        return f"{t['fallback_only_cases']} case(s) answered only by a fallback"
+    if t["p50_ms"] is None and t["cached"]:
+        return "no live measurement: every answer came from the proxy cache"
+    if t["unmeasured_cases"]:
+        return (f"{t['unmeasured_cases']} case(s) with no live answer of its own "
+                "(only cached, fallback or failed runs)")
     if t["ungraded"]:
         return f"{t['ungraded']} run(s) not fully graded"
     if t["score"] is None:
@@ -617,8 +620,6 @@ def route_problem(t: dict[str, Any], bar: float) -> str:
         return f"{t['fails']} failed run(s)"
     if t["invented"]:
         return f"{t['invented']} made-up item(s)"
-    if t["p50_ms"] is None:
-        return "no live measurement: every answer came from the proxy cache"
     if t["score"] < bar:
         return f"score {t['score']} < bar {bar}"
     return ""
@@ -631,15 +632,21 @@ def summarize_rows(rows: list[dict[str, Any]], endpoints: dict[str, bool], bar: 
     table = []
     for (task, cand), every in sorted(groups.items()):
         # A fallback answer is another model's: it never counts for this
-        # candidate. A cache replay is a real answer but not a real timing.
+        # candidate. A cache replay may not be this model's answer either, and
+        # its timing is not real. So quality, speed and spread come only from
+        # live answers of its own. Failures, made-up items and grading gaps
+        # count from every attributable run, cached ones included.
         rs = [r for r in every if not fell_back(r)]
         done = [r for r in rs if r["ok"]]
         live = [r for r in done if not r.get("cached")]
-        scores = [r["result"]["score"] for r in done if r["result"].get("score") is not None]
         per_case: dict[str, list[float]] = {}
         for r in live:
             if r["result"].get("score") is not None:
                 per_case.setdefault(r["case"], []).append(r["result"]["score"])
+        # Per case first, then across cases: repeats or fallbacks on one case
+        # must not change how much that case weighs.
+        case_means = [statistics.mean(v) for v in per_case.values()]
+        scores = [x for v in per_case.values() for x in v]
         spread = [statistics.pstdev(v) for v in per_case.values() if len(v) > 1]
         lat = [r["latency_ms"] for r in live]
         tps = [r["completion_tokens"] / (r["latency_ms"] / 1000) for r in live
@@ -649,8 +656,9 @@ def summarize_rows(rows: list[dict[str, Any]], endpoints: dict[str, bool], bar: 
         t = {
             "task": task, "candidate": cand, "served": _identity(every), "runs": len(every),
             "fallback": len(every) - len(rs),
-            "fallback_only_cases": len({r["case"] for r in every} - {r["case"] for r in rs}),
-            "score": round(statistics.mean(scores), 3) if scores else None,
+            "cases": f"{len(per_case)}/{len({r['case'] for r in every})}",
+            "unmeasured_cases": len({r["case"] for r in every} - set(per_case)),
+            "score": round(statistics.mean(case_means), 3) if case_means else None,
             "worst": round(min(scores), 3) if scores else None,
             "spread": round(statistics.mean(spread), 3) if spread else 0.0,
             "facts": (f"{sum(r['result'].get('facts_scored', 0) for r in done)}/{facts_total}"
@@ -677,7 +685,7 @@ def summarize_rows(rows: list[dict[str, Any]], endpoints: dict[str, bool], bar: 
 
 
 def print_summary(summary: dict[str, Any]) -> None:
-    cols = ("task", "candidate", "served", "runs", "score", "worst", "spread", "facts",
+    cols = ("task", "candidate", "served", "runs", "cases", "score", "worst", "spread", "facts",
             "invented", "fails", "cached", "fallback", "p50_ms", "tok_s")
     rows = [[("-" if t[c] is None else str(t[c])) for c in cols] for t in summary["table"]]
     widths = [max(len(c), *(len(r[i]) for r in rows)) if rows else len(c) for i, c in enumerate(cols)]
