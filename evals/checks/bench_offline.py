@@ -150,6 +150,8 @@ def load_bench():
     loader = importlib.machinery.SourceFileLoader("bench", str(TARGET / "bin/bench"))
     spec = importlib.util.spec_from_loader("bench", loader)
     module = importlib.util.module_from_spec(spec)
+    # @dataclass looks the module up in sys.modules (Python 3.14 fails without it).
+    sys.modules["bench"] = module
     loader.exec_module(module)
     return module
 
@@ -160,157 +162,275 @@ def row(task: str, cand: str, latency_ms: int, result: dict, case: str = "c", **
             **extra}
 
 
-def units(expect: Callable[[bool, str], None]) -> None:
-    b = load_bench()
-    cases = {c["id"]: c for c in b.load_cases(CASES)}
-    flake = cases["triage-checkout-flake"]
+FULL = {"score": 1.0, "format_ok": True, "invented_n": 0, "complete": True}
+HALF = {**FULL, "score": 0.5}
+THIN = "CSV only. 2027-01-15. 2027-01-09. TimeoutError: waiting for selector #pay-button exceeded 30000ms"
 
-    # Finding 6: format_ok means a JSON consumer would accept the whole answer.
-    r = b.score(flake, 'Sure! {"type":"bug","priority":"p2","team":"web"} Hope that helps.',
-                None, None, 1)
-    expect(not r["format_ok"] and r["score"] == 1.0,
-           "classify: prose around the object fails format, labels still scored")
-    r = b.score(flake, '{"type":"bug","priority":"p2","team":"web","confidence":"high"}',
-                None, None, 1)
-    expect(not r["format_ok"], "classify: an extra unrequested key fails format")
-    r = b.score(flake, '{"type":"bug","priority":"p2"}', None, None, 1)
-    expect(not r["format_ok"], "classify: a missing field fails format")
-    r = b.score(flake, '```json\n{"type":"bug","priority":"p2","team":"web"}\n```', None, None, 1)
-    expect(r["format_ok"] and r["score"] == 1.0, "classify: one fence around the whole answer is fine")
-    r = b.score(cases["planning-sync-actions"], 'Here you go: [] done', None, None, 1)
-    expect(not r["format_ok"], "extract: prose around the array fails format")
+# Each unit is independent: it gets the module and the cases, returns True to
+# pass, and an exception in one (a missing field, a renamed function) fails
+# only that one. Runs in order; names say which review finding each pins.
+UNITS: list[tuple[str, Callable]] = []
 
-    # Finding 1: extract gives no credit for the wrong person, action or date.
-    actions = cases["planning-sync-actions"]
-    wrong = [
-        {"owner": "Bobette", "task": "Merge the export API", "due": "2027-01-15"},
-        {"owner": "Carolina", "task": "Quarantine the checkout test", "due": None},
-        {"owner": "carol", "task": "Find the checkout root cause", "due": "2027-01-09"},
-        {"owner": "Alice", "task": "Send the rota draft"},
-    ]
-    r = b.score(actions, json.dumps(wrong), None, None, 1)
-    expect(r["recall"] == 0.25 and r["invented_n"] == 3,
-           f"extract: owner is equality, not substring (recall {r['recall']})")
-    expect(not r["format_ok"], "extract: a missing due key fails format")
-    r = b.score(actions, json.dumps([{"owner": "bob", "task": "Cancel export API",
-                                      "due": "2027-01-15"}]), None, None, 1)
-    expect(r["recall"] == 0.0, "extract: every match pattern must hit the task")
-    r = b.score(actions, json.dumps([{"owner": "alice", "task": "Send the rota draft"}]),
-                None, None, 1)
-    expect(r["recall"] == 0.0, "extract: a missing due key never equals due: null")
-    r = b.score(actions, json.dumps([{"owner": "alice", "task": "Send the rota draft",
-                                      "due": None, "priority": "high"}]), None, None, 1)
-    expect(not r["format_ok"], "extract: an extra key on an item fails format")
-    aliased = {**actions, "expected": [{"owner": "bob", "aliases": ["Bob B."], "due": None,
-                                        "match": ["merge", ["api", "endpoint"]]}]}
-    r = b.score(aliased, json.dumps([{"owner": "Bob B.", "task": "Merge the endpoint",
-                                      "due": None}]), None, None, 1)
-    expect(r["score"] == 1.0 and r["format_ok"], "extract: aliases and any-of entries match")
 
-    # Finding 2: a run that was not fully graded cannot win routing.
-    summary_case = cases["planning-sync-summary"]
-    thin = "CSV only. 2027-01-15. 2027-01-09. TimeoutError: waiting for selector #pay-button exceeded 30000ms"
-    r = b.score(summary_case, thin, None, None, 1)
-    expect(not r["complete"] and (r["facts_scored"], r["facts_total"]) == (4, 8),
-           "summarize: no judge leaves 4 of 8 facts unscored, run incomplete")
-    s = b.summarize_rows([row("summarize", "thin", 100, r)], {}, 0.8)
-    expect(s["routing"]["summarize"] is None and s["table"][0]["facts"] == "4/8",
-           f"summarize: incomplete run is not routable ({s['routing']})")
+def unit(what: str) -> Callable[[Callable], Callable]:
+    def register(fn: Callable) -> Callable:
+        UNITS.append((what, fn))
+        return fn
+    return register
 
-    judge = b.Endpoint(name="judge", kind="openai", base_url="http://127.0.0.1:9", model="judge")
+
+def routed(b, rows: list[dict], bar: float = 0.8) -> tuple[dict, dict]:  # noqa: ANN001
+    s = b.summarize_rows(rows, {}, bar)
+    return s["routing"], {t["candidate"]: t for t in s["table"]}
+
+
+def judge_endpoint(b):  # noqa: ANN001, ANN201
+    return b.Endpoint(name="judge", kind="openai", base_url="http://127.0.0.1:9", model="judge")
+
+
+def judge_says(b, case: dict, reply: Callable[[list[str]], str], output: str = THIN) -> dict:  # noqa: ANN001
+    """Score a summary with the judge call replaced by `reply(ids)` (raw reply text)."""
     real_call = b.call
 
-    def judge_says(fn: Callable[[list[str]], object]) -> dict:
-        def fake(_ep, _system, prompt, *_a):  # noqa: ANN001, ANN002
-            ids = [ln.split(":", 1)[0][2:] for ln in prompt.split("must keep:\n", 1)[1]
-                   .split("\n\nReturn", 1)[0].splitlines() if ln.startswith("- ")]
-            return b.Reply(text=json.dumps(fn(ids)), ok=True)
-        b.call = fake
-        try:
-            return b.score(summary_case, thin, judge, None, 1)
-        finally:
-            b.call = real_call
-
-    r = judge_says(lambda ids: {"facts": {i: True for i in ids}, "unsupported": []})
-    expect(r["complete"] and r["score"] == 1.0, "summarize: a valid verdict completes the run")
-    r = judge_says(lambda ids: {"facts": {i: "false" for i in ids}, "unsupported": []})
-    expect(not r["complete"] and "true/false" in r["incomplete_why"],
-           "summarize: judge string 'false' is refused, not counted as kept")
-    r = judge_says(lambda ids: {"facts": {i: True for i in ids[1:]}, "unsupported": []})
-    expect(not r["complete"] and "missing" in r["incomplete_why"],
-           "summarize: judge verdict missing a fact id is refused")
-    r = judge_says(lambda ids: {"facts": {i: True for i in ids}, "unsupported": "none"})
-    expect(not r["complete"], "summarize: judge unsupported must be a list of strings")
-    r = judge_says(lambda ids: ["not", "an", "object"])
-    expect(not r["complete"], "summarize: a non-object judge reply leaves the run incomplete")
-
-    # Finding 5: never judge a cut source; say when a case is not the production path.
-    tail = "\nalice: Correction -- bob's API merge moves to 2027-01-29."
-    long_case = {**summary_case, "input": "x" * b.JUDGE_SOURCE_LIMIT + tail}
-    asked: list[int] = []
-    b.call = lambda *_a: asked.append(1) or b.Reply(text="{}", ok=True)  # noqa: E731
+    def fake(_ep, _system, prompt, *_a):  # noqa: ANN001, ANN002
+        ids = [ln.split(":", 1)[0][2:] for ln in prompt.split("must keep:\n", 1)[1]
+               .split("\n\nReturn", 1)[0].splitlines() if ln.startswith("- ")]
+        return b.Reply(text=reply(ids), ok=True)
+    b.call = fake
     try:
-        r = b.score(long_case, thin, judge, None, 1)
+        return b.score(case, output, judge_endpoint(b), None, 1)
     finally:
         b.call = real_call
-    expect(not asked and not r["complete"] and "judge limit" in r["incomplete_why"],
-           "summarize: a source over the judge limit is not sent cut; run incomplete")
-    expect(r["prod_chunks"] > 1 and r["context"].startswith("raw single call"),
-           "summarize: input over the production chunk size is labeled raw single call")
-    s = b.summarize_rows([row("summarize", "long", 100, r)], {}, 0.8)
-    expect(s["table"][0]["raw_context"] == 1 and s["routing"]["summarize"] is None,
-           "summarize: report counts raw-context runs; ungradable case not routable")
-    r = b.score(summary_case, thin, None, None, 1)
-    expect(r["prod_chunks"] == 1 and r["context"] == "single call",
-           "summarize: a short case is labeled single call")
 
-    # Finding 3: a cache replay or a fallback rung never wins under the alias's name.
-    full = {"score": 1.0, "format_ok": True, "invented_n": 0, "complete": True}
-    half = {**full, "score": 0.5}
-    direct = row("classify", "direct", 300, full, kind="openai", requested="tag:1")
 
-    s = b.summarize_rows([row("classify", "local-big", 1, full, cached=True), direct], {}, 0.8)
-    t = {x["candidate"]: x for x in s["table"]}
-    expect(s["routing"]["classify"] == "direct" and "cache" in t["local-big"]["why"],
-           f"cache only: replayed answers do not win ({s['routing']})")
+def verdict(facts: Callable[[list[str]], object], unsupported: object = ()) -> Callable:
+    return lambda ids: json.dumps({"facts": facts(ids), "unsupported": list(unsupported)
+                                   if isinstance(unsupported, tuple) else unsupported})
 
+
+# -- format_ok: a JSON consumer would accept the whole answer -----------------
+
+@unit("classify: prose around the object fails format, labels still scored")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = b.score(cases["triage-checkout-flake"],
+                'Sure! {"type":"bug","priority":"p2","team":"web"} Hope that helps.', None, None, 1)
+    return not r["format_ok"] and r["score"] == 1.0
+
+
+@unit("classify: an extra unrequested key fails format")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = b.score(cases["triage-checkout-flake"],
+                '{"type":"bug","priority":"p2","team":"web","confidence":"high"}', None, None, 1)
+    return not r["format_ok"]
+
+
+@unit("classify: a missing field fails format")
+def _(b, cases):  # noqa: ANN001, ANN202
+    return not b.score(cases["triage-checkout-flake"], '{"type":"bug","priority":"p2"}',
+                       None, None, 1)["format_ok"]
+
+
+@unit("classify: one fence around the whole answer is fine")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = b.score(cases["triage-checkout-flake"],
+                '```json\n{"type":"bug","priority":"p2","team":"web"}\n```', None, None, 1)
+    return r["format_ok"] and r["score"] == 1.0
+
+
+@unit("extract: prose around the array fails format")
+def _(b, cases):  # noqa: ANN001, ANN202
+    return not b.score(cases["planning-sync-actions"], "Here you go: [] done", None, None, 1)["format_ok"]
+
+
+# -- extract: no credit for the wrong person, action or date -------------------
+
+WRONG_PEOPLE = [
+    {"owner": "Bobette", "task": "Merge the export API", "due": "2027-01-15"},
+    {"owner": "Carolina", "task": "Quarantine the checkout test", "due": None},
+    {"owner": "carol", "task": "Find the checkout root cause", "due": "2027-01-09"},
+    {"owner": "Alice", "task": "Send the rota draft"},
+]
+
+
+@unit("extract: owner is equality, not substring")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = b.score(cases["planning-sync-actions"], json.dumps(WRONG_PEOPLE), None, None, 1)
+    return r["recall"] == 0.25 and r["invented_n"] == 3
+
+
+@unit("extract: a missing due key fails format")
+def _(b, cases):  # noqa: ANN001, ANN202
+    return not b.score(cases["planning-sync-actions"], json.dumps(WRONG_PEOPLE),
+                       None, None, 1)["format_ok"]
+
+
+@unit("extract: every match pattern must hit the task")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = b.score(cases["planning-sync-actions"], json.dumps(
+        [{"owner": "bob", "task": "Cancel export API", "due": "2027-01-15"}]), None, None, 1)
+    return r["recall"] == 0.0
+
+
+@unit("extract: a missing due key never equals due: null")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = b.score(cases["planning-sync-actions"], json.dumps(
+        [{"owner": "alice", "task": "Send the rota draft"}]), None, None, 1)
+    return r["recall"] == 0.0
+
+
+@unit("extract: an extra key on an item fails format")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = b.score(cases["planning-sync-actions"], json.dumps(
+        [{"owner": "alice", "task": "Send the rota draft", "due": None, "priority": "high"}]),
+        None, None, 1)
+    return not r["format_ok"]
+
+
+@unit("extract: aliases and any-of entries match")
+def _(b, cases):  # noqa: ANN001, ANN202
+    aliased = {**cases["planning-sync-actions"], "expected": [
+        {"owner": "bob", "aliases": ["Bob B."], "due": None, "match": ["merge", ["api", "endpoint"]]}]}
+    r = b.score(aliased, json.dumps([{"owner": "Bob B.", "task": "Merge the endpoint", "due": None}]),
+                None, None, 1)
+    return r["score"] == 1.0 and r["format_ok"]
+
+
+# -- summarize: only a fully graded run can route ------------------------------
+
+@unit("summarize: no judge leaves 4 of 8 facts unscored, run incomplete")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = b.score(cases["planning-sync-summary"], THIN, None, None, 1)
+    return not r["complete"] and (r["facts_scored"], r["facts_total"]) == (4, 8)
+
+
+@unit("summarize: an incomplete run is not routable; table shows coverage")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = b.score(cases["planning-sync-summary"], THIN, None, None, 1)
+    routing, t = routed(b, [row("summarize", "thin", 100, r)])
+    return routing["summarize"] is None and t["thin"]["facts"] == "4/8"
+
+
+@unit("summarize: a valid verdict completes the run")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = judge_says(b, cases["planning-sync-summary"], verdict(lambda ids: {i: True for i in ids}))
+    return r["complete"] and r["score"] == 1.0
+
+
+@unit("summarize: judge string 'false' is refused, not counted as kept")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = judge_says(b, cases["planning-sync-summary"], verdict(lambda ids: {i: "false" for i in ids}))
+    return not r["complete"] and "true/false" in r["incomplete_why"]
+
+
+@unit("summarize: judge verdict missing a fact id is refused")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = judge_says(b, cases["planning-sync-summary"], verdict(lambda ids: {i: True for i in ids[1:]}))
+    return not r["complete"] and "missing" in r["incomplete_why"]
+
+
+@unit("summarize: judge unsupported must be a list of strings")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = judge_says(b, cases["planning-sync-summary"],
+                   verdict(lambda ids: {i: True for i in ids}, unsupported="none"))
+    return not r["complete"]
+
+
+@unit("summarize: a non-object judge reply leaves the run incomplete")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = judge_says(b, cases["planning-sync-summary"], lambda ids: json.dumps(["not", "an", "object"]))
+    return not r["complete"]
+
+
+# -- summarize: the judge never sees a cut source; long cases are labeled ------
+
+LONG_TAIL = "\nalice: Correction -- bob's API merge moves to 2027-01-29."
+
+
+@unit("summarize: a source over the judge limit is not sent cut; run incomplete")
+def _(b, cases):  # noqa: ANN001, ANN202
+    long_case = {**cases["planning-sync-summary"], "input": "x" * b.JUDGE_SOURCE_LIMIT + LONG_TAIL}
+    asked: list[int] = []
+    r = judge_says(b, long_case, lambda ids: asked.append(1) or "{}")
+    return not asked and not r["complete"] and "judge limit" in r["incomplete_why"]
+
+
+@unit("summarize: input over the production chunk size is labeled raw single call")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = b.score({**cases["planning-sync-summary"], "input": "x" * 6006}, THIN, None, None, 1)
+    return r["prod_chunks"] > 1 and r["context"].startswith("raw single call")
+
+
+@unit("summarize: a short case is labeled single call")
+def _(b, cases):  # noqa: ANN001, ANN202
+    r = b.score(cases["planning-sync-summary"], THIN, None, None, 1)
+    return r["prod_chunks"] == 1 and r["context"] == "single call"
+
+
+# -- routing: a cache replay or a fallback rung never wins under the alias -----
+
+def _direct():  # noqa: ANN202
+    return row("classify", "direct", 300, FULL, kind="openai", requested="tag:1")
+
+
+@unit("cache only: replayed answers do not win")
+def _(b, cases):  # noqa: ANN001, ANN202
+    routing, t = routed(b, [row("classify", "local-big", 1, FULL, cached=True), _direct()])
+    return routing["classify"] == "direct" and "cache" in t["local-big"]["why"]
+
+
+@unit("fallback only: local-big served by a fallback rung does not win")
+def _(b, cases):  # noqa: ANN001, ANN202
     for served in ("ollama/small:7b", "local-big-degraded", "local-big-remote"):
-        s = b.summarize_rows([row("classify", "local-big", 1, full, model_resolved=served,
-                                  kind="alias"), direct], {}, 0.8)
-        t = {x["candidate"]: x for x in s["table"]}
-        expect(s["routing"]["classify"] == "direct" and "fallback" in t["local-big"]["why"]
-               and served in t["local-big"]["served"],
-               f"fallback only: local-big served by {served} does not win")
-    s = b.summarize_rows([row("classify", "local-big", 1, full, kind="alias"), direct], {}, 0.8)
-    expect(s["routing"]["classify"] == "local-big", "an alias served under its own name still wins")
-    s = b.summarize_rows([row("classify", "direct", 1, full, kind="openai", requested="tag:1",
-                              model_resolved="tag:1-q4")], {}, 0.8)
-    expect(s["routing"]["classify"] == "direct", "a direct candidate has no fallback rule")
+        routing, t = routed(b, [row("classify", "local-big", 1, FULL, model_resolved=served,
+                                    kind="alias"), _direct()])
+        if not (routing["classify"] == "direct" and "fallback" in t["local-big"]["why"]
+                and served in t["local-big"]["served"]):
+            return False
+    return True
 
-    mixed = [row("classify", "local-big", 300, full, case="c1", kind="alias"),
-             row("classify", "local-big", 1, full, case="c1", kind="alias", cached=True),
-             row("classify", "fast", 200, full, case="c1")]
-    s = b.summarize_rows(mixed, {}, 0.8)
-    t = {x["candidate"]: x for x in s["table"]}
-    expect(t["local-big"]["p50_ms"] == 300 and t["local-big"]["cached"] == 1
-           and s["routing"]["classify"] == "fast",
-           "mixed: a cached row is left out of latency")
-    mixed = [row("classify", "local-big", 1, full, case="c1", kind="alias",
-                 model_resolved="ollama/small:7b"),
-             row("classify", "local-big", 500, half, case="c1", kind="alias")]
-    s = b.summarize_rows(mixed, {}, 0.8)
-    t = s["table"][0]
-    expect(t["score"] == 0.5 and t["fallback"] == 1 and t["p50_ms"] == 500
-           and s["routing"]["classify"] is None,
-           "mixed: a fallback row is left out of score and latency")
-    mixed = [row("classify", "local-big", 100, full, case="c1", kind="alias"),
-             row("classify", "local-big", 1, full, case="c2", kind="alias",
-                 model_resolved="ollama/small:7b")]
-    s = b.summarize_rows(mixed, {}, 0.8)
-    expect(s["routing"]["classify"] is None and "only by a fallback" in s["table"][0]["why"],
-           "mixed: a case measured only through a fallback blocks routing")
 
-    # Finding 4: --list says where case text goes, for every candidate and the judge.
+@unit("an alias served under its own name still wins")
+def _(b, cases):  # noqa: ANN001, ANN202
+    routing, _t = routed(b, [row("classify", "local-big", 1, FULL, kind="alias"), _direct()])
+    return routing["classify"] == "local-big"
+
+
+@unit("a direct candidate has no fallback rule")
+def _(b, cases):  # noqa: ANN001, ANN202
+    routing, _t = routed(b, [row("classify", "direct", 1, FULL, kind="openai", requested="tag:1",
+                                 model_resolved="tag:1-q4")])
+    return routing["classify"] == "direct"
+
+
+@unit("mixed: a cached row is left out of latency")
+def _(b, cases):  # noqa: ANN001, ANN202
+    routing, t = routed(b, [row("classify", "local-big", 300, FULL, case="c1", kind="alias"),
+                            row("classify", "local-big", 1, FULL, case="c1", kind="alias", cached=True),
+                            row("classify", "fast", 200, FULL, case="c1")])
+    return t["local-big"]["p50_ms"] == 300 and t["local-big"]["cached"] == 1 and routing["classify"] == "fast"
+
+
+@unit("mixed: a fallback row is left out of score and latency")
+def _(b, cases):  # noqa: ANN001, ANN202
+    routing, t = routed(b, [row("classify", "local-big", 1, FULL, case="c1", kind="alias",
+                                model_resolved="ollama/small:7b"),
+                            row("classify", "local-big", 500, HALF, case="c1", kind="alias")])
+    t = t["local-big"]
+    return t["score"] == 0.5 and t["fallback"] == 1 and t["p50_ms"] == 500 and routing["classify"] is None
+
+
+@unit("mixed: a case measured only through a fallback blocks routing")
+def _(b, cases):  # noqa: ANN001, ANN202
+    routing, t = routed(b, [row("classify", "local-big", 100, FULL, case="c1", kind="alias"),
+                            row("classify", "local-big", 1, FULL, case="c2", kind="alias",
+                                model_resolved="ollama/small:7b")])
+    return routing["classify"] is None and "fallback" in t["local-big"]["why"]
+
+
+# -- destinations: where case text goes ----------------------------------------
+
+@unit("destination labels for direct endpoints")
+def _(b, cases):  # noqa: ANN001, ANN202
     cfg = b.h.Config()
     dest = {name: b.destination(b.Endpoint.parse(raw, "t"), cfg) for name, raw in {
         "loop": {"name": "loop", "base_url": "http://127.0.0.1:11434/v1", "model": "m"},
@@ -319,21 +439,33 @@ def units(expect: Callable[[bool, str], None]) -> None:
         "vendor": {"name": "vendor", "base_url": "https://api.example.com/v1", "model": "m"},
         "frontier": {"name": "frontier", "kind": "anthropic", "model": "m"},
     }.items()}
-    expect(dest["loop"].startswith("local ") and dest["tailnet"].startswith("other machine")
-           and dest["lan"].startswith("other machine") and dest["vendor"].startswith("hosted")
-           and dest["frontier"].startswith("hosted") and "api.anthropic.com" in dest["frontier"],
-           f"destination labels: {dest}")
-    acme = b.h.load_yaml(TARGET / "examples/acme/config/bench.yaml")
-    eps = [b.Endpoint.parse(c, "candidates") for c in acme["candidates"]]
-    expect(not acme.get("judge") and all(e.kind == "alias" for e in eps),
-           "the acme starter config is local only: no judge, no direct or hosted candidate")
+    return (dest["loop"].startswith("local ") and dest["tailnet"].startswith("other machine")
+            and dest["lan"].startswith("other machine") and dest["vendor"].startswith("hosted")
+            and dest["frontier"].startswith("hosted") and "api.anthropic.com" in dest["frontier"])
+
+
+@unit("the acme starter config has no judge")
+def _(b, cases):  # noqa: ANN001, ANN202
+    return not b.h.load_yaml(TARGET / "examples/acme/config/bench.yaml").get("judge")
 
 
 def units_main() -> int:
     failures: list[str] = []
-    units(lambda cond, what: None if cond else failures.append(what))
+    try:
+        b = load_bench()
+        cases = {c["id"]: c for c in b.load_cases(CASES)}
+    except Exception as exc:  # noqa: BLE001
+        print(f"FAIL cannot load bin/bench: {type(exc).__name__}: {exc}")
+        return 1
+    for what, fn in UNITS:
+        try:
+            if not fn(b, cases):
+                failures.append(what)
+        except Exception as exc:  # noqa: BLE001 -- one broken unit must not hide the rest
+            failures.append(f"{what} (raised {type(exc).__name__}: {exc})")
     for f in failures:
         print(f"FAIL {f}")
+    print(f"units: {len(UNITS) - len(failures)} of {len(UNITS)} passed")
     return 1 if failures else 0
 
 

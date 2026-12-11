@@ -50,6 +50,9 @@ def _load_local_module():
     loader = importlib.machinery.SourceFileLoader("harness_local", str(path))
     spec = importlib.util.spec_from_loader("harness_local", loader)
     module = importlib.util.module_from_spec(spec)
+    # Registered first, as the import system does: @dataclass and friends look
+    # the module up in sys.modules while it runs (Python 3.14 fails without it).
+    sys.modules["harness_local"] = module
     loader.exec_module(module)
     return module
 
