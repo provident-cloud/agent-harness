@@ -281,6 +281,27 @@ that were never re-computed.
 - **No plugin/config framework.** One `config/` dir and one overrides file. If genericity
   starts demanding a templating engine, the abstraction line is in the wrong place.
 
+## Org watch (optional, off by default)
+
+Org watch gives a GitHub repo an unattended worker that fixes issues and opens
+pull requests, and nothing starts without two people-held keys. It watches
+every **new** repo of an owner (`org_watch.owners`), or only the repos you name
+(`org_watch.repos`).
+
+```mermaid
+flowchart LR
+    NEW([new or named repo]) --> Q[quarantine<br/>cloned, not indexed]
+    Q -- "key 1: approver's signed<br/>.agent/autonomy.yaml" --> P[pending]
+    P -- "key 2: bin/org-watch trust<br/>at a terminal" --> T[trusted]
+    T --> W["watch-tick gates every run<br/>STOP, trust, budget, slots"]
+    W --> PR([branch + pull request])
+    T -. "key lost, trust files changed,<br/>direct push" .-> P
+```
+
+Workers never merge. `bin/org-watch off` stops every job and worker at once,
+and stays stopped across reboots. Setup, diagrams and troubleshooting:
+[`docs/ORG-WATCH.md`](docs/ORG-WATCH.md).
+
 ## Repo map
 
 ```
@@ -333,7 +354,7 @@ proxy state.
 | `bin/litellm-agent` | Install the proxy as a LaunchAgent so it survives reboots and crashes: `install`, `uninstall`, `start`, `stop`, `restart`, `status`. Once installed it **owns** the proxy — `setup.sh --stop` becomes a no-op, so use `restart` here to pick up an edited profile. |
 | `bin/litellm-serve` | Foreground proxy for launchd; takes no arguments and is not meant to be run by hand. `bin/litellm-agent` invokes it. |
 | `bin/issue-watch` | Run a repo's own poll script on an interval, unattended: `install --repo <path>`, `status`, `list`, `logs`, `run`, `start`/`stop`/`restart`, `uninstall`. Refuses to install a job whose environment would fail every tick. See [`docs/USING.md`](docs/USING.md). |
-| `bin/org-watch` | Watch GitHub owners for **new** repos and onboard each one only after two keys: an approver's signed enablement commit, then `trust` at a terminal. `discover`, `tick`, `trust`, `revoke`, `status`, `off`/`on`, `install`/`uninstall`, `scaffold`. Off unless `org_watch.enabled`. See [`docs/USING.md`](docs/USING.md#org-watch-new-repos-onboarded-with-two-keys). |
+| `bin/org-watch` | Watch GitHub owners for **new** repos and onboard each one only after two keys: an approver's signed enablement commit, then `trust` at a terminal. `discover`, `tick`, `trust`, `revoke`, `status`, `off`/`on`, `install`/`uninstall`, `scaffold`. Off unless `org_watch.enabled`. See [`docs/ORG-WATCH.md`](docs/ORG-WATCH.md). |
 | `bin/watch-tick` | The gate in front of every run org watch starts: STOP, trust, budget, slots, a scrubbed environment. Run by launchd, not by hand. |
 
 Every script takes `--help`, and the help text is the reference.

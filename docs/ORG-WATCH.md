@@ -1,0 +1,224 @@
+# Org watch
+
+Org watch gives a GitHub repo an unattended worker that fixes issues and opens
+pull requests. It does this only after two people-held keys. It is off unless
+`org_watch.enabled: true` is set in `config/harness.yaml`.
+
+This guide has the parts, the lifecycle of a repo, a setup walkthrough, and
+fixes for common failures. Exact flags: `bin/org-watch --help`.
+
+## What it watches
+
+| Setting | Watches | Baseline |
+|---|---|---|
+| `owners: [acme]` | Every repo the owner **creates after** the first real tick. | Repos that exist at the first tick are recorded and never onboarded. |
+| `repos: [acme/api]` | Only the named repos, from any owner. The owner is never listed in full. | Does not apply: naming a repo is the opt-in. |
+
+Use `owners` for an org you run. Use `repos` for an org you work in but do not
+run: org watch then reads only the repos you name. You can use both.
+
+## The parts
+
+Org watch is a few small jobs on one Mac, started by launchd. No part stays in
+memory between ticks.
+
+```mermaid
+flowchart LR
+    LD([launchd]) -- every interval --> TICK["bin/org-watch tick"]
+    TICK -- list / view repos,<br/>check both keys --> GH[(GitHub)]
+    TICK -- clone new repos --> Q[quarantine dir<br/>not indexed]
+    TICK -- trusted: install<br/>untrusted: remove --> W([managed watch<br/>one per trusted repo])
+    W -- every worker.interval --> WT["bin/watch-tick"]
+    WT -- every gate passes --> POLL["repo's poll script<br/>(.claude/dev-loop/poll)"]
+    POLL -- branch + pull request --> GH
+    WT -. STOP, untrusted, suspended,<br/>over budget, no slot .-> SKIP[skip + journal]
+```
+
+- **`bin/org-watch tick`** decides which repos get a worker. It never runs a
+  model.
+- **`bin/watch-tick`** is the gate in front of every unattended run. It checks
+  the gates, scrubs the environment, starts the poll script, and records the cost.
+- **The poll script** belongs to the repo. Its policy (which issues, how to fix
+  them) is the repo's, not the harness's.
+
+## The lifecycle of a repo
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> baseline: existed at first tick (owners)
+    baseline --> [*]: never onboarded
+    [*] --> quarantine: new, or named in repos
+    quarantine --> pending: cloned outside the workspace
+    pending --> trusted: key 1 + key 2
+    trusted --> pending: key lost, surface changed, direct push, revoke
+    trusted --> suspended: API error in a check
+    suspended --> trusted: next good check
+    quarantine --> blocked: clone failed 3x, or path conflict
+    blocked --> quarantine: unblock
+```
+
+| State | Worker runs? | In `repos.yaml` and the index? |
+|---|---|---|
+| quarantine, pending | No | No |
+| trusted | Yes, through `watch-tick` | Yes |
+| suspended | No (its watch stays; `watch-tick` refuses) | Yes |
+| blocked, conflict | No | No |
+
+Both keys are checked again on **every** tick. Losing either one sends the repo
+back to pending, and its watch is removed on the same tick.
+
+## The two keys
+
+```mermaid
+sequenceDiagram
+    actor A as Approver
+    participant R as Repo (GitHub)
+    participant T as org-watch tick
+    participant K as bin/org-watch trust
+    A->>R: signed commit of .agent/autonomy.yaml<br/>on the default branch
+    T->>R: read the newest commit of that file
+    R-->>T: author, committer, signature, contents
+    Note over T: key 1 holds: author is an approver,<br/>committer = author, signature verified
+    A->>K: trust --repo NAME (at a terminal)
+    K->>R: re-check key 1 and the branch rules
+    K-->>A: trust surface: files + fingerprint
+    A->>K: types the repo name
+    Note over K: key 2 held: fingerprint stored,<br/>repo moved into the workspace
+    T->>T: next tick installs the managed watch
+```
+
+**Key 1** is in the repo, so it is reviewable and leaves a trace. The enablement
+file says whose issues, which label, and limits. Those limits can only be lower
+than the harness caps. See [`examples/acme/org-watch/autonomy.yaml`](../examples/acme/org-watch/autonomy.yaml).
+
+**Key 2** is on the machine, and it needs a person at a terminal. It
+fingerprints the **trust surface**: the files that tell an agent what to do, or
+that run code when a tool runs. A later change to any of them revokes trust.
+
+| Kind | Files |
+|---|---|
+| Agent instructions | `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` (any folder), `.claude/`, `.codex/`, `.agent/`, `.mcp.json` |
+| Hooks and environment | `.envrc`, `.githooks/`, `.husky/`, `.gitattributes`, `.gitmodules`, `.devcontainer/`, `.vscode/` |
+| Build scripts | `Makefile`, `*.mk`, `justfile`, `Taskfile.yml`, `package.json`, `Package.swift`, `project.yml`, `Cargo.toml`, `build.rs`, `pyproject.toml`, `setup.py`, `Brewfile`, `scripts/` |
+
+CI workflow files are **not** in the surface. A worker cannot merge, so a CI
+change reaches the default branch only through a reviewed pull request.
+
+## The gates on every run
+
+`bin/watch-tick` checks these in order. The first that fails stops the run and
+writes a line to `var/org-watch/runs.jsonl`.
+
+1. No STOP file (`bin/org-watch off`), and org watch is on.
+2. The repo is trusted, not suspended, and key 1 still holds.
+3. The daily caps are not spent: runs per repo, dollars per repo, dollars for
+   all repos together. A run that reports no cost spends the day.
+4. A slot is free (`limits.max_concurrent_ticks`). If not, the run is deferred.
+
+Then the run gets an environment with no `*_TOKEN`, `*_API_KEY` or `*_SECRET`
+variables, a `gh` that refuses `merge`, and a time limit (`worker.timeout`).
+
+## Set it up
+
+1. **Configure** `config/harness.yaml`:
+
+   ```yaml
+   org_watch:
+     enabled: true
+     owners: [acme]                 # or [] and use repos
+     repos: []                      # e.g. [acme/api]
+     approvers: [alice, bob]        # GitHub logins
+     credential: github_app
+   ```
+
+   On a plan with no branch rules for private repos, also set
+   `allow_unprotected_branches: true` (see [Limits](#limits)).
+
+2. **Preview.** This writes nothing:
+
+   ```sh
+   bin/org-watch discover --dry-run
+   ```
+
+   With `owners`, every repo that exists now shows `baseline`. Named repos
+   show `candidate`.
+
+3. **Install** the LaunchAgent. Its first tick records the baseline:
+
+   ```sh
+   bin/org-watch install
+   bin/org-watch status
+   ```
+
+4. **Prepare a repo** (key 1). On a clean checkout:
+
+   ```sh
+   bin/org-watch scaffold --repo ~/src/acme/new-repo
+   ```
+
+   This writes `.agent/autonomy.yaml` and an example poll script on the branch
+   `agent/enable-autonomy`. It never commits. Read both files and edit them.
+   Then, as an approver:
+
+   ```sh
+   git commit -S -m "Enable unattended work"   # -S: a signed commit
+   ```
+
+   Push, open a pull request, and merge it to the default branch.
+
+5. **Trust it** (key 2), as an approver, at a terminal:
+
+   ```sh
+   bin/org-watch trust --repo new-repo
+   ```
+
+   Read the files it lists. Type the repo name to confirm.
+
+6. **Check.** On the next tick the repo gets its watch:
+
+   ```sh
+   bin/org-watch status
+   ```
+
+## Stop it
+
+| To | Run |
+|---|---|
+| Stop everything now; stays stopped after a reboot | `bin/org-watch off` |
+| Start again | `bin/org-watch on` |
+| Take trust from one repo | `bin/org-watch revoke --repo NAME` |
+| Remove the agent and every managed watch | `bin/org-watch uninstall` |
+
+`off` unloads every job and kills each running worker's process group.
+Checkouts and worktrees stay for review.
+
+## When it does not work
+
+| You see | Cause | Do this |
+|---|---|---|
+| `signature not verified (unsigned)` | The enablement commit is not signed. | Sign it: `git commit -S`. Set up a GPG or SSH signing key that GitHub knows. |
+| `author is not a GitHub account` | The commit email is not linked to a GitHub account. | Add that email to the approver's GitHub account, or commit with a linked email. |
+| `committed by X, not by its author Y` | Someone else committed or rebased the approver's commit. | The approver commits it again. A web merge by `web-flow` is accepted. |
+| `X is not an approver` | The author is not in `org_watch.approvers`. | An approver makes the commit, or add the login to the list. |
+| `trust needs a person at a terminal` | `trust` ran from a script or agent. | Run it yourself in a terminal. |
+| `refused: ... Require a reviewed pull request` | The default branch has no review rule. | Add a branch rule, or set `allow_unprotected_branches: true`. |
+| `cannot see (a typo, or no access)` | A name in `repos` is wrong, or `gh` has no access. | Fix the name, or `gh auth status` for the account in use. |
+| `registered by hand as 'X'` | A named repo is in `repos.yaml` under another folder name. | Rename the entry and folder to the repo name, or remove the repo from `repos`. |
+| Status: `blocked` | The clone failed 3 times, or the path is taken. | Fix the cause, then `bin/org-watch unblock --repo NAME`. |
+| Runs skip with `daily ... spent` | A cap is reached, or a run reported no cost. | Wait for the next day (UTC), or fix the poll script so it writes its cost. |
+| Runs skip with `STOP file present` | `off` was run. | `bin/org-watch on`. |
+| `last tick is older than 2x the interval` | launchd is not running the job. | `bin/org-watch install` again; see `var/org-watch/launchd.log`. |
+
+## Limits
+
+- **Unprotected branches.** Without a branch rule, a worker could push to the
+  default branch. With `allow_unprotected_branches: true`, every run on such a
+  repo is checked: a new commit on the default branch that no pull request
+  carries revokes trust. This **detects** a direct push. It does **not
+  prevent** one.
+- **Same macOS user.** A worker that runs as your user can still reach your
+  keychain logins through git and gh. For real isolation, run workers as a
+  separate macOS user that holds only the worker credential.
+- **One approver list.** An approver can enable a repo in any watched owner,
+  if they can push signed commits to it.
