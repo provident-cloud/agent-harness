@@ -285,6 +285,69 @@ and `bin/local index` has never indexed it, so `workspace_search` cannot see the
 code the loop is working on. Check the `repo` line in `status --name <w>` against
 `config/harness.yaml` before assuming the two agree.
 
+## Org watch: new repos, onboarded with two keys
+
+Off unless `org_watch.enabled: true` in `config/harness.yaml`. It watches one or
+more GitHub owners. A repo **created after** the first run can get an unattended
+worker, but only after two people-held keys. Repos that existed at the first run
+(the baseline) are never onboarded.
+
+```text
+new repo --tick--> quarantine --key 1--> pending --key 2--> trusted --tick--> watch
+                   (cloned,              (signed            (trust at   (bin/watch-tick
+                    not indexed)          enablement)        a terminal)  runs the poll)
+```
+
+- **Key 1.** An approver (`org_watch.approvers`) commits `.agent/autonomy.yaml`
+  to the default branch in a **signed, verified** commit. The file says whose
+  issues, which label, and limits that can only be lower than the harness caps.
+  Example: [`examples/acme/org-watch/`](../examples/acme/org-watch/).
+  `bin/org-watch scaffold --repo <path>` puts that file and an example
+  PR-only poll script on a new branch. It never commits: the signed commit is
+  the approver's own.
+- **Key 2.** `bin/org-watch trust --repo <name>`, by an approver, at a terminal.
+  It shows the trust surface (poll script, hooks, `.claude/`, CI files),
+  fingerprints it, and asks for a typed confirmation. A later change to any
+  of those files revokes trust.
+
+Both keys are checked again on every tick. Losing either one revokes trust, and
+the managed watch is removed on the same tick. An API error suspends the repo;
+it does not revoke.
+
+```sh
+bin/org-watch discover --dry-run      # what the org holds, and what would happen
+bin/org-watch install                 # LaunchAgent: a tick every org_watch.interval
+bin/org-watch status                  # state, slots, runs and spend today
+bin/org-watch trust --repo <name>     # key 2 (an approver, at a terminal)
+bin/org-watch revoke --repo <name>    # take trust away now; needs no terminal
+bin/org-watch off                     # STOP: unload every job, kill running workers
+bin/org-watch on                      # resume
+bin/org-watch uninstall               # remove the agent and every managed watch
+```
+
+**`off` is the kill switch.** It writes `var/org-watch/STOP`, which outlives a
+reboot. It unloads the org-watch job and every managed watch, and kills each
+running worker's process group. Worktrees and checkouts stay for review.
+
+**Every unattended run goes through `bin/watch-tick`.** It refuses to run under
+STOP, without trust, while suspended, over a daily cap, or with no free slot.
+The worker gets an environment with no tokens or API keys, and a `gh` that
+refuses to merge. A run that reports no cost spends the day's budget. Spend is
+in `var/org-watch/runs.jsonl`.
+
+**Unprotected default branches.** The safe setup has a branch rule that requires
+a reviewed pull request, and `trust` checks for one. Some GitHub plans offer no
+branch rules on private repos. For those, `org_watch.allow_unprotected_branches:
+true` lets `trust` accept the branch. The branch is then recorded as unprotected,
+and every run on it is checked: a new commit on the default branch that no pull
+request carries revokes trust. This catches a direct push. It does not prevent
+one, so it is weaker than a branch rule.
+
+**Known gap.** Scrubbing the environment does not isolate a worker that runs as
+your macOS user: git and gh can still reach your keychain logins. For real
+isolation, run workers as a separate macOS user that holds only the worker
+credential.
+
 ## Where to go next
 
 | Question | File |

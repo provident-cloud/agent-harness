@@ -189,6 +189,13 @@ indistinguishable from "nothing to do" — and `command -v claude` can resolve t
 `$TMPDIR` shim that will not exist when launchd runs. `install` probes for both and
 refuses rather than writing a job that fails every tick.
 
+Org watch (`bin/org-watch`, off by default) does not widen this seam. It
+decides only *whether* a repo gets a watch, from two keys held by people, and
+puts `bin/watch-tick` in front of the repo's script. The script, and every
+judgement in it, still belongs to the repo. Its safety rules (baseline,
+quarantine, fail closed, two keys) are code, not settings: do not add a
+setting that relaxes one without the owner asking.
+
 Poll loops are CPU-bound, not RAM-bound. Measured in **`docs/dev-loop-baseline.md`**;
 read it before adding concurrency there or wiring local compute in.
 
