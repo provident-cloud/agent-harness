@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import shlex
 import shutil
 import signal
@@ -38,7 +39,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -91,6 +92,9 @@ examples
   bin/org-watch off                         stop every job and run now; survives reboots
   bin/org-watch on                          remove STOP and load the jobs again
   bin/org-watch revoke --repo NAME          take trust away now (safe; no terminal needed)
+  bin/org-watch watch add OWNER/NAME        watch a named repo (checks gh can see it first)
+  bin/org-watch watch remove OWNER/NAME     stop discovering it (trust is unchanged)
+  bin/org-watch watch list                  the owners and named repos watched
   bin/org-watch unblock --repo NAME         clear a blocked repo so the next tick retries it
 """
 
@@ -1431,6 +1435,202 @@ def cmd_scaffold(args: argparse.Namespace) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------
+# The watch list: org_watch.repos, edited in place
+# --------------------------------------------------------------------------
+#
+# config/harness.yaml and config/answers.yaml both carry the list, and both hold
+# comments a person wrote. save_yaml would drop them, so the edit is textual: only
+# the lines of `repos:` inside the top-level `org_watch:` block change. The result
+# is parsed again and must equal the old file with just that list changed, or
+# nothing is written.
+
+_ITEM = re.compile(r"-(\s|$)")
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _quiet(line: str) -> bool:
+    s = line.strip()
+    return not s or s.startswith("#")
+
+
+def _value_end(lines: list[str], start: int, key_indent: int) -> int:
+    """End (exclusive) of the value of the key on lines[start]: deeper lines, and
+    `- ` items at the key's own indent (PyYAML writes them there). Blank and
+    comment lines after the last of them stay with what follows."""
+    end = start + 1
+    i = start + 1
+    while i < len(lines):
+        line = lines[i]
+        if _quiet(line):
+            i += 1
+            continue
+        ind = _indent(line)
+        if ind > key_indent or (ind == key_indent and _ITEM.match(line.lstrip(" "))):
+            i += 1
+            end = i
+            continue
+        break
+    return end
+
+
+def _scalar(slug: str) -> str:
+    return slug if yaml.safe_load(slug) == slug else json.dumps(slug)
+
+
+def set_watch_list(text: str, repos: list[str], where: str) -> str:
+    """`text` with org_watch.repos set to `repos`, every other line kept."""
+    lines = text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    top = [i for i, line in enumerate(lines) if re.match(r"org_watch:\s*(#.*)?$", line.rstrip("\n"))]
+    if len(top) != 1:
+        raise h.HarnessError(f"{where}: no top-level `org_watch:` block to edit"
+                             if not top else f"{where}: `org_watch:` appears {len(top)} times")
+    block_end = _value_end(lines, top[0], 0)
+    body = [i for i in range(top[0] + 1, block_end) if not _quiet(lines[i])]
+    if not body:
+        raise h.HarnessError(f"{where}: `org_watch:` is empty or not a block mapping; "
+                             "edit it by hand")
+    pad = " " * _indent(lines[body[0]])
+
+    def key_line(key: str) -> int | None:
+        rx = re.compile(re.escape(pad) + re.escape(key) + r":(\s|$)")
+        hits = [i for i in body if rx.match(lines[i])]
+        return hits[0] if hits else None
+
+    def items(at: int | None) -> list[str]:
+        """The `- ` item lines of a block-style list value, else []."""
+        if at is None or lines[at].rstrip("\n")[len(pad):].split(":", 1)[1].split("#")[0].strip():
+            return []
+        return [lines[i] for i in range(at + 1, _value_end(lines, at, len(pad)))
+                if not _quiet(lines[i])]
+
+    at, owners = key_line("repos"), key_line("owners")
+    # Block style when this list, or else owners, is written that way: an
+    # emptied list (`[]`) then goes back to the file's own style when it refills.
+    model = items(at) or items(owners)
+    flow = "[" + ", ".join(_scalar(r) for r in repos) + "]"
+    comment = None
+    if at is None:
+        pos = end = _value_end(lines, owners, len(pad)) if owners is not None else body[-1] + 1
+    else:
+        pos, end = at, _value_end(lines, at, len(pad))
+        rest = lines[at].rstrip("\n")[len(pad) + len("repos:"):]
+        comment = re.search(r"\s+#.*$", rest) if rest.strip().startswith("[") else None
+    if model and repos:
+        ipad = " " * _indent(model[0])
+        new = [f"{pad}repos:\n"] + [f"{ipad}- {_scalar(r)}\n" for r in repos]
+    else:
+        new = [f"{pad}repos: {flow}{comment.group(0) if comment else ''}\n"]
+    out = "".join(lines[:pos] + new + lines[end:])
+
+    # The edit must change exactly one thing.
+    before = yaml.safe_load(text) or {}
+    after = yaml.safe_load(out) or {}
+    expect = json.loads(json.dumps(before))
+    expect["org_watch"]["repos"] = list(repos)
+    if after != expect:
+        raise h.HarnessError(f"{where}: could not edit org_watch.repos without changing "
+                             "something else; edit it by hand")
+    h.parse_org_watch(after["org_watch"])
+    return out
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    """Add a named repo to org_watch.repos, remove one, or list them. Changes the
+    list only: trust, watches and the enablement file are untouched."""
+    harness = h.config_dir() / "harness.yaml"
+    answers = h.config_dir() / "answers.yaml"
+    if not harness.exists():
+        raise h.HarnessError("no config/harness.yaml -- run `bin/init` first")
+    settings = h.org_watch_settings()
+
+    if args.action == "list":
+        if args.json:
+            json.dump({"enabled": settings.enabled, "owners": list(settings.owners),
+                       "repos": list(settings.repos)}, sys.stdout, indent=2)
+            sys.stdout.write("\n")
+            return 0
+        h.info(f"org watch: {'on' if settings.enabled else 'off'}")
+        h.info("owners (new repos only): " + (", ".join(settings.owners) or "none"))
+        h.info("repos (named):" + ("" if settings.repos else " none"))
+        for r in settings.repos:
+            h.info(f"  {r}")
+        return 0
+
+    if not args.repo:
+        raise h.HarnessError(f"watch {args.action} needs a repo: owner/name")
+    slug = args.repo.strip()
+    if slug.startswith(("https://", "git@")) or slug.endswith(".git"):
+        raise h.HarnessError(f"give the repo as owner/name, not a URL or remote: {slug!r}")
+    h.parse_org_watch({"repos": [slug]})  # refuses anything that is not owner/name
+    key = slug.lower()
+
+    def change(current: list[str]) -> list[str] | None:
+        names = [r.lower() for r in current]
+        if args.action == "add":
+            return None if key in names else current + [slug]
+        return [r for r in current if r.lower() != key] if key in names else None
+
+    want = change(list(settings.repos))
+    if want is None:
+        if args.action == "add":
+            h.info(f"{slug} is already in org_watch.repos; nothing changed")
+            return 0
+        raise h.HarnessError(f"{slug} is not in org_watch.repos "
+                             f"({', '.join(settings.repos) or 'empty'})")
+
+    if args.action == "add" and not args.no_check:
+        # Before writing: can gh see it, and what would org watch make of it?
+        seen, _, _ = discover(replace(settings, repos=tuple(want)), dry_run=True)
+        mine = [s for s in seen if s.full_name.lower() == key]
+        if not mine:
+            raise h.HarnessError(f"{slug}: gh cannot see it, so nothing was changed "
+                                 "(a typo, or no access; --no-check skips this)")
+        report(mine, dry_run=True)
+
+    edits: list[tuple[Path, str]] = []
+    harness_text = harness.read_text()
+    edits.append((harness, set_watch_list(harness_text, want, "config/harness.yaml")))
+    if answers.exists():
+        text = answers.read_text()
+        block = (yaml.safe_load(text) or {}).get("org_watch")
+        if not isinstance(block, dict):
+            h.warn("config/answers.yaml has no org_watch block; not changed. It no longer "
+                   "reproduces this config: `bin/init --print-answers` shows what it should hold.")
+        else:
+            other = change([str(r) for r in block.get("repos") or []])
+            if other is not None:
+                edits.append((answers, set_watch_list(text, other, "config/answers.yaml")))
+    else:
+        h.warn("no config/answers.yaml; only config/harness.yaml changed")
+
+    for path, text in edits:  # every edit is checked before any is written
+        write_atomic(path, text)
+        h.ok(f"{'added' if args.action == 'add' else 'removed'} {slug}: "
+             f"{path.relative_to(h.harness_root())}")
+    h.log_usage(tool="org-watch", event=f"watch-{args.action}", repo=slug, ok=True,
+                files=[str(p.relative_to(h.harness_root())) for p, _ in edits])
+
+    h.info("")
+    if args.action == "remove":
+        h.info("Discovery no longer looks at it. Trust and any running watch are unchanged:")
+        h.info(f"  bin/org-watch revoke --repo {slug.split('/')[1]}   takes trust away")
+        return 0
+    if not settings.enabled:
+        h.info("Org watch is off (org_watch.enabled), so nothing happens until it is on.")
+    h.info("Next:")
+    h.info("  1. The next tick clones it into quarantine (pending). Nothing runs yet.")
+    h.info("  2. An approver commits the enablement file, signed, on the default branch:")
+    h.info("     bin/org-watch scaffold --repo <checkout>   writes a draft; it never commits")
+    h.info(f"  3. A person at a terminal: bin/org-watch trust --repo {slug.split('/')[1]}")
+    return 0
+
+
 def cmd_unblock(args: argparse.Namespace) -> int:
     state = load_state()
     hits = [k for k, r in state["repos"].items()
@@ -1506,6 +1706,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     rv.add_argument("--repo", required=True, metavar="NAME")
     rv.add_argument("--why", default="revoked by hand", help="recorded in state and journal")
     rv.set_defaults(func=cmd_revoke)
+    w = sub.add_parser("watch", help="add or remove a named repo in org_watch.repos, or "
+                       "list them (edits config/harness.yaml and config/answers.yaml)")
+    w.add_argument("action", choices=("add", "remove", "list"))
+    w.add_argument("repo", nargs="?", metavar="OWNER/NAME")
+    w.add_argument("--no-check", action="store_true",
+                   help="add without asking gh whether the repo exists")
+    w.add_argument("--json", action="store_true", help="list: write JSON on stdout")
+    w.set_defaults(func=cmd_watch)
     u = sub.add_parser("unblock", help="clear a blocked repo so the next tick retries it")
     u.add_argument("--repo", required=True, metavar="NAME")
     u.set_defaults(func=cmd_unblock)

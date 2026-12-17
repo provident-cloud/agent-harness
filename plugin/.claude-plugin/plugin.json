@@ -1,0 +1,5 @@
+{
+  "name": "agent-harness",
+  "description": "Harness commands that work from any session: opt a repo in to org watch, and more to come.",
+  "version": "0.1.0"
+}

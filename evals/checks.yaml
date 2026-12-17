@@ -131,3 +131,11 @@ checks:
       max_managed_watches; a trusted repo is re-onboarded; or the org-watch
       LaunchAgent is invalid, keeps itself alive, or lacks USER.
     timeout: 600
+
+  - id: org-watch-watch
+    run: uv run --quiet --with pyyaml python -I "$HARNESS_ROOT/evals/checks/org_watch_watch.py"
+    trap: >
+      `bin/org-watch watch` drops a comment or changes another key while it
+      edits org_watch.repos, writes a repo gh cannot see, accepts a URL for
+      owner/name, or lets config/answers.yaml fall out of step unannounced.
+    timeout: 300
