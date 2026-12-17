@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -50,6 +51,11 @@ __all__ = [
     "runtime_profile",
     "load_config",
     "load_repos",
+    "managed_repos_path",
+    "OrgWatchSettings",
+    "OrgWatchLimits",
+    "parse_org_watch",
+    "org_watch_settings",
     "save_yaml",
     "load_yaml",
     "chat",
@@ -593,18 +599,242 @@ def load_config(required: bool = True) -> Config:
     )
 
 
-def load_repos() -> list[dict[str, Any]]:
-    """Entries from ``config/repos.yaml``; empty list if not configured yet."""
-    data = load_yaml(config_dir() / "repos.yaml", default={}) or {}
-    repos = data.get("repos") or []
+def _repo_entries(data: Any) -> list[dict[str, Any]]:
+    repos = (data.get("repos") or []) if isinstance(data, dict) else []
     out: list[dict[str, Any]] = []
     for r in repos:
         if isinstance(r, str):
             r = {"remote": r, "name": r.rstrip("/").split("/")[-1].removesuffix(".git")}
+        if not isinstance(r, dict):
+            continue
         if not r.get("name") and r.get("remote"):
             r["name"] = str(r["remote"]).rstrip("/").split("/")[-1].removesuffix(".git")
         out.append(r)
     return out
+
+
+def managed_repos_path() -> Path:
+    """Repos org watch registered. Machine-owned: never hand-edit, never in config/.
+
+    Kept apart from ``config/repos.yaml`` because ``save_yaml`` drops comments,
+    and that file is hand-commented. Not under ``var_dir()``: reading must not
+    create the directory.
+    """
+    return harness_root() / "var" / "org-watch" / "repos.yaml"
+
+
+def load_repos() -> list[dict[str, Any]]:
+    """Entries from ``config/repos.yaml``, then those org watch registered.
+
+    A hand-written entry wins on a name collision. A managed entry carries
+    ``managed_by: org-watch``. A broken managed file is reported and skipped:
+    it must never take the hand-written repos down with it.
+    """
+    out = _repo_entries(load_yaml(config_dir() / "repos.yaml", default={}))
+    path = managed_repos_path()
+    if not path.exists():
+        return out
+    try:
+        managed = _repo_entries(load_yaml(path, default={}))
+    except Exception as exc:  # noqa: BLE001 -- a corrupt machine file, any parse error
+        warn(f"org watch: ignoring unreadable {path}: {exc}")
+        return out
+    by_name = {str(r.get("name")): r for r in out}
+    for r in managed:
+        name = str(r.get("name") or "")
+        if not name:
+            continue
+        hand = by_name.get(name)
+        if hand is not None:
+            if hand.get("remote") and r.get("remote") and hand["remote"] != r["remote"]:
+                warn(f"org watch: repo {name!r} is in config/repos.yaml with another remote; "
+                     "the hand-written entry wins")
+            continue
+        r["managed_by"] = "org-watch"
+        out.append(r)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Org watch settings
+# --------------------------------------------------------------------------
+
+# A GitHub user or org login: alphanumerics and single inner hyphens, at most 39.
+_GH_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$")
+ORG_WATCH_CREDENTIALS = ("github_app",)
+ORG_WATCH_MIN_INTERVAL = 300
+
+
+@dataclass(frozen=True)
+class OrgWatchLimits:
+    max_new_repos_per_tick: int = 2
+    max_managed_watches: int = 1
+    max_concurrent_ticks: int = 1
+    max_tries_per_issue: int = 3
+    daily_usd_per_repo: float = 10.0
+    daily_usd_global: float = 40.0
+    daily_runs_per_repo: int = 12
+
+
+@dataclass(frozen=True)
+class OrgWatchSettings:
+    """``org_watch:`` in config/harness.yaml. Off unless the block says otherwise.
+
+    Deliberately NOT settings: signed enablement by an approver, branch
+    protection, and no unattended merge. They are fixed in code so that no
+    config edit can turn them off.
+    """
+
+    enabled: bool = False
+    owners: tuple[str, ...] = ()
+    approvers: tuple[str, ...] = ()
+    credential: str = "github_app"
+    remote_template: str = "git@github.com:{owner}/{repo}.git"
+    interval: int = 900
+    allow: tuple[str, ...] = ("*",)
+    deny: tuple[str, ...] = (".github",)
+    skip_archived: bool = True
+    skip_forks: bool = True
+    enablement_file: str = ".agent/autonomy.yaml"
+    worker_script: str = ".claude/dev-loop/poll"
+    worker_interval: int = 1800
+    post_register: tuple[str, ...] = ()
+    limits: OrgWatchLimits = field(default_factory=OrgWatchLimits)
+
+    def is_approver(self, login: str) -> bool:
+        return login.lower() in {a.lower() for a in self.approvers}
+
+
+_ORG_WATCH_KEYS = {"enabled", "owners", "approvers", "credential", "remote_template", "interval",
+                   "allow", "deny", "skip_archived", "skip_forks", "enablement_file", "worker",
+                   "post_register", "limits"}
+
+
+def _ow_fail(key: str, msg: str) -> HarnessError:
+    return HarnessError(f"config/harness.yaml: org_watch.{key} {msg}")
+
+
+def _ow_bool(section: dict, key: str, default: bool) -> bool:
+    v = section.get(key, default)
+    if not isinstance(v, bool):
+        raise _ow_fail(key, f"must be true or false, not {v!r}")
+    return v
+
+
+def _ow_int(section: dict, key: str, default: int, minimum: int, where: str | None = None) -> int:
+    v = section.get(key, default)
+    if isinstance(v, bool) or not isinstance(v, int) or v < minimum:
+        raise _ow_fail(where or key, f"must be an integer >= {minimum}, not {v!r}")
+    return v
+
+
+def _ow_usd(section: dict, key: str, default: float, where: str) -> float:
+    v = section.get(key, default)
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+        raise _ow_fail(where, f"must be a number >= 0, not {v!r}")
+    return float(v)
+
+
+def _ow_strs(section: dict, key: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    v = section.get(key, list(default))
+    if not isinstance(v, list) or not all(isinstance(s, str) and s.strip() for s in v):
+        raise _ow_fail(key, f"must be a list of non-empty strings, not {v!r}")
+    return tuple(s.strip() for s in v)
+
+
+def _ow_relpath(value: Any, key: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise _ow_fail(key, f"must be a non-empty path, not {value!r}")
+    p = Path(value.strip())
+    if p.is_absolute() or ".." in p.parts:
+        raise _ow_fail(key, f"must be a path inside the repo, not {value!r}")
+    return value.strip()
+
+
+def parse_org_watch(section: Any) -> OrgWatchSettings:
+    """Validate an ``org_watch:`` block. ``None`` (absent) means off.
+
+    Strict on purpose: an unknown key is refused, so a typo such as
+    ``enabeld: false`` cannot leave the watch on while looking off.
+    """
+    if section is None:
+        return OrgWatchSettings()
+    if not isinstance(section, dict):
+        raise HarnessError("config/harness.yaml: `org_watch:` must be a mapping")
+    unknown = sorted(set(section) - _ORG_WATCH_KEYS)
+    if unknown:
+        raise HarnessError(f"config/harness.yaml: unknown org_watch key(s): {', '.join(unknown)} "
+                           f"(known: {', '.join(sorted(_ORG_WATCH_KEYS))})")
+
+    enabled = _ow_bool(section, "enabled", False)
+    owners = _ow_strs(section, "owners", ())
+    approvers = _ow_strs(section, "approvers", ())
+    for key, logins in (("owners", owners), ("approvers", approvers)):
+        bad = [s for s in logins if not _GH_LOGIN.match(s)]
+        if bad:
+            raise _ow_fail(key, f"has entries that are not GitHub logins: {', '.join(bad)}")
+    if enabled and not owners:
+        raise _ow_fail("owners", "is empty: name the org(s) to watch before enabling")
+    if enabled and not approvers:
+        raise _ow_fail("approvers", "is empty: with no approver no repo could ever be "
+                       "trusted, so enabling would do nothing")
+
+    credential = section.get("credential", "github_app")
+    if credential not in ORG_WATCH_CREDENTIALS:
+        raise _ow_fail("credential", f"must be one of {', '.join(ORG_WATCH_CREDENTIALS)}, "
+                       f"not {credential!r}")
+
+    template = section.get("remote_template", OrgWatchSettings.remote_template)
+    if not isinstance(template, str) or "{owner}" not in template or "{repo}" not in template:
+        raise _ow_fail("remote_template", f"must contain {{owner}} and {{repo}}, not {template!r}")
+
+    worker = section.get("worker") or {}
+    if not isinstance(worker, dict):
+        raise _ow_fail("worker", "must be a mapping")
+    unknown = sorted(set(worker) - {"script", "interval"})
+    if unknown:
+        raise _ow_fail("worker", f"has unknown key(s): {', '.join(unknown)}")
+
+    limits = section.get("limits") or {}
+    if not isinstance(limits, dict):
+        raise _ow_fail("limits", "must be a mapping")
+    d = OrgWatchLimits()
+    unknown = sorted(set(limits) - set(d.__dataclass_fields__))
+    if unknown:
+        raise _ow_fail("limits", f"has unknown key(s): {', '.join(unknown)}")
+    lim = OrgWatchLimits(
+        **{k: _ow_int(limits, k, getattr(d, k), 1, f"limits.{k}")
+           for k in ("max_new_repos_per_tick", "max_managed_watches", "max_concurrent_ticks",
+                     "max_tries_per_issue", "daily_runs_per_repo")},
+        **{k: _ow_usd(limits, k, getattr(d, k), f"limits.{k}")
+           for k in ("daily_usd_per_repo", "daily_usd_global")},
+    )
+
+    return OrgWatchSettings(
+        enabled=enabled,
+        owners=owners,
+        approvers=approvers,
+        credential=credential,
+        remote_template=template,
+        interval=_ow_int(section, "interval", 900, ORG_WATCH_MIN_INTERVAL),
+        allow=_ow_strs(section, "allow", ("*",)),
+        deny=_ow_strs(section, "deny", (".github",)),
+        skip_archived=_ow_bool(section, "skip_archived", True),
+        skip_forks=_ow_bool(section, "skip_forks", True),
+        enablement_file=_ow_relpath(section.get("enablement_file", ".agent/autonomy.yaml"),
+                                    "enablement_file"),
+        worker_script=_ow_relpath(worker.get("script", ".claude/dev-loop/poll"), "worker.script"),
+        worker_interval=_ow_int(worker, "interval", 1800, ORG_WATCH_MIN_INTERVAL,
+                                "worker.interval"),
+        post_register=_ow_strs(section, "post_register", ()),
+        limits=lim,
+    )
+
+
+def org_watch_settings(cfg: "Config | None" = None) -> OrgWatchSettings:
+    """Org watch settings from config/harness.yaml; off when the block is absent."""
+    cfg = cfg or load_config(required=False)
+    return parse_org_watch(cfg.raw.get("org_watch"))
 
 
 # --------------------------------------------------------------------------
