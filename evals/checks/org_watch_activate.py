@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Step 8: managed watches follow trust, and the org-watch LaunchAgent installs.
+
+1. issue-watch  `install --managed-by org-watch` writes a plist that runs
+                bin/watch-tick <repo> <script>, never the script directly; a
+                plain install is unchanged; any other --managed-by is refused.
+2. reconcile    a tick installs a watch for each trusted repo, up to
+                max_managed_watches; a second tick changes nothing; a revoked
+                repo loses its watch on the next tick.
+3. agent        `org-watch install` writes a valid plist that runs `tick` every
+                org_watch.interval and loads it; `uninstall` removes it and
+                every managed watch.
+
+The fake binaries live under the harness's var/ (gitignored): issue-watch
+refuses a claude under the system temp dir, as it must for a real install.
+
+Target tree: $HARNESS_EVAL_TARGET (bin/eval sets it), else the cwd.
+Exit 0 pass, 1 fail, 77 when uv or git is unavailable. Without macOS plutil
+(a Linux runner), a plistlib stand-in takes its place for issue-watch's lint.
+"""
+from __future__ import annotations
+
+import base64
+import importlib.machinery
+import json
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+TARGET = Path(os.environ.get("HARNESS_EVAL_TARGET") or os.getcwd()).resolve()
+if not all(shutil.which(b) for b in ("uv", "git")):
+    print("org-watch-activate: uv or git not on PATH")
+    sys.exit(77)
+
+FAILS: list[str] = []
+(TARGET / "var").mkdir(exist_ok=True)
+TMP = Path(tempfile.mkdtemp(prefix="eval-activate-", dir=TARGET / "var")).resolve()
+ROOT, WS, HOME = TMP / "root", TMP / "ws", TMP / "home"
+AGENTS, LOADED, FAKEBIN, FIXTURE = TMP / "agents", TMP / "loaded", TMP / "fakebin", TMP / "gh.json"
+ORG = ROOT / "var" / "org-watch"
+FILE = ".agent/autonomy.yaml"
+POLICY = "version: 1\nenabled: true\nissue_authors: [alice]\nlabel: agent-ready\n"
+GENV = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+
+FAKE_LAUNCHCTL = r'''#!/bin/sh
+case "$1" in
+  print) [ -e "$LOADED/${2##*/}" ] && exit 0 || exit 113 ;;
+  bootout) rm -f "$LOADED/${2##*/}"; exit 0 ;;
+  bootstrap) touch "$LOADED/$(basename "$3" .plist)"; exit 0 ;;
+esac
+exit 0
+'''
+FAKE_GH = r'''#!/usr/bin/env python3
+import json, os, sys
+a = sys.argv[1:]
+if a[:2] == ["auth", "status"]: sys.exit(0)
+data = json.load(open(os.environ["FAKE_GH_FIXTURE"]))
+if a[:2] == ["repo", "list"]: print(json.dumps(data["list"])); sys.exit(0)
+r = data["api"].get(a[1], {"__status": 404})
+if isinstance(r, dict) and "__status" in r:
+    print(f"gh: error (HTTP {r['__status']})", file=sys.stderr); sys.exit(1)
+print(json.dumps(r))
+'''
+FAKE_PLUTIL = r'''#!/usr/bin/env python3
+import plistlib, sys
+if sys.argv[1:2] != ["-lint"]: sys.exit(2)
+try: plistlib.load(open(sys.argv[2], "rb"))
+except Exception as e: print(e); sys.exit(1)
+'''
+FAKE_CLAUDE = '#!/bin/sh\necho \'{"is_error": false, "result": "PROBE-OK", "total_cost_usd": 0}\'\n'
+
+
+def program_args(f: Path) -> list:
+    try:
+        with f.open("rb") as fh:
+            return plistlib.load(fh).get("ProgramArguments", [])
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return []
+
+
+def check(name: str, cond: bool, detail: str = "") -> None:
+    print(f"{'ok  ' if cond else 'FAIL'} {name}" + (f": {detail}" if detail and not cond else ""))
+    if not cond:
+        FAILS.append(name)
+
+
+def env() -> dict:
+    e = {**os.environ, "HARNESS_ROOT": str(ROOT), "NO_COLOR": "1", "HOME": str(HOME),
+         "PATH": f"{FAKEBIN}:{os.environ['PATH']}", "FAKE_GH_FIXTURE": str(FIXTURE),
+         "HARNESS_LAUNCH_AGENTS_DIR": str(AGENTS), "HARNESS_LAUNCHCTL": str(FAKEBIN / "launchctl"),
+         "LOADED": str(LOADED), "GIT_CONFIG_GLOBAL": "/dev/null"}
+    e.pop("HARNESS_NO_USAGE_LOG", None)
+    return e
+
+
+def run(*argv: str) -> subprocess.CompletedProcess:
+    return subprocess.run(list(argv), env=env(), capture_output=True, text=True, timeout=300)
+
+
+def g(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=repo, env=GENV, check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+API: dict = {}
+ROWS: list = []
+
+
+def make_repo(name: str) -> dict:
+    """A remote with a poll script and an enablement commit, cloned into the workspace."""
+    bare, src = TMP / "remotes" / f"{name}.git", TMP / "src" / name
+    bare.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True, env=GENV)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(src)], check=True, env=GENV)
+    poll = src / ".claude" / "dev-loop" / "poll"
+    poll.parent.mkdir(parents=True)
+    poll.write_text("#!/bin/sh\nexit 0\n")
+    poll.chmod(0o755)
+    (src / ".agent").mkdir()
+    (src / FILE).write_text(POLICY)
+    g(src, "remote", "add", "origin", f"file://{bare}")
+    g(src, "add", ".")
+    g(src, "commit", "-qm", "enable")
+    g(src, "push", "-q", "origin", "main")
+    sha = g(src, "rev-parse", "HEAD")
+    subprocess.run(["git", "clone", "-q", f"file://{bare}", str(WS / name)], check=True, env=GENV)
+    API[f"repos/acme/{name}/commits?path={FILE}&per_page=1&sha=main"] = [
+        {"sha": sha, "author": {"login": "alice"}, "committer": {"login": "alice"},
+         "commit": {"verification": {"verified": True, "reason": "valid"}}}]
+    API[f"repos/acme/{name}/contents/{FILE}?ref={sha}"] = {
+        "type": "file", "content": base64.b64encode(POLICY.encode()).decode()}
+    ROWS.append({"id": f"ID-{name}", "name": name, "nameWithOwner": f"acme/{name}",
+                 "createdAt": "2026-02-01", "isArchived": False, "isFork": False,
+                 "isMirror": False, "isEmpty": False, "defaultBranchRef": {"name": "main"}})
+    FIXTURE.write_text(json.dumps({"list": ROWS, "api": API}))
+    ow = load_org_watch()
+    ref = ow.fetch(WS / name, "main")
+    digest, _ = ow.surface(ow.h.org_watch_settings(), WS / name, ref)
+    return {"name": name, "owner": "acme", "full_name": f"acme/{name}", "branch": "main",
+            "remote": f"file://{bare}", "state": "trusted", "path": str(WS / name),
+            "key1": {"ok": True, "sha": sha, "reason": f"enabled by alice in signed commit {sha[:8]}",
+                     "login": "alice", "policy": None},
+            "key2": {"fingerprint": digest, "unprotected": False}}
+
+
+_OW = None
+
+
+def load_org_watch():
+    global _OW
+    if _OW is None:
+        os.environ["HARNESS_ROOT"] = str(ROOT)
+        _OW = importlib.machinery.SourceFileLoader(
+            "org_watch", str(TARGET / "bin" / "org-watch")).load_module()
+    return _OW
+
+
+def write_state(recs: list[dict]) -> None:
+    (ORG / "state.json").write_text(json.dumps(
+        {"version": 1, "repos": {f"ID-{r['name']}": r for r in recs}}))
+
+
+try:
+    for d in (ROOT / "config", ROOT / "bin", ROOT / "launchd", WS, HOME / ".local" / "bin",
+              AGENTS, LOADED, FAKEBIN, ORG):
+        d.mkdir(parents=True, exist_ok=True)
+    (ROOT / "lib").symlink_to(TARGET / "lib")
+    for b in ("org-watch", "watch-tick", "issue-watch"):
+        (ROOT / "bin" / b).symlink_to(TARGET / "bin" / b)
+    for t in TARGET.joinpath("launchd").glob("*.template"):
+        (ROOT / "launchd" / t.name).symlink_to(t)
+    (FAKEBIN / "launchctl").write_text(FAKE_LAUNCHCTL)
+    (FAKEBIN / "gh").write_text(FAKE_GH)
+    if shutil.which("plutil") is None:
+        (FAKEBIN / "plutil").write_text(FAKE_PLUTIL)
+        (FAKEBIN / "plutil").chmod(0o755)
+    (HOME / ".local" / "bin" / "claude").write_text(FAKE_CLAUDE)
+    for f in (FAKEBIN / "launchctl", FAKEBIN / "gh", HOME / ".local" / "bin" / "claude"):
+        f.chmod(0o755)
+    (ROOT / "config" / "harness.yaml").write_text(
+        f"version: 1\ntier: 32gb\nworkspace_root: {WS}\norg_watch:\n  enabled: true\n"
+        f"  owners: [acme]\n  approvers: [alice]\n  quarantine_dir: '{TMP / 'q'}'\n"
+        "  interval: 600\n  limits:\n    max_managed_watches: 1\n")
+    (ORG / "baseline.json").write_text(json.dumps({"version": 1, "owners": {"acme": {"ids": []}}}))
+    FIXTURE.write_text(json.dumps({"list": [], "api": {}}))
+
+    # ------------------------------------------------------------ 1. issue-watch
+    plain = WS / "plain"
+    (plain / ".claude" / "dev-loop").mkdir(parents=True)
+    (plain / ".claude" / "dev-loop" / "poll").write_text("#!/bin/sh\nexit 0\n")
+    (plain / ".claude" / "dev-loop" / "poll").chmod(0o755)
+    p = run(str(ROOT / "bin" / "issue-watch"), "install", "--repo", str(plain))
+    f = AGENTS / "local.agent-harness.watch.plain.plist"
+    args = program_args(f)
+    check("plain-install-unchanged", p.returncode == 0
+          and args == [str(plain / ".claude/dev-loop/poll")], f"{args} {p.stderr[-300:]}")
+    p = run(str(ROOT / "bin" / "issue-watch"), "install", "--repo", str(plain),
+            "--managed-by", "someone")
+    check("managed-by-other-refused", p.returncode != 0 and "only: org-watch" in p.stderr)
+    p = run(str(ROOT / "bin" / "issue-watch"), "install", "--repo", str(plain),
+            "--managed-by", "org-watch")
+    args = program_args(f)
+    check("managed-install-runs-watch-tick", p.returncode == 0
+          and args == [str(ROOT / "bin" / "watch-tick"), str(plain), ".claude/dev-loop/poll"],
+          f"{args} {p.stderr[-300:]}")
+    run(str(ROOT / "bin" / "issue-watch"), "uninstall", "--name", "plain")
+
+    # ------------------------------------------------------------ 2. reconcile
+    alpha, beta = make_repo("alpha"), make_repo("beta")
+    write_state([alpha, beta])
+    p = run(str(ROOT / "bin" / "org-watch"), "tick", "--json")
+    data = json.loads(p.stdout or "{}")
+    w = data.get("watches", {})
+    check("tick-installs-watch", w.get("alpha") == "installed"
+          and (AGENTS / "local.agent-harness.watch.alpha.plist").exists()
+          and (LOADED / "local.agent-harness.watch.alpha").exists(), f"{w} {p.stderr[-400:]}")
+    check("cap-holds", w.get("beta") == "capped"
+          and not (AGENTS / "local.agent-harness.watch.beta.plist").exists(), str(w))
+    p = run(str(ROOT / "bin" / "org-watch"), "tick", "--json")
+    check("second-tick-quiet", json.loads(p.stdout or "{}").get("watches") == {"beta": "capped"},
+          p.stdout[-300:])
+    run(str(ROOT / "bin" / "org-watch"), "revoke", "--repo", "alpha", "--why", "test")
+    p = run(str(ROOT / "bin" / "org-watch"), "tick", "--json")
+    w = json.loads(p.stdout or "{}").get("watches", {})
+    check("revoked-loses-watch", w.get("alpha") == "removed" and w.get("beta") == "installed"
+          and not (AGENTS / "local.agent-harness.watch.alpha.plist").exists(), f"{w} {p.stderr[-300:]}")
+
+    # ------------------------------------------------------------ 3. agent
+    p = run(str(ROOT / "bin" / "org-watch"), "install")
+    agent = AGENTS / "local.agent-harness.org-watch.plist"
+    lint = 0 if program_args(agent) else 1
+    text = agent.read_text() if agent.exists() else ""
+    check("agent-installed", p.returncode == 0 and lint == 0
+          and (LOADED / "local.agent-harness.org-watch").exists(), p.stderr[-300:])
+    check("agent-runs-tick", f"<string>{ROOT}/bin/org-watch</string>" in text
+          and "<string>tick</string>" in text and "<integer>600</integer>" in text
+          and "__" not in text.split("-->", 1)[1], text[-400:])
+    check("agent-has-user", "<key>USER</key>" in text and "KeepAlive" not in text.split("-->", 1)[1])
+    p = run(str(ROOT / "bin" / "org-watch"), "uninstall")
+    check("uninstall-removes-all", p.returncode == 0 and not agent.exists()
+          and not list(AGENTS.glob("local.agent-harness.watch.*.plist"))
+          and not list(LOADED.iterdir()), p.stderr[-300:])
+finally:
+    shutil.rmtree(TMP, ignore_errors=True)
+
+print("org-watch-activate: " + ("FAIL " + ", ".join(FAILS) if FAILS else "all cases judged correctly"))
+sys.exit(1 if FAILS else 0)

@@ -29,6 +29,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import plistlib
 import shlex
 import shutil
 import signal
@@ -83,6 +84,8 @@ examples
   bin/org-watch tick                        discover, then clone candidates into quarantine
   bin/org-watch verify --repo NAME          re-check key 1 for one repo now
   bin/org-watch trust --repo NAME           key 2: review and trust a pending repo (interactive)
+  bin/org-watch install                     the LaunchAgent: a tick every org_watch.interval
+  bin/org-watch uninstall                   remove it and every managed watch (state stays)
   bin/org-watch status                      state, slots, runs and spend today
   bin/org-watch off                         stop every job and run now; survives reboots
   bin/org-watch on                          remove STOP and load the jobs again
@@ -264,6 +267,10 @@ def classify(owner: str, rows: list[dict[str, Any]], settings: h.OrgWatchSetting
             s.status, s.reason = "pending", "waiting for an approver: " + str(rec.get("path", ""))
         elif rec.get("state") in HELD:
             s.status, s.reason = "blocked", f"{rec['state']}: {rec.get('last_error', '')}"[:120]
+        elif rec.get("state") == "trusted":
+            # State is the authority: never re-onboard a trusted repo, even if
+            # repos.yaml was lost or edited by hand.
+            s.status, s.reason = "registered", "trusted"
         elif s.name.lower() in names or s.full_name.lower() in slugs:
             s.status, s.reason = "registered", "already in the repos list"
         elif r.get("isEmpty"):
@@ -506,6 +513,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
 
     keys = check_pending(settings, state, args.dry_run)
     trust = check_trusted(settings, state, args.dry_run)
+    watches = reconcile_watches(settings, state, args.dry_run)
     if not args.dry_run:
         (state_dir() / "last-tick").write_text(now() + "\n")  # status's dead-man's switch
 
@@ -513,7 +521,7 @@ def cmd_tick(args: argparse.Namespace) -> int:
         json.dump({"dry_run": args.dry_run,
                    "onboard": [{"name": o.seen.name, "id": o.seen.id, "action": o.action,
                                 "detail": o.detail} for o in outcomes],
-                   "key1": keys, "trusted": trust}, sys.stdout, indent=2)
+                   "key1": keys, "trusted": trust, "watches": watches}, sys.stdout, indent=2)
         sys.stdout.write("\n")
     bad = any(o.action in ("conflict", "failed", "blocked") for o in outcomes)
     return 1 if failed or bad else 0
@@ -1196,6 +1204,130 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def real_binary(name: str) -> str:
+    """Absolute path of a real binary; never a session shim that dies with the shell."""
+    home = Path.home() / ".local" / "bin" / name
+    found = str(home) if home.exists() and os.access(home, os.X_OK) else (shutil.which(name) or "")
+    if not found:
+        raise h.HarnessError(f"{name} is not installed")
+    tmp = os.environ.get("TMPDIR", "/tmp").rstrip("/")
+    if found.startswith(("/var/folders/", "/private/var/folders/", "/tmp/", tmp + "/")):
+        raise h.HarnessError(f"{name} resolves to a session shim ({found}) that launchd will "
+                             "not find; install the real CLI or link it into ~/.local/bin")
+    return found
+
+
+def launchd_path() -> str:
+    dirs: list[str] = []
+    for b in ("gh", "git", "uv", "claude"):
+        d = str(Path(real_binary(b)).parent)
+        if d not in dirs:
+            dirs.append(d)
+    return ":".join(dirs + [str(Path.home() / ".local" / "bin"), "/usr/bin", "/bin",
+                            "/usr/sbin", "/sbin"])
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    settings = h.org_watch_settings()
+    if not settings.enabled:
+        raise h.HarnessError("org_watch.enabled is not true; nothing to install")
+    path_value = launchd_path()
+    probe = subprocess.run(["env", "-i", f"PATH={path_value}", f"HOME={Path.home()}",
+                            f"USER={os.environ.get('USER') or os.getlogin()}",
+                            "gh", "auth", "status"], capture_output=True, text=True, timeout=60)
+    if probe.returncode != 0:
+        raise h.HarnessError("gh is not authenticated in a launchd-shaped environment: gh auth login")
+    h.ok("gh authenticates under a launchd-shaped environment")
+    template = h.harness_root() / "launchd" / f"{ORG_LABEL}.plist.template"
+    text = template.read_text()
+    for key, value in {"__HARNESS_ROOT__": str(h.harness_root()), "__PATH__": path_value,
+                       "__USER__": os.environ.get("USER") or os.getlogin(),
+                       "__HOME__": str(Path.home()),
+                       "__TMPDIR__": os.environ.get("TMPDIR", "/tmp"),
+                       "__INTERVAL__": str(settings.interval)}.items():
+        text = text.replace(key, value)
+    target = org_plist()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if loaded(ORG_LABEL) and not bootout(ORG_LABEL):
+        raise h.HarnessError(f"{ORG_LABEL} is still loaded after 30s; nothing changed")
+    write_atomic(target, text)
+    try:
+        with target.open("rb") as fh:
+            plistlib.load(fh)
+    except (plistlib.InvalidFileException, ValueError) as exc:
+        raise h.HarnessError(f"generated plist is invalid: {target}: {exc}") from exc
+    state_dir().mkdir(parents=True, exist_ok=True)
+    p = launchctl("bootstrap", domain(), str(target))
+    if p.returncode != 0:
+        raise h.HarnessError(f"launchctl bootstrap failed: {p.stderr.strip()}")
+    h.ok(f"loaded {ORG_LABEL}: a tick every {settings.interval}s (RunAtLoad fires one now)")
+    h.log_usage(tool="org-watch", event="install", ok=True)
+    return 0
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    """Remove the org-watch job and every managed watch. State and checkouts stay."""
+    for f in [org_plist()] + managed_plists():
+        if loaded(f.stem) and not bootout(f.stem):
+            raise h.HarnessError(f"{f.stem} is still loaded after 30s; stopped there")
+        f.unlink(missing_ok=True)
+        h.ok(f"removed {f.stem}")
+    h.log_usage(tool="org-watch", event="uninstall", ok=True)
+    return 0
+
+
+def reconcile_watches(settings: h.OrgWatchSettings, state: dict[str, Any],
+                      dry_run: bool) -> dict[str, str]:
+    """Each trusted repo has a managed watch, up to the cap; no other repo has one."""
+    have = {f.stem.removeprefix(WATCH_PREFIX): f for f in managed_plists()}
+    want = {r["name"]: r for r in state["repos"].values()
+            if r.get("state") == "trusted" and not r.get("suspended")}
+    out: dict[str, str] = {}
+    issue_watch = str(h.harness_root() / "bin" / "issue-watch")
+    for name, f in have.items():
+        if name in want or any(r.get("name") == name and r.get("state") == "trusted"
+                               for r in state["repos"].values()):
+            continue  # a suspended repo keeps its watch; watch-tick refuses while suspended
+        out[name] = "would-remove" if dry_run else "removed"
+        if not dry_run:
+            p = subprocess.run([issue_watch, "uninstall", "--name", name],
+                               capture_output=True, text=True, timeout=120)
+            ok = p.returncode == 0
+            (h.ok if ok else h.warn)(f"{name}: {'removed' if ok else 'could not remove'} "
+                                     "its watch (no longer trusted)")
+            h.log_usage(tool="org-watch", event="unwatch", repo=name, ok=ok,
+                        detail=(p.stderr or "")[-300:])
+    count = len([n for n in have if n in want])
+    for name, rec in sorted(want.items()):
+        if name in have:
+            continue
+        if count >= settings.limits.max_managed_watches:
+            out[name] = "capped"
+            h.warn(f"{name}: trusted, but max_managed_watches "
+                   f"({settings.limits.max_managed_watches}) is reached; no watch")
+            continue
+        script = Path(rec["path"]) / settings.worker_script
+        if not os.access(script, os.X_OK):
+            out[name] = "no-script"
+            h.warn(f"{name}: trusted, but {settings.worker_script} is missing or not executable")
+            continue
+        if dry_run:
+            out[name] = "would-install"
+            continue
+        p = subprocess.run([issue_watch, "install", "--repo", rec["path"], "--managed-by",
+                            "org-watch", "--script", settings.worker_script,
+                            "--interval", str(settings.worker_interval), "--name", name],
+                           capture_output=True, text=True, timeout=300)
+        ok = p.returncode == 0
+        out[name] = "installed" if ok else "install-failed"
+        count += ok
+        (h.ok if ok else h.warn)(f"{name}: {'watch installed' if ok else 'watch install failed'}"
+                                 + ("" if ok else f" -- {(p.stderr or '').strip()[-300:]}"))
+        h.log_usage(tool="org-watch", event="watch", repo=name, ok=ok,
+                    detail=(p.stderr or "")[-300:])
+    return out
+
+
 def cmd_unblock(args: argparse.Namespace) -> int:
     state = load_state()
     hits = [k for k, r in state["repos"].items()
@@ -1250,6 +1382,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     tr = sub.add_parser("trust", help="key 2: a person at this terminal trusts a pending repo")
     tr.add_argument("--repo", required=True, metavar="NAME")
     tr.set_defaults(func=cmd_trust)
+    ins = sub.add_parser("install", help="install the org-watch LaunchAgent (needs enabled)")
+    ins.set_defaults(func=cmd_install)
+    uns = sub.add_parser("uninstall", help="remove the org-watch job and every managed watch")
+    uns.set_defaults(func=cmd_uninstall)
     of = sub.add_parser("off", help="stop everything now; stays stopped across reboots")
     of.add_argument("--why", default="bin/org-watch off", help="recorded in the STOP file")
     of.set_defaults(func=cmd_off)
