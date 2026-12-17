@@ -78,3 +78,12 @@ checks:
       repo re-created under an old name inherits its past, or a failed or
       truncated GitHub listing is recorded as if it were complete.
     timeout: 300
+
+  - id: org-watch-register
+    run: uv run --quiet --with pyyaml python -I "$HARNESS_ROOT/evals/checks/org_watch_register.py"
+    trap: >
+      Org watch puts an unapproved repo where agents work (the workspace,
+      the repos list, the index), clones over a folder a human owns, runs a
+      hook while untrusted code lands, leaves half a clone behind, or retries
+      a broken repo forever.
+    timeout: 600
