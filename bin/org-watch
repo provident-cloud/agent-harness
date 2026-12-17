@@ -1035,10 +1035,16 @@ def running_workers() -> list[tuple[Path, dict[str, Any], bool]]:
 
 
 def group_alive(pgid: int) -> bool:
-    """Any live process in the group. Not killpg(pgid, 0): on macOS a group left
-    with only zombies (killed, not yet reaped) answers EPERM, not "no such"."""
-    p = subprocess.run(["pgrep", "-g", str(pgid)], capture_output=True, text=True)
-    return bool(p.stdout.strip())
+    """Any live, non-zombie process in the group. A killed process stays a zombie
+    until its parent reaps it, and the platforms disagree on how to report one:
+    killpg(pgid, 0) answers EPERM on macOS, and Linux pgrep lists zombies. So
+    read ps and skip state Z, which behaves the same on both."""
+    p = subprocess.run(["ps", "-A", "-o", "pgid=,stat="], capture_output=True, text=True)
+    for line in p.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == str(pgid) and not parts[1].startswith("Z"):
+            return True
+    return False
 
 
 def kill_worker(pid: int) -> bool:

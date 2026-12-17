@@ -118,7 +118,7 @@ def snapshot() -> dict[str, bytes]:
     out = {}
     for base in (ROOT / "var" / "org-watch", WS, Q):
         for f in sorted(base.rglob("*")) if base.exists() else []:
-            if f.is_file() and ".git/" not in str(f) and f.name != "tick.lock":
+            if f.is_file() and ".git/" not in str(f) and f.name not in ("tick.lock", "last-tick"):
                 out[str(f)] = f.read_bytes()
     return out
 
