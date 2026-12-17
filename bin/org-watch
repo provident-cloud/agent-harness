@@ -81,6 +81,7 @@ examples
   bin/org-watch tick                        discover, then clone candidates into quarantine
   bin/org-watch verify --repo NAME          re-check key 1 for one repo now
   bin/org-watch trust --repo NAME           key 2: review and trust a pending repo (interactive)
+  bin/org-watch revoke --repo NAME          take trust away now (safe; no terminal needed)
   bin/org-watch unblock --repo NAME         clear a blocked repo so the next tick retries it
 """
 
@@ -806,9 +807,11 @@ def cmd_trust(args: argparse.Namespace) -> int:
         save_state(state)
     if not k1.ok:
         raise h.HarnessError(f"key 1 is missing: {k1.reason}")
-    ok, why = review_required(owner, name, branch)
-    if not ok:
-        raise h.HarnessError(f"refused: {why}. Require a reviewed pull request on {branch} first.")
+    protected, why = review_required(owner, name, branch)
+    if not protected and not settings.allow_unprotected_branches:
+        raise h.HarnessError(f"refused: {why}. Require a reviewed pull request on {branch} "
+                             "first, or set org_watch.allow_unprotected_branches: true to accept "
+                             "an unprotected branch with direct-push detection.")
 
     src = Path(rec["path"])
     try:
@@ -822,7 +825,14 @@ def cmd_trust(args: argparse.Namespace) -> int:
 
     h.step(f"Trust {rec['full_name']} at {branch} {head[:8]}")
     h.info(f"  key 1      {k1.reason}")
-    h.info(f"  review     {why}")
+    if protected:
+        h.info(f"  review     {why}")
+    else:
+        h.warn(f"  review     NOT REQUIRED: {why}")
+        h.warn("             Accepted only because allow_unprotected_branches is on. A worker "
+               "could push straight")
+        h.warn(f"             to {branch}; every unattended run is checked for that, and "
+               "trust is revoked if it happens.")
     h.info(f"  policy     issues by {', '.join(k1.policy['issue_authors'])} "
            f"labelled {k1.policy['label']!r}; up to ${k1.policy['daily_usd']:g} and "
            f"{k1.policy['daily_runs']} runs a day")
@@ -850,11 +860,11 @@ def cmd_trust(args: argparse.Namespace) -> int:
     save_managed(managed)
     rec.update(state="trusted", since=now(), path=str(dest), revoked=None,
                key2={"fingerprint": digest, "commit": head, "files": len(paths),
-                     "by": me, "at": now()})
+                     "by": me, "at": now(), "unprotected": not protected})
     rec.pop("suspended", None)
     save_state(state)
     h.log_usage(tool="org-watch", event="trust", repo=name, owner=owner, ok=True, by=me,
-                commit=head, fingerprint=digest)
+                commit=head, fingerprint=digest, unprotected=not protected)
     h.ok(f"{rec['full_name']} trusted by {me}; now at {dest}")
     post_register(settings, name)
     return 0
@@ -926,6 +936,18 @@ def check_trusted(settings: h.OrgWatchSettings, state: dict[str, Any],
     return out
 
 
+def cmd_revoke(args: argparse.Namespace) -> int:
+    """Take trust away. Never needs a person: reducing trust is always safe."""
+    state = load_state()
+    gid, rec = find_repo(state, args.repo)
+    if rec.get("state") != "trusted":
+        h.info(f"{rec['full_name']} is {rec.get('state')}; nothing to revoke")
+        return 0
+    revoke(rec, gid, args.why)
+    save_state(state)
+    return 0
+
+
 def cmd_unblock(args: argparse.Namespace) -> int:
     state = load_state()
     hits = [k for k, r in state["repos"].items()
@@ -980,6 +1002,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     tr = sub.add_parser("trust", help="key 2: a person at this terminal trusts a pending repo")
     tr.add_argument("--repo", required=True, metavar="NAME")
     tr.set_defaults(func=cmd_trust)
+    rv = sub.add_parser("revoke", help="take trust away from a repo (no terminal needed)")
+    rv.add_argument("--repo", required=True, metavar="NAME")
+    rv.add_argument("--why", default="revoked by hand", help="recorded in state and journal")
+    rv.set_defaults(func=cmd_revoke)
     u = sub.add_parser("unblock", help="clear a blocked repo so the next tick retries it")
     u.add_argument("--repo", required=True, metavar="NAME")
     u.set_defaults(func=cmd_unblock)
