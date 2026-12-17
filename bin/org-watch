@@ -23,6 +23,7 @@ repos into candidates later.
 from __future__ import annotations
 
 import argparse
+import base64
 import fcntl
 import fnmatch
 import json
@@ -32,10 +33,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 import harness_lib as h  # noqa: E402
@@ -73,6 +77,7 @@ examples
   bin/org-watch discover --dry-run --json   machine-readable, on stdout
   bin/org-watch tick --dry-run              what a tick would clone and register
   bin/org-watch tick                        discover, then clone candidates into quarantine
+  bin/org-watch verify --repo NAME          re-check key 1 for one repo now
   bin/org-watch unblock --repo NAME         clear a blocked repo so the next tick retries it
 """
 
@@ -468,18 +473,14 @@ def cmd_tick(args: argparse.Namespace) -> int:
 
     seen, _recorded, failed = discover(settings, args.dry_run)
     report(seen, args.dry_run)
-    todo = [s for s in seen if s.status == "candidate"]
-    if not todo:
-        h.info("  nothing to onboard")
-        if args.json:
-            sys.stdout.write(json.dumps({"dry_run": args.dry_run, "onboard": []}) + "\n")
-        return 1 if failed else 0
-
     state = load_state()
-    workspace = h.load_config().workspace_root
-    qroot = quarantine_root(settings, workspace)
-    h.step(("Would onboard" if args.dry_run else "Onboarding") + f" {len(todo)} repo(s)")
+
     outcomes: list[Outcome] = []
+    todo = [s for s in seen if s.status == "candidate"]
+    if todo:
+        workspace = h.load_config().workspace_root
+        qroot = quarantine_root(settings, workspace)
+        h.step(("Would onboard" if args.dry_run else "Onboarding") + f" {len(todo)} repo(s)")
     for s in todo:
         o = onboard(s, settings, workspace, qroot, state, args.dry_run)
         outcomes.append(o)
@@ -490,13 +491,156 @@ def cmd_tick(args: argparse.Namespace) -> int:
             h.log_usage(tool="org-watch", event="onboard", repo=s.name, owner=s.owner,
                         github_id=s.id, action=o.action, ok=not bad, detail=o.detail[:300])
 
+    keys = check_pending(settings, state, args.dry_run)
+
     if args.json:
         json.dump({"dry_run": args.dry_run,
                    "onboard": [{"name": o.seen.name, "id": o.seen.id, "action": o.action,
-                                "detail": o.detail} for o in outcomes]}, sys.stdout, indent=2)
+                                "detail": o.detail} for o in outcomes],
+                   "key1": keys}, sys.stdout, indent=2)
         sys.stdout.write("\n")
     bad = any(o.action in ("conflict", "failed", "blocked") for o in outcomes)
     return 1 if failed or bad else 0
+
+
+# --------------------------------------------------------------------------
+# Key 1: an approver's signed enablement commit
+# --------------------------------------------------------------------------
+
+
+class GhApiError(Exception):
+    """gh api failed for a reason other than 404. Never read as "not enabled"."""
+
+
+def gh_api(path: str) -> Any:
+    """GET one GitHub REST path through gh. None on 404."""
+    try:
+        p = subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GhApiError(f"gh api {path}: {exc}") from exc
+    if p.returncode != 0:
+        if "HTTP 404" in p.stderr or "Not Found" in p.stderr:
+            return None
+        tail = (p.stderr or p.stdout).strip().splitlines()[-1:] or [f"exit {p.returncode}"]
+        raise GhApiError(f"gh api {path}: {tail[0]}")
+    try:
+        return json.loads(p.stdout or "null")
+    except ValueError as exc:
+        raise GhApiError(f"gh api {path}: non-JSON output") from exc
+
+
+@dataclass
+class Key1:
+    ok: bool
+    reason: str
+    sha: str = ""
+    login: str = ""
+    policy: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"ok": self.ok, "reason": self.reason, "sha": self.sha, "login": self.login,
+                "policy": self.policy}
+
+
+# The committer GitHub uses for commits made in its web UI. It signs them with
+# GitHub's own key after the user has logged in, so there the author is the
+# person who made the change.
+WEB_FLOW = "web-flow"
+
+
+def verify_enablement(settings: h.OrgWatchSettings, owner: str, name: str, branch: str) -> Key1:
+    """Key 1: the newest commit that touched the enablement file on the default branch
+    was made, and signed, by an approver; and the file it left is a valid policy.
+
+    GitHub verifies a signature against the COMMITTER. An author line is free
+    text, so a verified commit whose author is an approver proves nothing when
+    someone else committed it. The committer must be that same approver, or
+    GitHub's web UI acting for them.
+    """
+    path = urllib.parse.quote(settings.enablement_file)
+    query = f"path={path}&per_page=1" + (f"&sha={urllib.parse.quote(branch)}" if branch else "")
+    commits = gh_api(f"repos/{owner}/{name}/commits?{query}")
+    if not isinstance(commits, list) or not commits:
+        return Key1(False, f"no {settings.enablement_file} on {branch or 'the default branch'}")
+    c = commits[0]
+    sha = str(c.get("sha") or "")
+    author = str((c.get("author") or {}).get("login") or "")
+    committer = str((c.get("committer") or {}).get("login") or "")
+    v = ((c.get("commit") or {}).get("verification") or {})
+    if not author:
+        return Key1(False, f"commit {sha[:8]}: author is not a GitHub account", sha)
+    if v.get("verified") is not True:
+        return Key1(False, f"commit {sha[:8]} by {author}: signature not verified "
+                           f"({v.get('reason') or 'unsigned'})", sha, author)
+    if committer.lower() != author.lower() and committer != WEB_FLOW:
+        return Key1(False, f"commit {sha[:8]}: committed by {committer or 'unknown'}, "
+                           f"not by its author {author}", sha, author)
+    if not settings.is_approver(author):
+        return Key1(False, f"commit {sha[:8]}: {author} is not an approver", sha, author)
+    content = gh_api(f"repos/{owner}/{name}/contents/{path}?ref={sha}")
+    if not isinstance(content, dict) or content.get("type") != "file":
+        return Key1(False, f"commit {sha[:8]} by {author} removed {settings.enablement_file}",
+                    sha, author)
+    try:
+        raw = base64.b64decode(content.get("content") or "").decode()
+        policy = h.parse_enablement(yaml.safe_load(raw), settings)
+    except (ValueError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        return Key1(False, f"{settings.enablement_file} at {sha[:8]} is not valid YAML: {exc}",
+                    sha, author)
+    except h.HarnessError as exc:
+        return Key1(False, f"at {sha[:8]}: {exc}", sha, author)
+    return Key1(True, f"enabled by {author} in signed commit {sha[:8]}", sha, author,
+                policy.to_dict())
+
+
+def check_one(settings: h.OrgWatchSettings, rec: dict[str, Any], dry_run: bool) -> tuple[Key1, bool]:
+    """Run key 1 for one state record. Stores and journals the result only when it
+    changed, so a quiet tick leaves the state file as it was. Returns (result, changed)."""
+    try:
+        k = verify_enablement(settings, rec["owner"], rec["name"], rec.get("branch", ""))
+    except GhApiError as exc:
+        # Fail closed: an API error never counts as enabled. It replaces an
+        # earlier "ok" too: what cannot be checked now is not trusted now.
+        k = Key1(False, f"could not check: {exc}")
+    prev = rec.get("key1") or {}
+    changed = (prev.get("ok"), prev.get("sha"), prev.get("reason")) != (k.ok, k.sha, k.reason)
+    (h.ok if k.ok else h.warn)(f"{rec['full_name']}: key 1 {'ok' if k.ok else 'missing'} -- {k.reason}")
+    if changed and not dry_run:
+        rec["key1"] = {**k.to_dict(), "since": now()}
+        h.log_usage(tool="org-watch", event="key1", repo=rec["name"], owner=rec["owner"],
+                    ok=k.ok, sha=k.sha, login=k.login, detail=k.reason[:300])
+    return k, changed
+
+
+def check_pending(settings: h.OrgWatchSettings, state: dict[str, Any],
+                  dry_run: bool) -> dict[str, Any]:
+    pending = [r for r in state["repos"].values() if r.get("state") == "pending-approval"]
+    if not pending:
+        return {}
+    h.step(f"Key 1 (approver's signed enablement) for {len(pending)} pending repo(s)")
+    out: dict[str, Any] = {}
+    dirty = False
+    for r in pending:
+        k, changed = check_one(settings, r, dry_run)
+        out[r["name"]] = k.to_dict()
+        dirty = dirty or changed
+    if dirty and not dry_run:
+        save_state(state)
+    return out
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    settings = h.org_watch_settings()
+    state = load_state()
+    hits = [r for r in state["repos"].values() if str(r.get("name", "")).lower() == args.repo.lower()]
+    if not hits:
+        raise h.HarnessError(f"org watch has no repo named {args.repo!r}")
+    k, changed = check_one(settings, hits[0], dry_run=False)
+    if changed:
+        save_state(state)
+    if args.json:
+        sys.stdout.write(json.dumps(k.to_dict(), indent=2) + "\n")
+    return 0 if k.ok else 1
 
 
 def cmd_unblock(args: argparse.Namespace) -> int:
@@ -546,6 +690,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="change nothing; works while org watch is off")
     t.add_argument("--json", action="store_true", help="write onboarding results as JSON")
     t.set_defaults(func=cmd_tick)
+    v = sub.add_parser("verify", help="check key 1 (an approver's signed enablement) for one repo")
+    v.add_argument("--repo", required=True, metavar="NAME")
+    v.add_argument("--json", action="store_true", help="write the result as JSON on stdout")
+    v.set_defaults(func=cmd_verify)
     u = sub.add_parser("unblock", help="clear a blocked repo so the next tick retries it")
     u.add_argument("--repo", required=True, metavar="NAME")
     u.set_defaults(func=cmd_unblock)

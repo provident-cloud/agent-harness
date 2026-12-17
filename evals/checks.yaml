@@ -87,3 +87,12 @@ checks:
       hook while untrusted code lands, leaves half a clone behind, or retries
       a broken repo forever.
     timeout: 600
+
+  - id: org-watch-key1
+    run: python3 -I "$HARNESS_ROOT/evals/checks/org_watch_key1.py"
+    trap: >
+      A repo counts as enabled without an approver's own signed commit: an
+      unsigned commit, a non-approver, an approver's name on someone else's
+      signed commit, a later change by an outsider, a file that raises a cap
+      or adds an approver, or a GitHub API error read as success.
+    timeout: 300

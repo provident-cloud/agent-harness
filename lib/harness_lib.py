@@ -56,6 +56,8 @@ __all__ = [
     "OrgWatchLimits",
     "parse_org_watch",
     "org_watch_settings",
+    "EnablementPolicy",
+    "parse_enablement",
     "save_yaml",
     "load_yaml",
     "chat",
@@ -844,6 +846,81 @@ def org_watch_settings(cfg: "Config | None" = None) -> OrgWatchSettings:
     """Org watch settings from config/harness.yaml; off when the block is absent."""
     cfg = cfg or load_config(required=False)
     return parse_org_watch(cfg.raw.get("org_watch"))
+
+
+@dataclass(frozen=True)
+class EnablementPolicy:
+    """A repo's enablement file (org_watch.enablement_file), as the repo states it.
+
+    The repo can only narrow what the harness allows: whose issues, which
+    label, and limits at or below the harness caps. It can never add an
+    approver or raise a cap.
+    """
+
+    issue_authors: tuple[str, ...]
+    label: str
+    max_tries_per_issue: int
+    daily_usd: float
+    daily_runs: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"issue_authors": list(self.issue_authors), "label": self.label,
+                "max_tries_per_issue": self.max_tries_per_issue, "daily_usd": self.daily_usd,
+                "daily_runs": self.daily_runs}
+
+
+_ENABLEMENT_KEYS = {"version", "enabled", "issue_authors", "label", "limits"}
+_ENABLEMENT_LIMITS = {  # repo key -> (harness cap attribute, integer?)
+    "max_tries_per_issue": ("max_tries_per_issue", True),
+    "daily_usd": ("daily_usd_per_repo", False),
+    "daily_runs": ("daily_runs_per_repo", True),
+}
+_LABEL = re.compile(r"^[^\s,][^,]{0,49}$")
+
+
+def parse_enablement(data: Any, settings: OrgWatchSettings) -> EnablementPolicy:
+    """Validate an enablement file's content. Raises HarnessError naming the problem."""
+    def fail(msg: str) -> HarnessError:
+        return HarnessError(f"{settings.enablement_file}: {msg}")
+
+    if not isinstance(data, dict):
+        raise fail("must be a YAML mapping")
+    unknown = sorted(set(data) - _ENABLEMENT_KEYS)
+    if unknown:
+        raise fail(f"unknown key(s): {', '.join(map(str, unknown))}")
+    if data.get("version", 1) != 1:
+        raise fail(f"version {data.get('version')!r} is not supported (expected 1)")
+    if data.get("enabled") is not True:
+        raise fail("`enabled: true` is required; anything else means not enabled")
+
+    authors = data.get("issue_authors")
+    if (not isinstance(authors, list) or not authors
+            or not all(isinstance(a, str) and _GH_LOGIN.match(a) for a in authors)):
+        raise fail("issue_authors must be a non-empty list of GitHub logins: only their "
+                   "issues are worked on")
+    label = data.get("label")
+    if not isinstance(label, str) or not _LABEL.match(label):
+        raise fail("label must name the GitHub label that marks an issue as ready "
+                   "(only people with triage access can set labels)")
+
+    limits = data.get("limits") or {}
+    if not isinstance(limits, dict):
+        raise fail("limits must be a mapping")
+    unknown = sorted(set(limits) - set(_ENABLEMENT_LIMITS))
+    if unknown:
+        raise fail(f"limits has unknown key(s): {', '.join(map(str, unknown))}")
+    out: dict[str, Any] = {}
+    for key, (cap_attr, integer) in _ENABLEMENT_LIMITS.items():
+        cap = getattr(settings.limits, cap_attr)
+        v = limits.get(key, cap)
+        if isinstance(v, bool) or not isinstance(v, int if integer else (int, float)) or v < 0:
+            raise fail(f"limits.{key} must be a {'whole ' if integer else ''}number >= 0, "
+                       f"not {v!r}")
+        if v > cap:
+            raise fail(f"limits.{key} is {v}, above the harness cap of {cap}: a repo can "
+                       "only lower a limit")
+        out[key] = v if integer else float(v)
+    return EnablementPolicy(issue_authors=tuple(authors), label=label, **out)
 
 
 # --------------------------------------------------------------------------
