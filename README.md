@@ -33,7 +33,8 @@ $EDITOR .envrc          # then `direnv allow`, or source it yourself
 ./setup.sh
 
 # 4. Generate config/ (workspace root, repos, tier, providers) and symlink the
-#    workspace at it: CLAUDE.md, AGENTS.md, the slash commands, and .mcp.json.
+#    workspace at it: CLAUDE.md, AGENTS.md, and .mcp.json. The slash commands
+#    are a plugin: see Commands below.
 bin/init                                        # interactive, six questions
 bin/init --answers examples/acme/answers.yaml   # or non-interactive
 
@@ -46,7 +47,7 @@ bin/local ask "say ok"
 ```
 
 Then open Claude Code at the **workspace root** (`~/workspace/<team>`, not this
-directory) and try `/fix-issue <number>`. Agents run from the workspace root so
+directory) and try `/agent-harness:fix-issue <number>`. Agents run from the workspace root so
 cross-repo discovery is plain directory traversal.
 
 Once it is running, [`docs/USING.md`](docs/USING.md) is the day-to-day guide: the
@@ -113,7 +114,7 @@ frontier rung unless you put one there.
 | Alias contract (`local-big` / `local-fast` / `local-embed`) | Which models sit behind the aliases (`config/tier-overrides.yaml`) |
 | Tier profiles + hardware detection | Hosted-OSS provider choice + API keys |
 | MCP offload server (`compress_context`, `workspace_search`, `draft`) | `config/repos.yaml` — the team's actual repos |
-| Hooks, commands (`/fix-issue`, `/review-pr`), eval runner | `config/workspace-context.md` — ecosystem map, contracts |
+| Hooks, commands (`/agent-harness:fix-issue`, `/agent-harness:review-pr`), eval runner | `config/workspace-context.md` — ecosystem map, contracts |
 | `bin/` tooling, `setup.sh`, init wizard | `evals/cases.yaml` — the team's replay cases |
 | Kill rules, measurement, docs | PR template wording, team conventions |
 
@@ -143,9 +144,9 @@ shared schema is the point — it is what makes cross-repo blast radius real.
 - [`answers.yaml`](examples/acme/answers.yaml) — a working `bin/init --answers` input
 - [`config/`](examples/acme/config/) — what `bin/init` generates from it, with
   [`workspace-context.md`](examples/acme/config/workspace-context.md) filled in the way
-  `/harness-init` does (the raw generated version is deliberately a stub). That file is
+  `/agent-harness:harness-init` does (the raw generated version is deliberately a stub). That file is
   the one to steal.
-- [`walkthrough.md`](examples/acme/walkthrough.md) — one `/fix-issue` run against a schema
+- [`walkthrough.md`](examples/acme/walkthrough.md) — one `/agent-harness:fix-issue` run against a schema
   change that has to land in both repos, showing which local tool fires when, what the
   frontier model never sees, and the resulting usage report
 
@@ -328,10 +329,10 @@ agent-harness/
 ├── mcp/offload-server/         compress_context, workspace_search, draft (local, free)
 ├── mcp/delegate-server/        delegate, delegate_reply -- frontier Codex handoff (metered)
 ├── claude/
-│   ├── commands/               fix-issue.md, review-pr.md, harness-init.md, delegate.md
 │   ├── hooks/                  post-edit-lint.sh, commit-msg-local.sh
 │   ├── mcp.json.template       rendered by bin/init into <workspace>/.mcp.json
 │   └── settings.template.json  rendered by bin/init into <workspace>/.claude/settings.json
+├── plugin/skills/             the agent-harness plugin's slash commands (any folder)
 ├── codex/config.toml.template  Codex CLI pointed at the same proxy and aliases
 ├── evals/cases.yaml            empty in the template; populated per team
 └── examples/acme/              the fictional worked example
@@ -359,27 +360,22 @@ proxy state.
 
 Every script takes `--help`, and the help text is the reference.
 
-| Slash command | What it does |
-|---|---|
-| `/harness-init` | Agentic setup: asks the wizard's questions, then **scans your actual repos** and drafts `workspace-context.md` for you to edit. The highest-leverage ten minutes of setup. |
-| `/fix-issue <issue>` | Fix an issue across every repo in the workspace: search for blast radius, compress logs, state the cross-repo plan, implement, test, per-repo PRs. |
-| `/review-pr <pr>` | `local-big` does the first pass (style, obvious bugs, missing tests); you and the frontier model read only the distilled findings. |
-| `/delegate <repo> <task>` | Hand a scoped task to a frontier Codex session in one repo — parallel multi-repo work, second opinions, overflow. Metered and journaled. |
-
-The commands above exist only in sessions opened at the workspace root. The
-`agent-harness` plugin adds commands that work from any folder:
-
-| Plugin command | What it does |
-|---|---|
-| `/agent-harness:watch-repo <owner/name>` | Opt one repo in to org watch: add it to `org_watch.repos`, draft its enablement file and poll script for the repo's own branch and gate, check commit signing, list what a person must do next. It never commits the enablement file and never runs `trust`. |
-
-Install it once per machine, from this checkout. A plugin from a local folder
-loads in place, so a `git pull` here updates it:
+The slash commands are the `agent-harness` plugin (`plugin/`). Install it once
+per machine, from this checkout. A plugin from a local folder loads in place, so
+a `git pull` here updates it:
 
 ```sh
 claude plugin marketplace add <path-to-this-checkout>
 claude plugin install agent-harness@agent-harness-local
 ```
+
+| Slash command | What it does |
+|---|---|
+| `/agent-harness:harness-init` | Agentic setup: asks the wizard's questions, then **scans your actual repos** and drafts `workspace-context.md` for you to edit. The highest-leverage ten minutes of setup. |
+| `/agent-harness:fix-issue <issue>` | Fix an issue across every repo in the workspace: search for blast radius, compress logs, state the cross-repo plan, implement, test, per-repo PRs. Needs the MCP tools, so open the session at the workspace root. |
+| `/agent-harness:review-pr <pr>` | `local-big` does the first pass (style, obvious bugs, missing tests); you and the frontier model read only the distilled findings. Needs the MCP tools, so open the session at the workspace root. |
+| `/agent-harness:delegate <repo> <task>` | Hand a scoped task to a frontier Codex session in one repo — parallel multi-repo work, second opinions, overflow. Metered and journaled. Needs the MCP tools, so open the session at the workspace root. |
+| `/agent-harness:watch-repo <owner/name>` | Opt one repo in to org watch, from any folder: add it to `org_watch.repos`, draft its enablement file and poll script for the repo's own branch and gate, check commit signing, list what a person must do next. It never commits the enablement file and never runs `trust`. |
 
 | MCP tool | Alias | Job |
 |---|---|---|

@@ -12,7 +12,7 @@
 # with `uv tool install "litellm[proxy]"`, which is why uv is pulled in below.
 
 brew "ollama"    # runs the local models behind local-big / local-fast / local-embed
-brew "gh"        # issue/PR access for /fix-issue and /review-pr
+brew "gh"        # issue/PR access for /agent-harness:fix-issue and /agent-harness:review-pr
 brew "mise"      # per-repo runtime pinning so agents get the same toolchain you do
 brew "direnv"    # loads .envrc secrets per directory instead of into your shell profile
 brew "jq"        # JSON wrangling in hooks and the usage journal

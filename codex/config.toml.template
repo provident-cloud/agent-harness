@@ -7,7 +7,7 @@
 # WARNING: only do that copy if you separately want to drive Codex CLI itself off
 # local models. It BREAKS frontier delegation. The `delegate` MCP server is the
 # frontier rung by definition and rejects harness aliases outright, so a
-# ~/.codex/config.toml pointed at this proxy makes `/delegate` either run on a
+# ~/.codex/config.toml pointed at this proxy makes `/agent-harness:delegate` either run on a
 # local model or die with a context error. Delegation wants nothing from this
 # file -- trust entries plus `codex login` are its whole requirement.
 #

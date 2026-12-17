@@ -828,7 +828,7 @@ def cmd_health(args: argparse.Namespace) -> int:
             h.info(f"  workspace   {cfg.workspace_root}")
         else:
             h.warn(f"no {config_file}")
-            h.info("  fix: run `bin/init` (or /harness-init inside Claude Code)")
+            h.info("  fix: run `bin/init` (or /agent-harness:harness-init inside Claude Code)")
             h.info("  chat still works on tier defaults; search and index need the config")
 
         h.step("services")

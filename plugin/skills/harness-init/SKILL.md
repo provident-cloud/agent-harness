@@ -1,12 +1,23 @@
 ---
 description: Set up this harness for a workspace — ask the setup questions, generate config/, then scan the actual repos and draft the workspace context file for review.
 argument-hint: [workspace root path, if you already know it]
+disable-model-invocation: true
 ---
 
 Set up the harness for a workspace. `bin/init` on its own handles the mechanical
 config. You are here for the part a script cannot do: reading the repos and
 drafting the ecosystem map so a human edits a draft instead of writing one from
 a blank page.
+
+The harness checkout is the folder above this plugin:
+
+    H="${CLAUDE_PLUGIN_ROOT}/.."
+
+Every `bin/` command and `config/` path below is in that checkout: run
+`"$H/bin/init"`, read `"$H/config/workspace-context.md"`, and so on. Steps 3 and 4
+use `workspace_search` and `compress_context`. They exist only in a session at
+the workspace root, after `bin/init` has written its `.mcp.json`. Before then,
+read the repos directly.
 
 ## 1. Ask the six questions
 
@@ -108,7 +119,7 @@ Confirm those symlinks resolve once it exists.
 ## 6. Hand off
 
 Finish with the smoke test result for each alias (local-big, local-fast,
-local-embed) and a short "try this first" list: `/fix-issue`, `/review-pr`,
+local-embed) and a short "try this first" list: `/agent-harness:fix-issue`, `/agent-harness:review-pr`,
 `bin/local`, and `bin/usage-report` for the baseline week. If any alias failed
 its smoke test, lead with that instead — a harness that reports success while
 local-big is unreachable is worse than one that fails loudly.
