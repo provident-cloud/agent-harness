@@ -31,9 +31,11 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -81,6 +83,9 @@ examples
   bin/org-watch tick                        discover, then clone candidates into quarantine
   bin/org-watch verify --repo NAME          re-check key 1 for one repo now
   bin/org-watch trust --repo NAME           key 2: review and trust a pending repo (interactive)
+  bin/org-watch status                      state, slots, runs and spend today
+  bin/org-watch off                         stop every job and run now; survives reboots
+  bin/org-watch on                          remove STOP and load the jobs again
   bin/org-watch revoke --repo NAME          take trust away now (safe; no terminal needed)
   bin/org-watch unblock --repo NAME         clear a blocked repo so the next tick retries it
 """
@@ -463,6 +468,10 @@ def onboard(s: Seen, settings: h.OrgWatchSettings, workspace: Path, qroot: Path,
 
 def cmd_tick(args: argparse.Namespace) -> int:
     settings = require(args)
+    if not args.dry_run and stop_path().exists():
+        h.warn(f"STOP is set ({stop_path().read_text().strip()}); this tick does nothing")
+        h.log_usage(tool="org-watch", event="tick", ok=True, skipped="stopped")
+        return 0
     lock = None
     if not args.dry_run:
         lock_path = state_dir() / "tick.lock"
@@ -497,6 +506,8 @@ def cmd_tick(args: argparse.Namespace) -> int:
 
     keys = check_pending(settings, state, args.dry_run)
     trust = check_trusted(settings, state, args.dry_run)
+    if not args.dry_run:
+        (state_dir() / "last-tick").write_text(now() + "\n")  # status's dead-man's switch
 
     if args.json:
         json.dump({"dry_run": args.dry_run,
@@ -948,6 +959,243 @@ def cmd_revoke(args: argparse.Namespace) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------
+# launchd, off, on, status
+# --------------------------------------------------------------------------
+
+ORG_LABEL = "local.agent-harness.org-watch"
+WATCH_PREFIX = "local.agent-harness.watch."
+
+
+def agents_dir() -> Path:
+    return Path(os.environ.get("HARNESS_LAUNCH_AGENTS_DIR")
+                or Path.home() / "Library" / "LaunchAgents")
+
+
+def launchctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([os.environ.get("HARNESS_LAUNCHCTL", "launchctl"), *args],
+                          capture_output=True, text=True, timeout=60)
+
+
+def domain() -> str:
+    return f"gui/{os.getuid()}"
+
+
+def loaded(label: str) -> bool:
+    return launchctl("print", f"{domain()}/{label}").returncode == 0
+
+
+def bootout(label: str) -> bool:
+    """Unload and WAIT: bootout returns before the label is free (bin/issue-watch trap 3)."""
+    launchctl("bootout", f"{domain()}/{label}")
+    for _ in range(30):
+        if not loaded(label):
+            return True
+        time.sleep(1)
+    return False
+
+
+def managed_plists() -> list[Path]:
+    """Watch plists org watch installed (they run bin/watch-tick). Hand-made ones are never touched."""
+    out = []
+    for f in sorted(agents_dir().glob(f"{WATCH_PREFIX}*.plist")):
+        try:
+            if "watch-tick" in f.read_text():
+                out.append(f)
+        except OSError:
+            continue
+    return out
+
+
+def org_plist() -> Path:
+    return agents_dir() / f"{ORG_LABEL}.plist"
+
+
+def stop_path() -> Path:
+    return state_dir() / "STOP"
+
+
+def process_start(pid: int) -> str:
+    p = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True)
+    return p.stdout.strip()
+
+
+def running_workers() -> list[tuple[Path, dict[str, Any], bool]]:
+    """(file, record, alive) for each run watch-tick recorded. Alive means the same
+    process: pid AND start time match, so a reused pid is never mistaken for it."""
+    out = []
+    for f in sorted((state_dir() / "running").glob("*.json")):
+        try:
+            rec = json.loads(f.read_text())
+            pid = int(rec["pid"])
+        except (OSError, ValueError, KeyError):
+            continue
+        out.append((f, rec, bool(rec.get("lstart")) and process_start(pid) == rec["lstart"]))
+    return out
+
+
+def group_alive(pgid: int) -> bool:
+    """Any live, non-zombie process in the group. A killed process stays a zombie
+    until its parent reaps it, and the platforms disagree on how to report one:
+    killpg(pgid, 0) answers EPERM on macOS, and Linux pgrep lists zombies. So
+    read ps and skip state Z, which behaves the same on both."""
+    p = subprocess.run(["ps", "-A", "-o", "pgid=,stat="], capture_output=True, text=True)
+    for line in p.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == str(pgid) and not parts[1].startswith("Z"):
+            return True
+    return False
+
+
+def kill_worker(pid: int) -> bool:
+    for sig, wait in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass  # gone, or zombies only: group_alive decides
+        for _ in range(wait * 10):
+            if not group_alive(pid):
+                return True
+            time.sleep(0.1)
+    return False
+
+
+def cmd_off(args: argparse.Namespace) -> int:
+    """Stop everything now, and keep it stopped across reboots."""
+    stop_path().parent.mkdir(parents=True, exist_ok=True)
+    stop_path().write_text(f"{now()} {args.why}\n")
+    h.ok(f"wrote {stop_path()}: no tick or run starts while it exists, reboots included")
+    problems = []
+    for label in [ORG_LABEL] + [f.stem for f in managed_plists()]:
+        if loaded(label):
+            if bootout(label):
+                h.ok(f"unloaded {label}")
+            else:
+                problems.append(f"{label} still loaded after 30s")
+    for f, rec, alive in running_workers():
+        if not alive:
+            f.unlink(missing_ok=True)
+            continue
+        if kill_worker(int(rec["pid"])):
+            h.ok(f"stopped the {rec.get('repo')} run (process group {rec['pid']})")
+            f.unlink(missing_ok=True)
+        else:
+            problems.append(f"{rec.get('repo')} run (process group {rec['pid']}) survived SIGKILL")
+    h.log_usage(tool="org-watch", event="off", ok=not problems, why=args.why,
+                detail="; ".join(problems)[:300])
+    for problem in problems:
+        h.error(problem)
+    if not problems:
+        h.ok("org watch is off. Worktrees and checkouts were left as they are, for review.")
+    return 1 if problems else 0
+
+
+def cmd_on(args: argparse.Namespace) -> int:
+    settings = h.org_watch_settings()
+    if not settings.enabled:
+        raise h.HarnessError("org_watch.enabled is not true in config/harness.yaml; set it first")
+    stop_path().unlink(missing_ok=True)
+    h.ok("removed the STOP file")
+    for f in ([org_plist()] if org_plist().exists() else []) + managed_plists():
+        if not loaded(f.stem):
+            p = launchctl("bootstrap", domain(), str(f))
+            (h.ok if p.returncode == 0 else h.warn)(
+                f"{'loaded' if p.returncode == 0 else 'could not load'} {f.stem}")
+    h.log_usage(tool="org-watch", event="on", ok=True)
+    return 0
+
+
+def today_runs() -> dict[str, dict[str, Any]]:
+    path = state_dir() / "runs.jsonl"
+    out: dict[str, dict[str, Any]] = {}
+    if not path.exists():
+        return out
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    for line in path.read_text().splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            out.setdefault("?", {"runs": 0, "usd": 0.0})["corrupt"] = True
+            continue
+        if not str(row.get("ts", "")).startswith(day) or row.get("outcome") != "ran":
+            continue
+        t = out.setdefault(str(row.get("repo")), {"runs": 0, "usd": 0.0, "unknown": False})
+        t["runs"] += 1
+        if row.get("cost_usd") is None:
+            t["unknown"] = True
+        else:
+            t["usd"] += float(row["cost_usd"])
+    return out
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    settings = h.org_watch_settings()
+    state = load_state()
+    stop = stop_path().read_text().strip() if stop_path().exists() else ""
+    h.step("Org watch")
+    h.info(f"  enabled     {settings.enabled}")
+    if stop:
+        h.warn(f"  STOPPED     {stop}  (bin/org-watch on to resume)")
+    h.info(f"  job         {ORG_LABEL}: "
+           f"{'loaded' if loaded(ORG_LABEL) else 'not loaded'}"
+           f"{'' if org_plist().exists() else ' (not installed)'}")
+    last = state_dir() / "last-tick"
+    if last.exists():
+        age = int(time.time() - last.stat().st_mtime)
+        h.info(f"  last tick   {age}s ago")
+        if settings.enabled and not stop and age > 2 * settings.interval:
+            h.warn(f"  last tick is older than 2x the interval ({settings.interval}s): "
+                   "launchd may not be firing")
+    else:
+        h.info("  last tick   never")
+    slots_busy = 0
+    sd = h.harness_root() / "var" / "watch-slots"
+    for i in range(settings.limits.max_concurrent_ticks):
+        f = sd / f"slot-{i}.lock"
+        if f.exists():
+            with f.open("a") as fh:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    slots_busy += 1
+    h.info(f"  slots       {slots_busy}/{settings.limits.max_concurrent_ticks} busy")
+    runs = today_runs()
+    if "?" in runs:
+        h.warn("  runs.jsonl has unreadable lines: every budget counts as spent")
+    alive = {rec.get("repo"): rec for _f, rec, ok in running_workers() if ok}
+    watches = {f.stem.removeprefix(WATCH_PREFIX) for f in managed_plists()}
+    rows = []
+    for rec in sorted(state["repos"].values(), key=lambda r: r.get("full_name", "")):
+        name = rec.get("name", "?")
+        flags = []
+        if rec.get("suspended"):
+            flags.append("suspended")
+        if (rec.get("key2") or {}).get("unprotected"):
+            flags.append("unprotected")
+        if (rec.get("key1") or {}).get("ok"):
+            flags.append("key1")
+        if name in watches:
+            flags.append("watch " + ("loaded" if loaded(WATCH_PREFIX + name) else "not loaded"))
+        if name in alive:
+            flags.append(f"RUNNING pid {alive[name]['pid']}")
+        t = runs.get(name)
+        spend = (f"{t['runs']} run(s) ${t['usd']:.2f}" + (" +unknown" if t.get("unknown") else "")
+                 if t else "")
+        rows.append((rec.get("full_name", name), rec.get("state", "?"), ", ".join(flags), spend))
+    if rows:
+        w = max(len(r[0]) for r in rows)
+        h.step("Repos")
+        for full, st, flags, spend in rows:
+            h.info(f"  {full.ljust(w)}  {st:17} {flags:40} {spend}")
+    else:
+        h.info("  no repos yet")
+    if args.json:
+        sys.stdout.write(json.dumps({"enabled": settings.enabled, "stopped": bool(stop),
+                                     "slots_busy": slots_busy, "running": sorted(alive),
+                                     "repos": state["repos"], "today": runs}, indent=2) + "\n")
+    return 0
+
+
 def cmd_unblock(args: argparse.Namespace) -> int:
     state = load_state()
     hits = [k for k, r in state["repos"].items()
@@ -1002,6 +1250,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     tr = sub.add_parser("trust", help="key 2: a person at this terminal trusts a pending repo")
     tr.add_argument("--repo", required=True, metavar="NAME")
     tr.set_defaults(func=cmd_trust)
+    of = sub.add_parser("off", help="stop everything now; stays stopped across reboots")
+    of.add_argument("--why", default="bin/org-watch off", help="recorded in the STOP file")
+    of.set_defaults(func=cmd_off)
+    on = sub.add_parser("on", help="remove STOP and load the installed jobs again")
+    on.set_defaults(func=cmd_on)
+    stt = sub.add_parser("status", help="what org watch is doing, and today's spend")
+    stt.add_argument("--json", action="store_true")
+    stt.set_defaults(func=cmd_status)
     rv = sub.add_parser("revoke", help="take trust away from a repo (no terminal needed)")
     rv.add_argument("--repo", required=True, metavar="NAME")
     rv.add_argument("--why", default="revoked by hand", help="recorded in state and journal")

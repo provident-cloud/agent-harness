@@ -114,3 +114,11 @@ checks:
       timeout; or pushes straight to an unprotected default branch without
       losing trust.
     timeout: 600
+
+  - id: org-watch-off
+    run: python3 -I "$HARNESS_ROOT/evals/checks/org_watch_off.py"
+    trap: >
+      `off` leaves a job loaded, a worker's process group alive, or kills a
+      process that merely reused a recorded pid; a stop does not survive a
+      reboot; a hand-made watch is touched; or status hides a run or spend.
+    timeout: 300

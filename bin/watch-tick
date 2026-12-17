@@ -214,6 +214,12 @@ def revoke(name: str, why: str) -> None:
         h.error(f"watch-tick {name}: revoke failed, wrote STOP: {p.stderr.strip()[-300:]}")
 
 
+def process_start(pid: int) -> str:
+    """The process's start time as ps prints it: with the pid, it names one process."""
+    p = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True)
+    return p.stdout.strip()
+
+
 def kill_group(proc: subprocess.Popen) -> None:
     for sig, wait in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
         try:
@@ -295,6 +301,12 @@ def main(argv: list[str]) -> int:
         proc = subprocess.Popen([str(target)], cwd=str(repo),
                                 env=worker_env(policy, cost_file, shim_dir),
                                 start_new_session=True)
+        # So `bin/org-watch off` can find and kill this run's process group: it
+        # is a session of its own, so unloading the launchd job does not end it.
+        running = org_dir() / "running" / f"{name}.json"
+        running.parent.mkdir(parents=True, exist_ok=True)
+        running.write_text(json.dumps({"pid": proc.pid, "repo": name,
+                                       "lstart": process_start(proc.pid)}))
         timed_out = False
         try:
             code = proc.wait(timeout=timeout)
@@ -302,6 +314,7 @@ def main(argv: list[str]) -> int:
             timed_out = True
             kill_group(proc)
             code = proc.returncode if proc.returncode is not None else -9
+        running.unlink(missing_ok=True)
         duration = round(time.monotonic() - started, 1)
         cost: float | None = None
         try:
