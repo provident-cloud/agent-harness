@@ -1,0 +1,245 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyyaml"]
+# ///
+"""Register one repo in the workspace: add it to config/repos.yaml (and
+config/answers.yaml, so the answers file still reproduces the config), then
+clone it with bin/sync-workspace and index it with bin/local index.
+
+"Registered" means exactly that: in the repos list, cloned, indexed. It does
+not opt the repo in to org watch, and writes nothing into the repo. For org
+watch, use `bin/org-watch watch add`.
+
+The config files hold comments people wrote, so the edit is textual: one entry
+is appended to the top-level `repos:` list. The result is parsed again and must
+equal the old file plus that entry, or nothing is written.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import harness_lib as h  # noqa: E402
+
+EPILOG = """\
+examples
+--------
+  bin/add-repo acme/api                         branch and description from GitHub
+  bin/add-repo acme/api --branch next           the integration branch, if not the default
+  bin/add-repo acme/api --remote git@github-work:acme/api.git   an SSH host alias
+  bin/add-repo acme/api --no-sync               only edit the config files
+  bin/add-repo acme/api --dry-run               print the entry; change nothing
+"""
+
+_SLUG = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
+
+
+def slug_of(remote: str) -> str:
+    """owner/name of a git remote (scp-style, ssh:// or https://), lower case."""
+    r = str(remote).strip().lower().removesuffix(".git").rstrip("/")
+    parts = r.replace(":", "/").split("/")
+    return f"{parts[-2]}/{parts[-1]}" if len(parts) >= 2 else ""
+
+
+def gh_view(slug: str) -> dict[str, Any]:
+    cmd = ["gh", "repo", "view", slug, "--json",
+           "name,nameWithOwner,defaultBranchRef,description,isArchived"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except FileNotFoundError as exc:
+        raise h.HarnessError("gh is not on PATH (brew install gh, then gh auth login)") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise h.HarnessError(f"gh repo view {slug} timed out") from exc
+    if p.returncode != 0:
+        tail = (p.stderr or p.stdout).strip().splitlines()[-1:]
+        raise h.HarnessError(f"gh cannot see {slug} (a typo, or no access): {' / '.join(tail)}")
+    try:
+        return json.loads(p.stdout)
+    except ValueError as exc:
+        raise h.HarnessError(f"gh repo view {slug} returned non-JSON output") from exc
+
+
+def org_watch_holds(slug: str) -> str:
+    """The org-watch state of this repo, or ''. Org watch registers what it onboards."""
+    path = h.harness_root() / "var" / "org-watch" / "state.json"
+    if not path.exists():
+        return ""
+    try:
+        repos = json.loads(path.read_text()).get("repos") or {}
+    except (OSError, ValueError, AttributeError):
+        raise h.HarnessError(f"cannot read {path}; fix it by hand before adding repos")
+    for rec in repos.values():
+        if str(rec.get("full_name") or "").lower() == slug.lower():
+            return str(rec.get("state") or "known")
+    return ""
+
+
+def append_repo(text: str, entry: dict[str, Any], where: str) -> str:
+    """`text` with `entry` appended to the top-level `repos:` list, every other line kept."""
+    lines = text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    keys = [i for i, line in enumerate(lines) if re.match(r"repos:(\s|$)", line)]
+    if len(keys) > 1:
+        raise h.HarnessError(f"{where}: `repos:` appears {len(keys)} times; edit it by hand")
+    item = yaml.safe_dump([entry], sort_keys=False, default_flow_style=False, width=100)
+    if not keys:
+        new_lines = lines + ["repos:\n"] + [item]
+    else:
+        at = keys[0]
+        rest = lines[at].rstrip("\n")[len("repos:"):].split("#")[0].strip()
+        if rest not in ("", "[]"):
+            raise h.HarnessError(f"{where}: `repos:` is not a block list; edit it by hand")
+        end = h.yaml_value_end(lines, at, 0)
+        firsts = [lines[i] for i in range(at + 1, end) if lines[i].lstrip(" ").startswith("- ")]
+        pad = " " * (h.yaml_indent(firsts[0]) if firsts else 0)
+        body = "".join(pad + l if l.strip() else l for l in item.splitlines(keepends=True))
+        head = ["repos:\n"] if rest == "[]" else [lines[at]]
+        new_lines = lines[:at] + head + lines[at + 1:end] + [body] + lines[end:]
+    out = "".join(new_lines)
+
+    before = yaml.safe_load(text) or {}
+    after = yaml.safe_load(out) or {}
+    expect = json.loads(json.dumps(before))
+    expect["repos"] = list(expect.get("repos") or []) + [entry]
+    if after != expect:
+        raise h.HarnessError(f"{where}: could not append to `repos:` without changing "
+                             "something else; edit it by hand")
+    return out
+
+
+def write_atomic(path: Path, text: str) -> None:
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as fh:
+        tmp = Path(fh.name)
+        try:
+            fh.write(text)
+            fh.flush()
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def run_step(cmd: list[str], what: str) -> bool:
+    h.step(what)
+    p = subprocess.run(cmd)
+    if p.returncode != 0:
+        h.warn(f"{what} failed (exit {p.returncode}); the repo stays registered. "
+               f"Run it again: bin/{Path(cmd[0]).name} {' '.join(cmd[1:])}")
+    return p.returncode == 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(
+        prog="bin/add-repo",
+        description="Register one repo: add it to config/repos.yaml and config/answers.yaml, "
+                    "then clone and index it.",
+        epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("repo", metavar="OWNER/NAME")
+    p.add_argument("--name", help="folder and repos-list name (default: the GitHub name)")
+    p.add_argument("--branch", help="branch to check out (default: GitHub's default branch)")
+    p.add_argument("--description", help="one line (default: the GitHub description)")
+    p.add_argument("--remote", help="git remote (default: org_watch.remote_template, "
+                   "else git@github.com:OWNER/NAME.git)")
+    p.add_argument("--no-sync", action="store_true", help="edit the config only")
+    p.add_argument("--dry-run", action="store_true", help="print the entry; change nothing")
+    args = p.parse_args(argv)
+
+    slug = args.repo.strip()
+    if slug.startswith(("https://", "git@", "ssh://")) or slug.endswith(".git"):
+        raise h.HarnessError(f"give the repo as owner/name, not a URL ({slug!r}); "
+                             "pass a remote with --remote")
+    if not _SLUG.match(slug) or slug.split("/")[1] in (".", ".."):
+        raise h.HarnessError(f"not owner/name: {slug!r}")
+    repos_file = h.config_dir() / "repos.yaml"
+    answers = h.config_dir() / "answers.yaml"
+    if not repos_file.exists():
+        raise h.HarnessError("no config/repos.yaml -- run `bin/init` first")
+
+    held = org_watch_holds(slug)
+    if held:
+        raise h.HarnessError(f"org watch already tracks {slug} ({held}); it registers the repo "
+                             "itself at trust. Adding it by hand would make a second checkout.")
+
+    info = gh_view(slug)
+    name = args.name or str(info["name"])
+    if not re.match(r"^[A-Za-z0-9._-]+$", name) or name in (".", ".."):
+        raise h.HarnessError(f"not a safe folder name: {name!r}")
+    if args.remote:
+        remote = args.remote
+        if slug_of(remote) != slug.lower():
+            raise h.HarnessError(f"--remote {remote} does not point at {slug}")
+    else:
+        template = h.org_watch_settings().remote_template
+        owner, repo = slug.split("/")
+        remote = template.format(owner=owner, repo=repo)
+
+    for r in h.load_repos():
+        if str(r.get("name") or "").lower() == name.lower():
+            raise h.HarnessError(f"a repo named {name!r} is already registered "
+                                 f"({r.get('remote')}); pass --name for another folder")
+        if slug_of(str(r.get("remote") or "")) == slug.lower():
+            raise h.HarnessError(f"{slug} is already registered as {r.get('name')!r}")
+
+    entry: dict[str, Any] = {"name": name, "remote": remote}
+    branch = args.branch or str((info.get("defaultBranchRef") or {}).get("name") or "")
+    if branch:
+        entry["branch"] = branch
+    desc = (args.description if args.description is not None
+            else str(info.get("description") or "")).strip()
+    if desc:
+        entry["description"] = " ".join(desc.split())
+    if info.get("isArchived"):
+        h.warn(f"{slug} is archived on GitHub")
+
+    edits = [(repos_file, append_repo(repos_file.read_text(), entry, "config/repos.yaml"))]
+    if answers.exists():
+        text = answers.read_text()
+        listed = (yaml.safe_load(text) or {}).get("repos") or []
+        if any(slug_of(str(r.get("remote") or "")) == slug.lower()
+               for r in listed if isinstance(r, dict)):
+            h.info("config/answers.yaml already lists it; not changed")
+        else:
+            edits.append((answers, append_repo(text, entry, "config/answers.yaml")))
+    else:
+        h.warn("no config/answers.yaml; only config/repos.yaml changes")
+
+    h.step("Entry" + (" (dry run -- nothing written)" if args.dry_run else ""))
+    for line in yaml.safe_dump([entry], sort_keys=False, width=100).splitlines():
+        h.info("  " + line)
+    if args.dry_run:
+        return 0
+    for path, text in edits:  # every edit is checked before any is written
+        write_atomic(path, text)
+        h.ok(f"added {name}: {path.relative_to(h.harness_root())}")
+    h.log_usage(tool="add-repo", event="add", repo=slug, ok=True,
+                files=[str(p.relative_to(h.harness_root())) for p, _ in edits])
+
+    if args.no_sync:
+        h.info("")
+        h.info(f"Next: bin/sync-workspace --repo {name} && bin/local index --repo {name}")
+        return 0
+    root = h.harness_root() / "bin"
+    ok = run_step([str(root / "sync-workspace"), "--repo", name], f"Clone {name}")
+    if ok:
+        run_step([str(root / "local"), "index", "--repo", name], f"Index {name}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except h.HarnessError as exc:
+        h.die(str(exc))
+    except KeyboardInterrupt:
+        h.die("interrupted", 130)

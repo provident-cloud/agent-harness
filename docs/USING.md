@@ -26,7 +26,7 @@ the workspace root.
 
 | Open Claude Code at | Slash commands | Offload / delegate MCP tools |
 |---|---|---|
-| the workspace root | the `agent-harness` plugin's: `/agent-harness:fix-issue`, `review-pr`, `delegate`, `harness-init`, `watch-repo` | yes |
+| the workspace root | the `agent-harness` plugin's: `/agent-harness:fix-issue`, `review-pr`, `delegate`, `harness-init`, `add-repo`, `watch-repo` | yes |
 | `acme-api/` | that repo's own skills, and only those | yes — it has its own `.mcp.json` |
 | `acme-web/` | its own skills, which may share names with the other repo's and still differ | **no** — none there yet |
 

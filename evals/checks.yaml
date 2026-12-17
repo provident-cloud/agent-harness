@@ -148,3 +148,12 @@ checks:
       session's folder; a command is copied back into claude/commands; or
       bin/init leaves a dead link to a moved command, or removes the user's own.
     timeout: 120
+
+  - id: add-repo
+    run: uv run --quiet --with pyyaml python -I "$HARNESS_ROOT/evals/checks/add_repo.py"
+    trap: >
+      `bin/add-repo` drops a comment or changes another entry while it appends
+      to the repos list, registers a repo twice or one org watch tracks (a
+      second checkout), writes a repo gh cannot see, or reports a failed clone
+      as success.
+    timeout: 300

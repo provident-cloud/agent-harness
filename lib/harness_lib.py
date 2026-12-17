@@ -59,6 +59,9 @@ __all__ = [
     "EnablementPolicy",
     "parse_enablement",
     "save_yaml",
+    "yaml_indent",
+    "yaml_quiet",
+    "yaml_value_end",
     "load_yaml",
     "chat",
     "embed",
@@ -385,6 +388,46 @@ def save_yaml(path: Path, data: Any, header: str | None = None) -> None:
     if header:
         text = "".join(f"# {line}\n" for line in header.strip().splitlines()) + text
     path.write_text(text)
+
+
+# --------------------------------------------------------------------------
+# Comment-safe YAML edits
+# --------------------------------------------------------------------------
+#
+# config/*.yaml hold comments people wrote, and save_yaml drops them. A command
+# that changes one key edits the text instead, using these to find a value's
+# lines, then parses the result again to prove nothing else changed.
+
+_YAML_ITEM = re.compile(r"-(\s|$)")
+
+
+def yaml_indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def yaml_quiet(line: str) -> bool:
+    s = line.strip()
+    return not s or s.startswith("#")
+
+
+def yaml_value_end(lines: list[str], start: int, key_indent: int) -> int:
+    """End (exclusive) of the value of the key on lines[start]: deeper lines, and
+    `- ` items at the key's own indent (PyYAML writes them there). Blank and
+    comment lines after the last of them stay with what follows."""
+    end = start + 1
+    i = start + 1
+    while i < len(lines):
+        line = lines[i]
+        if yaml_quiet(line):
+            i += 1
+            continue
+        ind = yaml_indent(line)
+        if ind > key_indent or (ind == key_indent and _YAML_ITEM.match(line.lstrip(" "))):
+            i += 1
+            end = i
+            continue
+        break
+    return end
 
 
 # --------------------------------------------------------------------------
