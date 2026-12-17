@@ -48,7 +48,7 @@ check("plugin-json", manifest.exists() and json.loads(manifest.read_text()).get(
 
 # ------------------------------------------------------------ 2. skills
 skills = sorted((src / "skills").glob("*/SKILL.md"))
-check("has-skills", len(skills) >= 5, str([s.parent.name for s in skills]))
+check("has-skills", len(skills) >= 6, str([s.parent.name for s in skills]))
 for s in skills:
     text = s.read_text()
     m = re.match(r"---\n(.*?)\n---\n", text, re.S)
@@ -56,7 +56,7 @@ for s in skills:
     name = s.parent.name
     check(f"{name}-description", bool(re.search(r"^description: \S", front, re.M)))
     check(f"{name}-user-only", bool(re.search(r"^disable-model-invocation: true$", front, re.M)))
-    if re.search(r"(?<![\w/])bin/(init|org-watch|sync-workspace)\b", text):
+    if re.search(r"(?<![\w/])bin/(init|org-watch|sync-workspace|add-repo)\b", text):
         check(f"{name}-finds-checkout", "${CLAUDE_PLUGIN_ROOT}/.." in text)
 
 # ------------------------------------------------------------ 3. moved

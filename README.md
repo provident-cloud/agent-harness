@@ -349,6 +349,7 @@ proxy state.
 | `./setup.sh` | Detect tier, install missing dependencies, pull models, start LiteLLM, smoke-test each alias. Safe to re-run; that is also the update path. `--check` to diagnose only, `--start` / `--stop` / `--restart` for the proxy, `--tier <t>` to force a profile, `--dry-run` to see the plan. |
 | `bin/init` | Q&A wizard. Generates `config/harness.yaml`, `repos.yaml`, `tier-overrides.yaml`, `workspace-context.md`, then symlinks the workspace at them. `--answers FILE` for non-interactive runs, `--print-answers` to capture an interactive session, `--force` to replace existing files. |
 | `bin/sync-workspace` | Clone or pull every repo in `config/repos.yaml` as a sibling of this checkout. `--dry-run`, `--jobs N`, `--json`. |
+| `bin/add-repo` | Register one repo: append it to `config/repos.yaml` and `config/answers.yaml` (comments kept), then clone and index it. Branch and description from GitHub unless given. Refuses a repo org watch tracks. `--dry-run`, `--no-sync`. |
 | `bin/local` | The aliases from your shell, outside any agent session: `summarize`, `draft`, `ask`, `search`, `index`, `models`, `health`. |
 | `bin/usage-report` | Token totals for all three rungs: per-route and per-tool breakdown plus the fallback invocation count from `var/usage.jsonl`, frontier usage read from your Claude Code transcripts, and delegated spend read from your Codex rollouts. `--days N`, `--since DATE`, `--by-tool`, `--by-repo`, `--no-codex`, `--json`. |
 | `bin/eval` | Replay `evals/cases.yaml`; `local-big` judges whether the trap was avoided. `--case ID`, `--filter PATTERN`, `--list`. Run before/after context changes, not in CI. |
@@ -375,6 +376,7 @@ claude plugin install agent-harness@agent-harness-local
 | `/agent-harness:fix-issue <issue>` | Fix an issue across every repo in the workspace: search for blast radius, compress logs, state the cross-repo plan, implement, test, per-repo PRs. Needs the MCP tools, so open the session at the workspace root. |
 | `/agent-harness:review-pr <pr>` | `local-big` does the first pass (style, obvious bugs, missing tests); you and the frontier model read only the distilled findings. Needs the MCP tools, so open the session at the workspace root. |
 | `/agent-harness:delegate <repo> <task>` | Hand a scoped task to a frontier Codex session in one repo — parallel multi-repo work, second opinions, overflow. Metered and journaled. Needs the MCP tools, so open the session at the workspace root. |
+| `/agent-harness:add-repo <owner/name>` | Register one repo in the workspace, from any folder: pick its integration branch and description from its own docs, run `bin/add-repo` (list, clone, index), and propose its row in `workspace-context.md`. Does not opt it in to org watch. |
 | `/agent-harness:watch-repo <owner/name>` | Opt one repo in to org watch, from any folder: add it to `org_watch.repos`, draft its enablement file and poll script for the repo's own branch and gate, check commit signing, list what a person must do next. It never commits the enablement file and never runs `trust`. |
 
 | MCP tool | Alias | Job |

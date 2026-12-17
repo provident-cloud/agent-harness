@@ -1,5 +1,5 @@
 {
   "name": "agent-harness",
-  "description": "Harness commands that work from any session: fix-issue, review-pr, delegate, harness-init, watch-repo.",
-  "version": "0.2.0"
+  "description": "Harness commands that work from any session: fix-issue, review-pr, delegate, harness-init, add-repo, watch-repo.",
+  "version": "0.3.0"
 }
