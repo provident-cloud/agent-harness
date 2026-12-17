@@ -663,6 +663,7 @@ def load_repos() -> list[dict[str, Any]]:
 
 # A GitHub user or org login: alphanumerics and single inner hyphens, at most 39.
 _GH_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$")
+_GH_REPO = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
 ORG_WATCH_CREDENTIALS = ("github_app",)
 ORG_WATCH_MIN_INTERVAL = 300
 
@@ -689,6 +690,10 @@ class OrgWatchSettings:
 
     enabled: bool = False
     owners: tuple[str, ...] = ()
+    # Named repos, "owner/name". Each is watched whether or not it existed at
+    # the baseline: naming it is the opt-in. An owner that appears only here is
+    # never listed in full -- only the named repos are looked at.
+    repos: tuple[str, ...] = ()
     approvers: tuple[str, ...] = ()
     credential: str = "github_app"
     remote_template: str = "git@github.com:{owner}/{repo}.git"
@@ -716,7 +721,7 @@ class OrgWatchSettings:
         return login.lower() in {a.lower() for a in self.approvers}
 
 
-_ORG_WATCH_KEYS = {"enabled", "owners", "approvers", "credential", "remote_template", "interval",
+_ORG_WATCH_KEYS = {"enabled", "owners", "repos", "approvers", "credential", "remote_template", "interval",
                    "allow", "deny", "skip_archived", "skip_forks", "enablement_file", "worker",
                    "quarantine_dir", "allow_unprotected_branches",
                    "post_register", "limits"}
@@ -785,8 +790,15 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
         bad = [s for s in logins if not _GH_LOGIN.match(s)]
         if bad:
             raise _ow_fail(key, f"has entries that are not GitHub logins: {', '.join(bad)}")
-    if enabled and not owners:
-        raise _ow_fail("owners", "is empty: name the org(s) to watch before enabling")
+    repos = _ow_strs(section, "repos", ())
+    bad = [r for r in repos if not _GH_REPO.match(r) or r.split("/")[1] in (".", "..")]
+    if bad:
+        raise _ow_fail("repos", f"entries must be owner/name: {', '.join(bad)}")
+    if len({r.lower() for r in repos}) != len(repos):
+        raise _ow_fail("repos", "lists a repo twice")
+    if enabled and not owners and not repos:
+        raise _ow_fail("owners", "and org_watch.repos are both empty: name the org(s) or "
+                       "the repos to watch before enabling")
     if enabled and not approvers:
         raise _ow_fail("approvers", "is empty: with no approver no repo could ever be "
                        "trusted, so enabling would do nothing")
@@ -829,6 +841,7 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
     return OrgWatchSettings(
         enabled=enabled,
         owners=owners,
+        repos=repos,
         approvers=approvers,
         credential=credential,
         remote_template=template,

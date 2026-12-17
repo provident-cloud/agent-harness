@@ -215,6 +215,28 @@ def list_repos(owner: str) -> list[dict[str, Any]]:
     return rows
 
 
+def view_repo(full_name: str) -> dict[str, Any]:
+    """One named repo. Used for owners that are not watched whole."""
+    cmd = ["gh", "repo", "view", full_name, "--json", GH_FIELDS]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except FileNotFoundError as exc:
+        raise h.HarnessError("gh is not on PATH (brew install gh, then gh auth login)") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise h.HarnessError(f"gh repo view {full_name} timed out") from exc
+    if p.returncode != 0:
+        tail = (p.stderr or p.stdout).strip().splitlines()[-1:]
+        raise h.HarnessError(f"org_watch.repos names {full_name}, which gh cannot see "
+                             f"(a typo, or no access): {' / '.join(tail)}")
+    try:
+        row = json.loads(p.stdout)
+    except ValueError as exc:
+        raise h.HarnessError(f"gh repo view {full_name} returned non-JSON output") from exc
+    if not isinstance(row, dict) or not row.get("id") or not row.get("name"):
+        raise h.HarnessError(f"gh repo view {full_name} returned no id or name")
+    return row
+
+
 # --------------------------------------------------------------------------
 # Classification
 # --------------------------------------------------------------------------
@@ -225,16 +247,17 @@ def _match(name: str, patterns: tuple[str, ...]) -> str:
     return next((p for p in patterns if fnmatch.fnmatchcase(low, p.lower())), "")
 
 
-def registered_keys() -> tuple[set[str], set[str]]:
-    """Names and owner/name slugs of every repo already registered."""
+def registered_keys() -> tuple[set[str], dict[str, str]]:
+    """Names of every registered repo, and each owner/name slug -> its registered name."""
     names: set[str] = set()
-    slugs: set[str] = set()
+    slugs: dict[str, str] = {}
     for r in h.load_repos():
-        names.add(str(r.get("name") or "").lower())
+        name = str(r.get("name") or "")
+        names.add(name.lower())
         remote = str(r.get("remote") or "").lower().removesuffix(".git").rstrip("/")
         parts = remote.replace(":", "/").split("/")
         if len(parts) >= 2:
-            slugs.add(f"{parts[-2]}/{parts[-1]}")
+            slugs[f"{parts[-2]}/{parts[-1]}"] = name
     return names, slugs
 
 
@@ -242,6 +265,7 @@ def classify(owner: str, rows: list[dict[str, Any]], settings: h.OrgWatchSetting
              baseline_ids: set[str] | None, held: dict[str, Any] | None = None) -> list[Seen]:
     """Status per repo. ``baseline_ids`` None means no baseline yet for this owner."""
     names, slugs = registered_keys()
+    listed = {r.lower() for r in settings.repos}
     out: list[Seen] = []
     for r in rows:
         s = Seen(owner=owner, id=str(r["id"]), name=str(r["name"]),
@@ -250,6 +274,8 @@ def classify(owner: str, rows: list[dict[str, Any]], settings: h.OrgWatchSetting
                  default_branch=str((r.get("defaultBranchRef") or {}).get("name") or ""))
         rec = (held or {}).get(s.id) or {}
         denied = _match(s.name, settings.deny)
+        named = s.full_name.lower() in listed  # org_watch.repos: the opt-in beats baseline
+        hand = slugs.get(s.full_name.lower())
         if settings.skip_archived and r.get("isArchived"):
             s.status, s.reason = "ignored", "archived"
         elif settings.skip_forks and r.get("isFork"):
@@ -258,11 +284,11 @@ def classify(owner: str, rows: list[dict[str, Any]], settings: h.OrgWatchSetting
             s.status, s.reason = "ignored", "mirror"
         elif denied:
             s.status, s.reason = "ignored", f"deny {denied}"
-        elif not _match(s.name, settings.allow):
+        elif not named and not _match(s.name, settings.allow):
             s.status, s.reason = "ignored", "not in allow"
-        elif baseline_ids is None:
+        elif not named and baseline_ids is None:
             s.status, s.reason = "baseline", "no baseline yet: recorded on the first real run"
-        elif s.id in baseline_ids:
+        elif not named and s.id in baseline_ids:
             s.status, s.reason = "baseline", "existed at baseline"
         elif rec.get("state") == "pending-approval":
             s.status, s.reason = "pending", "waiting for an approver: " + str(rec.get("path", ""))
@@ -272,12 +298,18 @@ def classify(owner: str, rows: list[dict[str, Any]], settings: h.OrgWatchSetting
             # State is the authority: never re-onboard a trusted repo, even if
             # repos.yaml was lost or edited by hand.
             s.status, s.reason = "registered", "trusted"
-        elif s.name.lower() in names or s.full_name.lower() in slugs:
+        elif named and hand is not None and hand.lower() != s.name.lower():
+            # Never clone a second copy, and never move a checkout a human made.
+            s.status, s.reason = "blocked", (f"named in org_watch.repos, but registered by hand "
+                                             f"as {hand!r}: rename that entry and its folder "
+                                             f"to {s.name!r}, or drop it from org_watch.repos")
+        elif not named and (s.name.lower() in names or hand is not None):
             s.status, s.reason = "registered", "already in the repos list"
         elif r.get("isEmpty"):
             s.status, s.reason = "waiting", "empty: no commits yet"
         else:
-            s.status, s.reason = "candidate", "new since baseline"
+            s.status, s.reason = "candidate", ("named in org_watch.repos" if named
+                                               else "new since baseline")
         out.append(s)
 
     # Oldest first, so a burst of new repos is taken in the order it arrived.
@@ -295,8 +327,9 @@ def classify(owner: str, rows: list[dict[str, Any]], settings: h.OrgWatchSetting
 
 def require(args: argparse.Namespace) -> h.OrgWatchSettings:
     settings = h.org_watch_settings()
-    if not settings.owners:
-        raise h.HarnessError("org_watch.owners is empty in config/harness.yaml: nothing to watch")
+    if not settings.owners and not settings.repos:
+        raise h.HarnessError("org_watch.owners and org_watch.repos are both empty in "
+                             "config/harness.yaml: nothing to watch")
     if not args.dry_run and not settings.enabled:
         raise h.HarnessError("org watch is off (org_watch.enabled is not true). "
                              "Use --dry-run to preview without enabling it.")
@@ -316,7 +349,8 @@ def cmd_discover(args: argparse.Namespace) -> int:
 
 
 def discover(settings: h.OrgWatchSettings, dry_run: bool) -> tuple[list[Seen], list[str], bool]:
-    """List and classify every watched owner. Records the baseline on a first real run."""
+    """List and classify every watched owner and named repo. Records the baseline
+    (whole owners only) on a first real run."""
     baseline = load_baseline()
     held = load_state()["repos"]
     seen: list[Seen] = []
@@ -347,10 +381,34 @@ def discover(settings: h.OrgWatchSettings, dry_run: bool) -> tuple[list[Seen], l
                 if s.status == "baseline":
                     s.reason = "existed at baseline"
         seen.extend(found)
+        present = {str(r.get("nameWithOwner") or "").lower() for r in rows}
+        for full in settings.repos:
+            if full.split("/")[0].lower() == owner.lower() and full.lower() not in present:
+                failed = True
+                h.error(f"org_watch.repos names {full}, which is not among {owner}'s repos "
+                        "(a typo, or no access)")
         if not dry_run:
             counts = {k: sum(1 for s in found if s.status == k) for k in STATUSES}
             h.log_usage(tool="org-watch", event="discover", owner=owner, ok=True,
                         baseline_recorded=owner in recorded, **counts)
+
+    # Repos named in org_watch.repos whose owner is not watched whole: only these
+    # are fetched, one by one. The rest of that owner's repos are never listed.
+    whole = {o.lower() for o in settings.owners}
+    for full in settings.repos:
+        owner = full.split("/")[0]
+        if owner.lower() in whole:
+            continue
+        try:
+            row = view_repo(full)
+        except h.HarnessError as exc:
+            failed = True
+            h.error(str(exc))
+            if not dry_run:
+                h.log_usage(tool="org-watch", event="discover", owner=owner, repo=full,
+                            ok=False, detail=str(exc)[:300])
+            continue
+        seen.extend(classify(owner, [row], settings, set(), held))
 
     if recorded:
         save_baseline(baseline)
