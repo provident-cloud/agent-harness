@@ -62,3 +62,11 @@ checks:
       Delegated work is invisible to the operator's tracing, or tracing is on
       when nobody asked, or a dead collector breaks a delegated task.
     timeout: 600
+
+  - id: org-watch-config
+    run: uv run --quiet --script "$HARNESS_ROOT/evals/checks/org_watch_config.py"
+    trap: >
+      Org watch turns on when nobody asked (a typo, a missing block, a bad
+      value read as true), a repo it registered overrides or erases a
+      hand-written one, or bin/init silently drops the block.
+    timeout: 300

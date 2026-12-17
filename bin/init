@@ -48,6 +48,10 @@ answers file schema (--answers FILE, and what --print-answers emits)
   frontier:
     enabled: false
     api_key_env: ANTHROPIC_API_KEY
+  org_watch:                       # optional; copied to harness.yaml as written
+    enabled: false                 #   off unless true; absent = off
+    owners: [acme]                 #   GitHub orgs to watch
+    approvers: [alice, bob]        #   GitHub logins that may enable a repo
 
 Only `team` is really required; everything else falls back to the defaults above.
 `--workspace PATH` overrides `workspace_root` from the file.
@@ -166,6 +170,13 @@ def normalize_answers(raw: dict[str, Any]) -> dict[str, Any]:
 
     oss_raw = raw.get("oss") or {}
     frontier_raw = raw.get("frontier") or {}
+    out_extra: dict[str, Any] = {}
+    if raw.get("org_watch") is not None:
+        # Validated here so a bad answers file fails at init, not at the first tick.
+        # Kept as written (not re-rendered from defaults): the answers file is the
+        # team's record of what they chose, including what they left out.
+        h.parse_org_watch(raw["org_watch"])
+        out_extra["org_watch"] = raw["org_watch"]
     return {
         "version": 1,
         "team": team,
@@ -181,6 +192,7 @@ def normalize_answers(raw: dict[str, Any]) -> dict[str, Any]:
             "enabled": bool(frontier_raw.get("enabled", False)),
             "api_key_env": str(frontier_raw.get("api_key_env") or DEFAULT_FRONTIER_KEY_ENV),
         },
+        **out_extra,
     }
 
 
@@ -380,6 +392,8 @@ def build_harness_yaml(ans: dict[str, Any], path: Path) -> Planned:
     # The shape comes from Config.to_dict(); only the key name is an answer.
     data["oss"]["api_key_env"] = ans["oss"]["api_key_env"]
     data["frontier"]["api_key_env"] = ans["frontier"]["api_key_env"]
+    if "org_watch" in ans:
+        data["org_watch"] = ans["org_watch"]
     header = (
         f"{MARKER}. Safe to hand-edit; re-running init needs --force to replace it.\n"
         "tier: auto re-detects RAM on every run, which is what makes this directory\n"
