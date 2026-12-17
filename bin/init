@@ -50,7 +50,8 @@ answers file schema (--answers FILE, and what --print-answers emits)
     api_key_env: ANTHROPIC_API_KEY
   org_watch:                       # optional; copied to harness.yaml as written
     enabled: false                 #   off unless true; absent = off
-    owners: [acme]                 #   GitHub orgs to watch
+    owners: [acme]                 #   GitHub orgs to watch whole (new repos only)
+    repos: [acme/acme-api]         #   or named repos, owner/name (baseline does not apply)
     approvers: [alice, bob]        #   GitHub logins that may enable a repo
 
 Only `team` is really required; everything else falls back to the defaults above.

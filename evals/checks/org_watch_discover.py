@@ -9,7 +9,11 @@
              config/repos.yaml is registered; a repo deleted and re-created
              under an old name is new; an unarchived baseline repo stays
              baseline; candidates over the cap are deferred, oldest first.
-4. closed    gh failing, a list at the page limit, or a corrupt baseline
+4. named     org_watch.repos: a named repo is a candidate even if it existed at
+             the baseline; an owner named only there is never listed, its
+             named repos are fetched one by one; a named repo gh cannot see
+             fails loud; one registered by hand under another name is held.
+5. closed    gh failing, a list at the page limit, or a corrupt baseline
              records nothing; the failure is loud and journaled.
 
 Target tree: $HARNESS_EVAL_TARGET (bin/eval sets it), else the cwd.
@@ -53,10 +57,11 @@ def serve(owners: dict) -> None:
     FIXTURE.write_text(json.dumps(owners))
 
 
-def config(enabled: bool, owners: str = "[acme]", cap: int = 2) -> None:
+def config(enabled: bool, owners: str = "[acme]", cap: int = 2, repos: str = "[]") -> None:
     (ROOT / "config" / "harness.yaml").write_text(
         f"version: 1\ntier: 32gb\norg_watch:\n  enabled: {str(enabled).lower()}\n"
-        f"  owners: {owners}\n  approvers: [alice]\n  deny: ['.github', '*-archive']\n"
+        f"  owners: {owners}\n  repos: {repos}\n  approvers: [alice]\n"
+        "  deny: ['.github', '*-archive']\n"
         f"  limits:\n    max_new_repos_per_tick: {cap}\n")
 
 
@@ -96,8 +101,13 @@ try:
         "#!/usr/bin/env python3\n"
         "import json, os, sys\n"
         "a = sys.argv[1:]\n"
-        "assert a[:2] == ['repo', 'list'], a\n"
+        "open(os.environ['FAKE_GH_FIXTURE'] + '.log', 'a').write(' '.join(a[:3]) + '\\n')\n"
         "data = json.load(open(os.environ['FAKE_GH_FIXTURE']))\n"
+        "if a[:2] == ['repo', 'view']:\n"
+        "    row = data.get('_view', {}).get(a[2])\n"
+        "    if row is None: print('GraphQL: Could not resolve to a Repository', file=sys.stderr); sys.exit(1)\n"
+        "    print(json.dumps(row)); sys.exit(0)\n"
+        "assert a[:2] == ['repo', 'list'], a\n"
         "owner = a[2]\n"
         "if owner not in data: print('GraphQL: Could not resolve to an owner', file=sys.stderr); sys.exit(1)\n"
         "rows = data[owner]\n"
@@ -164,7 +174,49 @@ try:
     code, err, data = run("--dry-run")
     check("recreated-name-is-new", status(data).get("first") == "candidate", str(status(data)))
 
-    # ------------------------------------------------------------ 4. closed
+    # ------------------------------------------------------------ 4. named
+    (ROOT / "config" / "repos.yaml").write_text(
+        "repos:\n- name: handmade\n  remote: git@github.com:acme/handmade.git\n"
+        "- name: oldname\n  remote: git@github.com:acme/renamed.git\n")
+    log = Path(str(FIXTURE) + ".log")
+    one = {**repo("O1", "one"), "nameWithOwner": "other/one"}
+    serve({"acme": [repo("A1", "alpha"), repo("A2", "old"), repo("A7", "handmade"),
+                    repo("A8", "renamed")],
+           "other": [one, {**repo("O2", "secret"), "nameWithOwner": "other/secret"}],
+           "_view": {"other/one": one}})
+    config(enabled=True, cap=5,
+           repos="[acme/alpha, other/one, acme/handmade, acme/renamed]")
+    log.unlink(missing_ok=True)
+    code, err, data = run("--dry-run")
+    full = {r["full_name"]: (r["status"], r["reason"]) for r in data.get("repos", [])}
+    calls = log.read_text().splitlines() if log.exists() else []
+    check("named-beats-baseline", full.get("acme/alpha", ("",))[0] == "candidate"
+          and "named" in full["acme/alpha"][1], str(full))
+    check("unnamed-stays-baseline", full.get("acme/old", ("",))[0] == "baseline", str(full))
+    check("named-hand-same-name-is-candidate", full.get("acme/handmade", ("",))[0] == "candidate",
+          str(full))
+    check("named-hand-other-name-held", full.get("acme/renamed", ("",))[0] == "blocked"
+          and "'oldname'" in full["acme/renamed"][1], str(full))
+    check("list-only-owner-viewed-not-listed", full.get("other/one", ("",))[0] == "candidate"
+          and "repo list other" not in calls and "repo view other/one" in calls
+          and "other/secret" not in full, f"{calls} {sorted(full)}")
+    check("named-ok", code == 0, err[-300:])
+
+    config(enabled=True, repos="[acme/typo, other/nope]")
+    code, err, data = run("--dry-run")
+    check("named-missing-loud", code == 1 and "acme/typo" in err and "other/nope" in err
+          and "cannot see" in err, err[-400:])
+
+    config(enabled=True, owners="[]", repos="[other/one]")
+    log.unlink(missing_ok=True)
+    code, err, data = run("--dry-run")
+    calls = log.read_text().splitlines() if log.exists() else []
+    check("repos-only-config", code == 0 and calls == ["repo view other/one"]
+          and status(data) == {"one": "candidate"}, f"{calls} {status(data)} {err[-300:]}")
+    (ROOT / "config" / "repos.yaml").write_text(
+        "repos:\n- name: handmade\n  remote: git@github.com:acme/handmade.git\n")
+
+    # ------------------------------------------------------------ 5. closed
     config(enabled=True, owners="[acme, ghost]")
     n_before = len(journal())
     code, err, data = run()

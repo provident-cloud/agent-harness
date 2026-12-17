@@ -298,6 +298,26 @@ new repo --tick--> quarantine --key 1--> pending --key 2--> trusted --tick--> wa
                     not indexed)          enablement)        a terminal)  runs the poll)
 ```
 
+**Watch a whole owner, named repos, or both.** `owners` watches every repo an
+owner creates after the baseline. `repos` names single repos as `owner/name`.
+A named repo is watched even if it existed at the baseline: naming it is the
+opt-in. An owner that appears only in `repos` is never listed in full, so the
+rest of that org is never looked at. This is the safe choice for an org you
+work in but do not run:
+
+```yaml
+org_watch:
+  enabled: true
+  owners: []                          # no whole-org watch
+  repos: [acme/acme-api, acme/acme-web]
+  approvers: [alice, bob]
+```
+
+A named repo that gh cannot see fails the tick loudly; a typo never passes in
+silence. A named repo already in `config/repos.yaml` under another folder name
+is held as a conflict: org watch never clones a second copy or moves your
+checkout. Both keys are still required for every repo.
+
 - **Key 1.** An approver (`org_watch.approvers`) commits `.agent/autonomy.yaml`
   to the default branch in a **signed, verified** commit. The file says whose
   issues, which label, and limits that can only be lower than the harness caps.

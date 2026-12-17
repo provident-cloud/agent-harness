@@ -51,4 +51,7 @@ frontier:
 org_watch:
   enabled: false
   owners: [acme]
+  # Or watch only named repos (owner/name), from any owner. A named repo is
+  # watched even if it existed at the baseline; its owner is never listed whole.
+  # repos: [acme/acme-api]
   approvers: [alice, bob]
