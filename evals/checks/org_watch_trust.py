@@ -260,6 +260,18 @@ try:
     code, data, err = tick()
     check("key1-loss-revokes", st()["state"] == "pending-approval"
           and "key 1" in st()["revoked"]["why"], json.dumps(st())[:300])
+
+    # ------------------------------------------------------------ 6. unprotected opt-in
+    cfg = ROOT / "config" / "harness.yaml"
+    cfg.write_text(cfg.read_text() + "  allow_unprotected_branches: true\n")
+    serve(enable_sha, rules=[])
+    code, out = trust_tty()
+    check("unprotected-opt-in-trusts", code == 0 and st()["state"] == "trusted"
+          and st()["key2"]["unprotected"] is True and "NOT REQUIRED" in out, out[-400:])
+    p = subprocess.run([str(ROOT / "bin" / "org-watch"), "revoke", "--repo", "app", "--why", "test"],
+                       env=env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    check("revoke-needs-no-terminal", p.returncode == 0 and st()["state"] == "pending-approval"
+          and st()["revoked"]["why"] == "test" and "ID-app" not in MANAGED.read_text(), p.stderr[-300:])
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 

@@ -701,8 +701,14 @@ class OrgWatchSettings:
     # Where repos wait for approval. Must be outside workspace_root, so an
     # unapproved repo's CLAUDE.md and files never reach an agent working there.
     quarantine_dir: str = "~/.local/state/agent-harness/org-watch/quarantine"
+    # For orgs whose plan offers no branch rules on private repos. Off: `trust`
+    # refuses a default branch that does not require a reviewed pull request.
+    # On: it accepts one, records it as unprotected, and every unattended run
+    # on it is checked for direct pushes to the default branch (trust revoked).
+    allow_unprotected_branches: bool = False
     worker_script: str = ".claude/dev-loop/poll"
     worker_interval: int = 1800
+    worker_timeout: int = 3600
     post_register: tuple[str, ...] = ()
     limits: OrgWatchLimits = field(default_factory=OrgWatchLimits)
 
@@ -712,7 +718,7 @@ class OrgWatchSettings:
 
 _ORG_WATCH_KEYS = {"enabled", "owners", "approvers", "credential", "remote_template", "interval",
                    "allow", "deny", "skip_archived", "skip_forks", "enablement_file", "worker",
-                   "quarantine_dir",
+                   "quarantine_dir", "allow_unprotected_branches",
                    "post_register", "limits"}
 
 
@@ -801,7 +807,7 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
     worker = section.get("worker") or {}
     if not isinstance(worker, dict):
         raise _ow_fail("worker", "must be a mapping")
-    unknown = sorted(set(worker) - {"script", "interval"})
+    unknown = sorted(set(worker) - {"script", "interval", "timeout"})
     if unknown:
         raise _ow_fail("worker", f"has unknown key(s): {', '.join(unknown)}")
 
@@ -832,11 +838,13 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
         skip_archived=_ow_bool(section, "skip_archived", True),
         skip_forks=_ow_bool(section, "skip_forks", True),
         quarantine_dir=quarantine.strip(),
+        allow_unprotected_branches=_ow_bool(section, "allow_unprotected_branches", False),
         enablement_file=_ow_relpath(section.get("enablement_file", ".agent/autonomy.yaml"),
                                     "enablement_file"),
         worker_script=_ow_relpath(worker.get("script", ".claude/dev-loop/poll"), "worker.script"),
         worker_interval=_ow_int(worker, "interval", 1800, ORG_WATCH_MIN_INTERVAL,
                                 "worker.interval"),
+        worker_timeout=_ow_int(worker, "timeout", 3600, 60, "worker.timeout"),
         post_register=_ow_strs(section, "post_register", ()),
         limits=lim,
     )

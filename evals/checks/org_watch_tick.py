@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""`bin/watch-tick`: the gates before an unattended run, and the run itself.
+
+1. gates     STOP, org watch off, not trusted, suspended, key 1 gone: the poll
+             script does not run; each is journaled.
+2. run       exit code passed through; runs.jsonl row with cost; env has no
+             tokens or API keys; policy and HARNESS_UNATTENDED are set; the gh
+             shim refuses a merge.
+3. budget    daily runs, repo dollars, global dollars; a run with no reported
+             cost spends the day; an unreadable run log refuses.
+4. slots     no free slot: exit 75, journaled deferred.
+5. timeout   the whole process group is killed.
+6. pushes    on an unprotected branch, a new commit with no pull request
+             revokes trust; one carried by a PR does not; a failed check revokes.
+
+Target tree: $HARNESS_EVAL_TARGET (bin/eval sets it), else the cwd.
+Exit 0 pass, 1 fail, 77 when uv or git is unavailable.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+TARGET = Path(os.environ.get("HARNESS_EVAL_TARGET") or os.getcwd()).resolve()
+if shutil.which("uv") is None or shutil.which("git") is None:
+    print("org-watch-tick: uv or git not on PATH")
+    sys.exit(77)
+
+FAILS: list[str] = []
+TMP = Path(tempfile.mkdtemp()).resolve()
+ROOT, WS, FAKEBIN, OUT = TMP / "root", TMP / "ws", TMP / "fakebin", TMP / "out"
+REPO, BARE = WS / "app", TMP / "remotes" / "app.git"
+ORG = ROOT / "var" / "org-watch"
+RUNS, STATE = ORG / "runs.jsonl", ORG / "state.json"
+GENV = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+
+POLL = r'''#!/bin/sh
+env > "$OUT/env.txt"
+gh pr merge 1 >/dev/null 2>&1; echo $? > "$OUT/merge-exit.txt"
+if [ -n "$TEST_PUSH_MAIN" ]; then
+  echo x >> pushed.txt && git add pushed.txt && git commit -qm direct && git push -q origin HEAD:main
+fi
+if [ -n "$TEST_SLEEP" ]; then
+  sleep 120 & echo $! > "$OUT/child.pid"
+  sleep "$TEST_SLEEP"
+fi
+[ -n "$TEST_COST" ] && printf '{"cost_usd": %s}' "$TEST_COST" > "$HARNESS_COST_FILE"
+touch "$OUT/ran"
+exit "${TEST_EXIT:-0}"
+'''
+
+FAKE_GH = r'''#!/bin/sh
+case "$1 $2" in
+  "pr merge") echo merged; exit 0 ;;
+esac
+if [ "$1" = api ]; then
+  [ -n "$FAKE_PULLS_FAIL" ] && { echo "gh: error (HTTP 500)" >&2; exit 1; }
+  echo "${FAKE_PULLS:-[]}"; exit 0
+fi
+exit 0
+'''
+
+
+def check(name: str, cond: bool, detail: str = "") -> None:
+    print(f"{'ok  ' if cond else 'FAIL'} {name}" + (f": {detail}" if detail and not cond else ""))
+    if not cond:
+        FAILS.append(name)
+
+
+def config(enabled: bool = True, slots: int = 1) -> None:
+    (ROOT / "config" / "harness.yaml").write_text(
+        f"version: 1\ntier: 32gb\nworkspace_root: {WS}\norg_watch:\n"
+        f"  enabled: {str(enabled).lower()}\n  owners: [acme]\n  approvers: [alice]\n"
+        f"  quarantine_dir: '{TMP / 'q'}'\n  limits:\n    max_concurrent_ticks: {slots}\n"
+        "    daily_usd_per_repo: 10\n    daily_usd_global: 20\n    daily_runs_per_repo: 12\n")
+
+
+def state(**over) -> None:
+    rec = {"name": "app", "owner": "acme", "full_name": "acme/app", "branch": "main",
+           "state": "trusted", "path": str(REPO),
+           "key1": {"ok": True, "policy": {"issue_authors": ["alice"], "label": "agent-ready",
+                                           "max_tries_per_issue": 3, "daily_usd": 5.0,
+                                           "daily_runs": 4}},
+           "key2": {"fingerprint": "f", "unprotected": False}}
+    for k, v in over.items():
+        if v is None:
+            rec.pop(k, None)
+        else:
+            rec[k] = v
+    STATE.write_text(json.dumps({"version": 1, "repos": {"ID-app": rec}}))
+
+
+def reset() -> None:
+    RUNS.unlink(missing_ok=True)
+    for f in OUT.iterdir():
+        f.unlink()
+
+
+def tick(*args: str, **env_extra: str) -> tuple[int, str]:
+    env = {**os.environ, "HARNESS_ROOT": str(ROOT), "NO_COLOR": "1", "OUT": str(OUT),
+           "PATH": f"{FAKEBIN}:{os.environ['PATH']}", "GIT_CONFIG_GLOBAL": "/dev/null",
+           "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@t", "GH_TOKEN": "ghp_secret", "ANTHROPIC_API_KEY": "sk-x",
+           "MY_SECRET": "s", **env_extra}
+    env.pop("HARNESS_NO_USAGE_LOG", None)
+    p = subprocess.run([str(ROOT / "bin" / "watch-tick"), str(REPO), *args], env=env,
+                       capture_output=True, text=True, timeout=180)
+    return p.returncode, p.stderr
+
+
+def rows() -> list[dict]:
+    return [json.loads(x) for x in RUNS.read_text().splitlines()] if RUNS.exists() else []
+
+
+def ran() -> bool:
+    return (OUT / "ran").exists()
+
+
+try:
+    for d in (ROOT / "config", ROOT / "bin", WS, FAKEBIN, OUT, ORG, BARE.parent):
+        d.mkdir(parents=True, exist_ok=True)
+    (ROOT / "lib").symlink_to(TARGET / "lib")
+    for b in ("watch-tick", "org-watch"):
+        (ROOT / "bin" / b).symlink_to(TARGET / "bin" / b)
+    (FAKEBIN / "gh").write_text(FAKE_GH)
+    (FAKEBIN / "gh").chmod(0o755)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(BARE)], check=True, env=GENV)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(REPO)], check=True, env=GENV)
+    poll = REPO / ".claude" / "dev-loop" / "poll"
+    poll.parent.mkdir(parents=True)
+    poll.write_text(POLL)
+    poll.chmod(0o755)
+    for args in (["remote", "add", "origin", f"file://{BARE}"], ["add", "."],
+                 ["commit", "-qm", "init"], ["push", "-q", "origin", "main"]):
+        subprocess.run(["git", *args], cwd=REPO, check=True, env=GENV)
+    config()
+
+    # ------------------------------------------------------------ 1. gates
+    for label, setup, needle in [
+            ("stop", lambda: (ORG / "STOP").write_text("off\n"), "STOP file present"),
+            ("off", lambda: config(enabled=False), "org watch is off"),
+            ("not-trusted", lambda: state(state="pending-approval"), "not trusted"),
+            ("suspended", lambda: state(suspended={"why": "api down"}), "suspended: api down"),
+            ("key1-gone", lambda: state(key1={"ok": False}), "key 1 does not hold"),
+    ]:
+        reset(); state(); config()
+        (ORG / "STOP").unlink(missing_ok=True)
+        setup()
+        code, err = tick()
+        r = rows()
+        check(f"gate-{label}", not ran() and r and r[-1]["outcome"] == "skipped"
+              and needle in r[-1]["reason"], f"exit {code} {r[-1:]} {err[-200:]}")
+    (ORG / "STOP").unlink(missing_ok=True)
+    config(); state()
+
+    # ------------------------------------------------------------ 2. run
+    reset()
+    code, err = tick(TEST_COST="0.5", TEST_EXIT="3")
+    r = rows()[-1]
+    env = (OUT / "env.txt").read_text() if (OUT / "env.txt").exists() else ""
+    check("runs-and-passes-exit", ran() and code == 3 and r["outcome"] == "ran" and r["exit"] == 3
+          and r["cost_usd"] == 0.5, f"{r} {err[-200:]}")
+    check("env-scrubbed", env and "ghp_secret" not in env and "sk-x" not in env
+          and "MY_SECRET" not in env, env[:300])
+    check("env-has-policy", "HARNESS_UNATTENDED=1" in env and '"label": "agent-ready"' in env)
+    check("shim-refuses-merge", (OUT / "merge-exit.txt").read_text().strip() == "3")
+    p = subprocess.run([str(ROOT / "bin" / "watch-tick"), str(REPO), "../../escape"],
+                       env={**os.environ, "HARNESS_ROOT": str(ROOT)}, capture_output=True, text=True)
+    check("script-outside-repo-refused", p.returncode == 1 and "outside the repo" in rows()[-1]["reason"])
+
+    # ------------------------------------------------------------ 3. budget
+    reset()
+    for _ in range(4):
+        tick(TEST_COST="0.1")
+    (OUT / "ran").unlink(missing_ok=True)
+    code, err = tick(TEST_COST="0.1")
+    check("daily-runs-cap", not ran() and "daily runs spent (4/4)" in rows()[-1]["reason"],
+          str(rows()[-1]))
+    reset()
+    tick(TEST_COST="6")
+    (OUT / "ran").unlink(missing_ok=True)
+    tick(TEST_COST="1")
+    check("repo-usd-cap", not ran() and "daily budget spent ($6.00/$5.00)" in rows()[-1]["reason"],
+          str(rows()[-1]))
+    reset()
+    tick()  # writes no cost
+    (OUT / "ran").unlink(missing_ok=True)
+    code, err = tick(TEST_COST="0.1")
+    check("no-cost-spends-the-day", not ran() and "reported no cost" in rows()[-1]["reason"],
+          str(rows()[-1]))
+    reset()
+    with RUNS.open("a") as fh:
+        fh.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+                             "repo": "other", "outcome": "ran", "cost_usd": 25}) + "\n")
+    tick(TEST_COST="0.1")
+    check("global-usd-cap", not ran() and "global daily budget spent" in rows()[-1]["reason"],
+          str(rows()[-1]))
+    reset()
+    RUNS.write_text("{not json\n")
+    code, err = tick(TEST_COST="0.1")
+    last = json.loads(RUNS.read_text().splitlines()[-1])
+    check("corrupt-log-refuses", not ran() and "budget is unknown" in last["reason"], str(last))
+
+    # ------------------------------------------------------------ 4. slots
+    reset()
+    slot_dir = ROOT / "var" / "watch-slots"
+    slot_dir.mkdir(parents=True, exist_ok=True)
+    with (slot_dir / "slot-0.lock").open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        code, err = tick(TEST_COST="0.1")
+    check("no-slot-defers", code == 75 and not ran() and rows()[-1]["outcome"] == "deferred",
+          f"exit {code} {rows()[-1:]}")
+
+    # ------------------------------------------------------------ 5. timeout
+    reset()
+    t0 = time.time()
+    code, err = tick(TEST_SLEEP="60", TEST_COST="0.1", HARNESS_WATCH_TICK_TIMEOUT="2")
+    child = int((OUT / "child.pid").read_text()) if (OUT / "child.pid").exists() else 0
+    alive = False
+    if child:
+        try:
+            os.kill(child, 0)
+            alive = True
+        except ProcessLookupError:
+            pass
+    check("timeout-kills-group", time.time() - t0 < 40 and child and not alive
+          and rows()[-1].get("timed_out") is True, f"child {child} alive {alive} {rows()[-1:]}")
+
+    # ------------------------------------------------------------ 6. pushes
+    state(key2={"fingerprint": "f", "unprotected": True})
+    reset()
+    tick(TEST_COST="0.1")
+    check("unprotected-clean-run-keeps-trust", ran()
+          and json.loads(STATE.read_text())["repos"]["ID-app"]["state"] == "trusted")
+    reset()
+    tick(TEST_COST="0.1", TEST_PUSH_MAIN="1", FAKE_PULLS='[{"number": 7}]')
+    check("push-via-pr-keeps-trust",
+          json.loads(STATE.read_text())["repos"]["ID-app"]["state"] == "trusted", str(rows()[-1:]))
+    reset()
+    code, err = tick(TEST_COST="0.1", TEST_PUSH_MAIN="1", FAKE_PULLS="[]")
+    s = json.loads(STATE.read_text())["repos"]["ID-app"]
+    check("direct-push-revokes", s["state"] == "pending-approval"
+          and "direct push to main" in s["revoked"]["why"] and rows()[-1].get("direct_push"),
+          f"{s.get('state')} {err[-300:]}")
+    state(key2={"fingerprint": "f", "unprotected": True})
+    reset()
+    tick(TEST_COST="0.1", TEST_PUSH_MAIN="1", FAKE_PULLS_FAIL="1")
+    s = json.loads(STATE.read_text())["repos"]["ID-app"]
+    check("unverifiable-push-revokes", s["state"] == "pending-approval"
+          and "could not confirm" in s["revoked"]["why"], str(s.get("revoked")))
+finally:
+    shutil.rmtree(TMP, ignore_errors=True)
+
+print("org-watch-tick: " + ("FAIL " + ", ".join(FAILS) if FAILS else "all cases judged correctly"))
+sys.exit(1 if FAILS else 0)
