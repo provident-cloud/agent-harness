@@ -1,0 +1,323 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyyaml"]
+# ///
+"""Org watch: find new repos in the watched GitHub org(s).
+
+Configured by `org_watch:` in config/harness.yaml (off when absent). This file
+is the capability half only: it lists, filters and records. It never decides
+what a repo's worker does -- that policy lives in the repo, behind approval.
+
+THE BASELINE. The first real `discover` for an owner records every repo that
+exists at that moment, by its immutable GitHub id. Those repos are never
+onboarded: turning org watch on must not sweep a whole org into the pipeline.
+Only repos created after the baseline become candidates. Keying by id (not
+name) means a repo deleted and created again under the same name is a new
+repo, and nothing it had carries over.
+
+FAIL CLOSED. If the list could be incomplete (gh failed, or it came back at the
+page limit), nothing is recorded: a partial baseline would turn the missing
+repos into candidates later.
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import harness_lib as h  # noqa: E402
+
+# gh repo list pages internally up to --limit. A list that comes back AT the
+# limit may be cut short, and is treated as a failure.
+LIST_LIMIT = 4000
+GH_FIELDS = "id,name,nameWithOwner,isArchived,isFork,isMirror,isEmpty,createdAt"
+
+# Statuses, in the order the summary prints them.
+STATUSES = ("candidate", "deferred", "waiting", "registered", "baseline", "ignored")
+
+EPILOG = """\
+statuses
+--------
+  candidate   new since the baseline; the next steps may clone it (still no worker
+              until an approver enables it)
+  deferred    a candidate over limits.max_new_repos_per_tick; next tick
+  waiting     new but empty (no commits yet)
+  registered  already in config/repos.yaml or registered by org watch
+  baseline    existed when org watch was first run for this owner; never onboarded
+  ignored     archived, fork, mirror, or filtered by allow/deny
+
+examples
+--------
+  bin/org-watch discover --dry-run          what the next tick would see; writes nothing
+  bin/org-watch discover                    the same, and records the baseline on first run
+  bin/org-watch discover --dry-run --json   machine-readable, on stdout
+"""
+
+
+@dataclass
+class Seen:
+    owner: str
+    id: str
+    name: str
+    full_name: str
+    created_at: str
+    status: str = ""
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"owner": self.owner, "id": self.id, "name": self.name,
+                "full_name": self.full_name, "created_at": self.created_at,
+                "status": self.status, "reason": self.reason}
+
+
+# --------------------------------------------------------------------------
+# State
+# --------------------------------------------------------------------------
+
+
+def state_dir() -> Path:
+    return h.harness_root() / "var" / "org-watch"
+
+
+def baseline_path() -> Path:
+    return state_dir() / "baseline.json"
+
+
+def load_baseline() -> dict[str, Any]:
+    path = baseline_path()
+    if not path.exists():
+        return {"version": 1, "owners": {}}
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        # Never guess: an unreadable baseline could re-admit the whole org.
+        raise h.HarnessError(f"cannot read {path}: {exc}. Fix or remove it by hand; "
+                             "removing it re-baselines on the next real run.") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("owners"), dict):
+        raise h.HarnessError(f"{path} is not a baseline file; fix or remove it by hand")
+    return data
+
+
+def save_baseline(data: dict[str, Any]) -> None:
+    path = baseline_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as fh:
+        tmp = Path(fh.name)
+        try:
+            json.dump(data, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+# --------------------------------------------------------------------------
+# GitHub
+# --------------------------------------------------------------------------
+
+
+def list_repos(owner: str) -> list[dict[str, Any]]:
+    cmd = ["gh", "repo", "list", owner, "--limit", str(LIST_LIMIT), "--json", GH_FIELDS]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    except FileNotFoundError as exc:
+        raise h.HarnessError("gh is not on PATH (brew install gh, then gh auth login)") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise h.HarnessError(f"gh repo list {owner} timed out") from exc
+    if p.returncode != 0:
+        tail = (p.stderr or p.stdout).strip().splitlines()[-3:]
+        raise h.HarnessError(f"gh repo list {owner} failed (exit {p.returncode}): "
+                             + " / ".join(tail))
+    try:
+        rows = json.loads(p.stdout or "[]")
+    except ValueError as exc:
+        raise h.HarnessError(f"gh repo list {owner} returned non-JSON output") from exc
+    if not isinstance(rows, list):
+        raise h.HarnessError(f"gh repo list {owner} returned {type(rows).__name__}, not a list")
+    if len(rows) >= LIST_LIMIT:
+        raise h.HarnessError(f"gh repo list {owner} returned {len(rows)} repos, the page limit: "
+                             "the list may be incomplete, so nothing was recorded")
+    for r in rows:
+        if not isinstance(r, dict) or not r.get("id") or not r.get("name"):
+            raise h.HarnessError(f"gh repo list {owner} returned a row with no id or name")
+    return rows
+
+
+# --------------------------------------------------------------------------
+# Classification
+# --------------------------------------------------------------------------
+
+
+def _match(name: str, patterns: tuple[str, ...]) -> str:
+    low = name.lower()
+    return next((p for p in patterns if fnmatch.fnmatchcase(low, p.lower())), "")
+
+
+def registered_keys() -> tuple[set[str], set[str]]:
+    """Names and owner/name slugs of every repo already registered."""
+    names: set[str] = set()
+    slugs: set[str] = set()
+    for r in h.load_repos():
+        names.add(str(r.get("name") or "").lower())
+        remote = str(r.get("remote") or "").lower().removesuffix(".git").rstrip("/")
+        parts = remote.replace(":", "/").split("/")
+        if len(parts) >= 2:
+            slugs.add(f"{parts[-2]}/{parts[-1]}")
+    return names, slugs
+
+
+def classify(owner: str, rows: list[dict[str, Any]], settings: h.OrgWatchSettings,
+             baseline_ids: set[str] | None) -> list[Seen]:
+    """Status per repo. ``baseline_ids`` None means no baseline yet for this owner."""
+    names, slugs = registered_keys()
+    out: list[Seen] = []
+    for r in rows:
+        s = Seen(owner=owner, id=str(r["id"]), name=str(r["name"]),
+                 full_name=str(r.get("nameWithOwner") or f"{owner}/{r['name']}"),
+                 created_at=str(r.get("createdAt") or ""))
+        denied = _match(s.name, settings.deny)
+        if settings.skip_archived and r.get("isArchived"):
+            s.status, s.reason = "ignored", "archived"
+        elif settings.skip_forks and r.get("isFork"):
+            s.status, s.reason = "ignored", "fork"
+        elif r.get("isMirror"):
+            s.status, s.reason = "ignored", "mirror"
+        elif denied:
+            s.status, s.reason = "ignored", f"deny {denied}"
+        elif not _match(s.name, settings.allow):
+            s.status, s.reason = "ignored", "not in allow"
+        elif baseline_ids is None:
+            s.status, s.reason = "baseline", "no baseline yet: recorded on the first real run"
+        elif s.id in baseline_ids:
+            s.status, s.reason = "baseline", "existed at baseline"
+        elif s.name.lower() in names or s.full_name.lower() in slugs:
+            s.status, s.reason = "registered", "already in the repos list"
+        elif r.get("isEmpty"):
+            s.status, s.reason = "waiting", "empty: no commits yet"
+        else:
+            s.status, s.reason = "candidate", "new since baseline"
+        out.append(s)
+
+    # Oldest first, so a burst of new repos is taken in the order it arrived.
+    cands = sorted((s for s in out if s.status == "candidate"), key=lambda s: s.created_at)
+    for s in cands[settings.limits.max_new_repos_per_tick:]:
+        s.status = "deferred"
+        s.reason = f"over max_new_repos_per_tick ({settings.limits.max_new_repos_per_tick})"
+    return out
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    settings = h.org_watch_settings()
+    if not settings.owners:
+        raise h.HarnessError("org_watch.owners is empty in config/harness.yaml: nothing to watch")
+    if not args.dry_run and not settings.enabled:
+        raise h.HarnessError("org watch is off (org_watch.enabled is not true). "
+                             "Use --dry-run to preview without enabling it.")
+
+    baseline = load_baseline()
+    seen: list[Seen] = []
+    recorded: list[str] = []
+    failed = False
+    for owner in settings.owners:
+        try:
+            rows = list_repos(owner)
+        except h.HarnessError as exc:
+            failed = True
+            h.error(str(exc))
+            if not args.dry_run:
+                h.log_usage(tool="org-watch", event="discover", owner=owner, ok=False,
+                            detail=str(exc)[:300])
+            continue
+        entry = baseline["owners"].get(owner.lower())
+        ids = set(entry.get("ids") or []) if isinstance(entry, dict) else None
+        found = classify(owner, rows, settings, ids)
+        if ids is None and not args.dry_run:
+            # Every repo that exists now, whatever its status: a repo ignored today
+            # (say, archived) must not become a candidate when it is unarchived.
+            baseline["owners"][owner.lower()] = {
+                "taken_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "ids": sorted(str(r["id"]) for r in rows),
+            }
+            recorded.append(owner)
+            for s in found:
+                if s.status == "baseline":
+                    s.reason = "existed at baseline"
+        seen.extend(found)
+        if not args.dry_run:
+            counts = {k: sum(1 for s in found if s.status == k) for k in STATUSES}
+            h.log_usage(tool="org-watch", event="discover", owner=owner, ok=True,
+                        baseline_recorded=owner in recorded, **counts)
+
+    if recorded:
+        save_baseline(baseline)
+        for owner in recorded:
+            h.ok(f"baseline recorded for {owner}: "
+                 f"{len(baseline['owners'][owner.lower()]['ids'])} repo(s) will never be onboarded")
+
+    report(seen, args.dry_run)
+    if args.json:
+        json.dump({"dry_run": args.dry_run, "enabled": settings.enabled,
+                   "baseline_recorded": recorded, "failed": failed,
+                   "repos": [s.to_dict() for s in seen]}, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    return 1 if failed else 0
+
+
+def report(seen: list[Seen], dry_run: bool) -> None:
+    h.step("Discovery" + (" (dry run -- nothing was recorded)" if dry_run else ""))
+    if not seen:
+        h.info("  no repos found")
+        return
+    order = {k: i for i, k in enumerate(STATUSES)}
+    seen = sorted(seen, key=lambda s: (order[s.status], s.full_name.lower()))
+    width = max(len(s.full_name) for s in seen)
+    for s in seen:
+        h.info(f"  {s.full_name.ljust(width)}  {s.status:10}  {s.reason}")
+    h.info("  " + "-" * (width + 40))
+    h.info("  " + "  ".join(f"{k}: {sum(1 for s in seen if s.status == k)}" for k in STATUSES))
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="bin/org-watch",
+        description="Watch GitHub org(s) for new repos (config: org_watch in config/harness.yaml).",
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+    d = sub.add_parser("discover", help="list and classify the org's repos")
+    d.add_argument("--dry-run", action="store_true",
+                   help="record nothing; works while org watch is off")
+    d.add_argument("--json", action="store_true", help="write results as JSON on stdout")
+    d.set_defaults(func=cmd_discover)
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except h.HarnessError as exc:
+        h.die(str(exc))
+    except KeyboardInterrupt:
+        h.die("interrupted", 130)

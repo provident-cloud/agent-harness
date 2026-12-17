@@ -70,3 +70,11 @@ checks:
       value read as true), a repo it registered overrides or erases a
       hand-written one, or bin/init silently drops the block.
     timeout: 300
+
+  - id: org-watch-discover
+    run: python3 -I "$HARNESS_ROOT/evals/checks/org_watch_discover.py"
+    trap: >
+      Turning org watch on sweeps every existing repo into the pipeline, a
+      repo re-created under an old name inherits its past, or a failed or
+      truncated GitHub listing is recorded as if it were complete.
+    timeout: 300
