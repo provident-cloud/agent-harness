@@ -15,7 +15,8 @@ The fake binaries live under the harness's var/ (gitignored): issue-watch
 refuses a claude under the system temp dir, as it must for a real install.
 
 Target tree: $HARNESS_EVAL_TARGET (bin/eval sets it), else the cwd.
-Exit 0 pass, 1 fail, 77 when uv, git or plutil is unavailable.
+Exit 0 pass, 1 fail, 77 when uv or git is unavailable. Without macOS plutil
+(a Linux runner), a plistlib stand-in takes its place for issue-watch's lint.
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ import base64
 import importlib.machinery
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -30,8 +32,8 @@ import tempfile
 from pathlib import Path
 
 TARGET = Path(os.environ.get("HARNESS_EVAL_TARGET") or os.getcwd()).resolve()
-if not all(shutil.which(b) for b in ("uv", "git", "plutil")):
-    print("org-watch-activate: uv, git or plutil not on PATH")
+if not all(shutil.which(b) for b in ("uv", "git")):
+    print("org-watch-activate: uv or git not on PATH")
     sys.exit(77)
 
 FAILS: list[str] = []
@@ -64,7 +66,21 @@ if isinstance(r, dict) and "__status" in r:
     print(f"gh: error (HTTP {r['__status']})", file=sys.stderr); sys.exit(1)
 print(json.dumps(r))
 '''
+FAKE_PLUTIL = r'''#!/usr/bin/env python3
+import plistlib, sys
+if sys.argv[1:2] != ["-lint"]: sys.exit(2)
+try: plistlib.load(open(sys.argv[2], "rb"))
+except Exception as e: print(e); sys.exit(1)
+'''
 FAKE_CLAUDE = '#!/bin/sh\necho \'{"is_error": false, "result": "PROBE-OK", "total_cost_usd": 0}\'\n'
+
+
+def program_args(f: Path) -> list:
+    try:
+        with f.open("rb") as fh:
+            return plistlib.load(fh).get("ProgramArguments", [])
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return []
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
@@ -160,6 +176,9 @@ try:
         (ROOT / "launchd" / t.name).symlink_to(t)
     (FAKEBIN / "launchctl").write_text(FAKE_LAUNCHCTL)
     (FAKEBIN / "gh").write_text(FAKE_GH)
+    if shutil.which("plutil") is None:
+        (FAKEBIN / "plutil").write_text(FAKE_PLUTIL)
+        (FAKEBIN / "plutil").chmod(0o755)
     (HOME / ".local" / "bin" / "claude").write_text(FAKE_CLAUDE)
     for f in (FAKEBIN / "launchctl", FAKEBIN / "gh", HOME / ".local" / "bin" / "claude"):
         f.chmod(0o755)
@@ -177,8 +196,7 @@ try:
     (plain / ".claude" / "dev-loop" / "poll").chmod(0o755)
     p = run(str(ROOT / "bin" / "issue-watch"), "install", "--repo", str(plain))
     f = AGENTS / "local.agent-harness.watch.plain.plist"
-    args = json.loads(subprocess.run(["plutil", "-extract", "ProgramArguments", "json", "-o", "-",
-                                      str(f)], capture_output=True, text=True).stdout or "[]")
+    args = program_args(f)
     check("plain-install-unchanged", p.returncode == 0
           and args == [str(plain / ".claude/dev-loop/poll")], f"{args} {p.stderr[-300:]}")
     p = run(str(ROOT / "bin" / "issue-watch"), "install", "--repo", str(plain),
@@ -186,8 +204,7 @@ try:
     check("managed-by-other-refused", p.returncode != 0 and "only: org-watch" in p.stderr)
     p = run(str(ROOT / "bin" / "issue-watch"), "install", "--repo", str(plain),
             "--managed-by", "org-watch")
-    args = json.loads(subprocess.run(["plutil", "-extract", "ProgramArguments", "json", "-o", "-",
-                                      str(f)], capture_output=True, text=True).stdout or "[]")
+    args = program_args(f)
     check("managed-install-runs-watch-tick", p.returncode == 0
           and args == [str(ROOT / "bin" / "watch-tick"), str(plain), ".claude/dev-loop/poll"],
           f"{args} {p.stderr[-300:]}")
@@ -216,7 +233,7 @@ try:
     # ------------------------------------------------------------ 3. agent
     p = run(str(ROOT / "bin" / "org-watch"), "install")
     agent = AGENTS / "local.agent-harness.org-watch.plist"
-    lint = subprocess.run(["plutil", "-lint", str(agent)], capture_output=True).returncode if agent.exists() else 1
+    lint = 0 if program_args(agent) else 1
     text = agent.read_text() if agent.exists() else ""
     check("agent-installed", p.returncode == 0 and lint == 0
           and (LOADED / "local.agent-harness.org-watch").exists(), p.stderr[-300:])

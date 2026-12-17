@@ -29,6 +29,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import plistlib
 import shlex
 import shutil
 import signal
@@ -1250,8 +1251,11 @@ def cmd_install(args: argparse.Namespace) -> int:
     if loaded(ORG_LABEL) and not bootout(ORG_LABEL):
         raise h.HarnessError(f"{ORG_LABEL} is still loaded after 30s; nothing changed")
     write_atomic(target, text)
-    if subprocess.run(["plutil", "-lint", str(target)], capture_output=True).returncode != 0:
-        raise h.HarnessError(f"generated plist is invalid: {target}")
+    try:
+        with target.open("rb") as fh:
+            plistlib.load(fh)
+    except (plistlib.InvalidFileException, ValueError) as exc:
+        raise h.HarnessError(f"generated plist is invalid: {target}: {exc}") from exc
     state_dir().mkdir(parents=True, exist_ok=True)
     p = launchctl("bootstrap", domain(), str(target))
     if p.returncode != 0:
