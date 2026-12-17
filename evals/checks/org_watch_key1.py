@@ -34,6 +34,13 @@ if shutil.which("uv") is None:
 
 FAILS: list[str] = []
 TMP = Path(tempfile.mkdtemp()).resolve()
+# Never the real ~/Library/LaunchAgents or launchctl: a tick reconciles managed
+# watches, and on a machine with a live one it would try to remove it.
+(TMP / "agents").mkdir()
+(TMP / "launchctl").write_text("#!/bin/sh\nexit 0\n")
+(TMP / "launchctl").chmod(0o755)
+os.environ["HARNESS_LAUNCH_AGENTS_DIR"] = str(TMP / "agents")
+os.environ["HARNESS_LAUNCHCTL"] = str(TMP / "launchctl")
 ROOT, FAKEBIN, FIXTURE = TMP / "root", TMP / "fakebin", TMP / "gh.json"
 STATE = ROOT / "var" / "org-watch" / "state.json"
 FILE = ".agent/autonomy.yaml"
