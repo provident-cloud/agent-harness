@@ -141,7 +141,28 @@ variables, a `gh` that refuses `merge`, and a time limit (`worker.timeout`).
    On a plan with no branch rules for private repos, also set
    `allow_unprotected_branches: true` (see [Limits](#limits)).
 
-2. **Preview.** This writes nothing:
+2. **The workers' GitHub App.** Workers get their own identity, never yours.
+   On GitHub, an org owner creates an App in the org:
+
+   - No webhook. Repository permissions: Contents, Pull requests and Issues
+     **read and write**. Nothing else (Metadata read comes with them).
+   - Install it on **selected repositories**: the ones org watch runs.
+   - Generate a private key and download it.
+
+   Then, on each Mac that runs workers:
+
+   ```sh
+   bin/org-watch app setup --app-id <id> --key ~/Downloads/<app>.private-key.pem
+   ```
+
+   This stores the key in the macOS keychain, finds the installation, writes
+   `org_watch.app` to `config/harness.yaml` and `config/answers.yaml`, and runs
+   `bin/org-watch app check`. Delete the downloaded key after. `check` refuses
+   an App with any other permission, one installed on all repositories or on an
+   owner org watch does not watch, and a worker repo the App is not installed
+   on. For each worker repo it mints a token for that repo only, then revokes it.
+
+3. **Preview.** This writes nothing:
 
    ```sh
    bin/org-watch discover --dry-run
@@ -150,14 +171,14 @@ variables, a `gh` that refuses `merge`, and a time limit (`worker.timeout`).
    With `owners`, every repo that exists now shows `baseline`. Named repos
    show `candidate`.
 
-3. **Install** the LaunchAgent. Its first tick records the baseline:
+4. **Install** the LaunchAgent. Its first tick records the baseline:
 
    ```sh
    bin/org-watch install
    bin/org-watch status
    ```
 
-4. **Prepare a repo** (key 1). On a clean checkout:
+5. **Prepare a repo** (key 1). On a clean checkout:
 
    ```sh
    bin/org-watch scaffold --repo ~/src/acme/new-repo
@@ -173,7 +194,7 @@ variables, a `gh` that refuses `merge`, and a time limit (`worker.timeout`).
 
    Push, open a pull request, and merge it to the default branch.
 
-5. **Trust it** (key 2), as an approver, at a terminal:
+6. **Trust it** (key 2), as an approver, at a terminal:
 
    ```sh
    bin/org-watch trust --repo new-repo
@@ -181,7 +202,7 @@ variables, a `gh` that refuses `merge`, and a time limit (`worker.timeout`).
 
    Read the files it lists. Type the repo name to confirm.
 
-6. **Check.** On the next tick the repo gets its watch:
+7. **Check.** On the next tick the repo gets its watch:
 
    ```sh
    bin/org-watch status
@@ -223,6 +244,10 @@ Checkouts and worktrees stay for review.
   repo is checked: a new commit on the default branch that no pull request
   carries revokes trust. This **detects** a direct push. It does **not
   prevent** one.
+- **Workers do not use the App yet.** `app setup` and `app check` are in
+  place; minting a token for each run is the next step. Until then a worker
+  acts with your own gh login and git config: its PRs and commits show as
+  yours, signed with your key.
 - **Same macOS user.** A worker that runs as your user can still reach your
   keychain logins through git and gh. For real isolation, run workers as a
   separate macOS user that holds only the worker credential.
