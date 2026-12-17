@@ -23,9 +23,12 @@ repos into candidates later.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import fnmatch
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -40,18 +43,25 @@ import harness_lib as h  # noqa: E402
 # gh repo list pages internally up to --limit. A list that comes back AT the
 # limit may be cut short, and is treated as a failure.
 LIST_LIMIT = 4000
-GH_FIELDS = "id,name,nameWithOwner,isArchived,isFork,isMirror,isEmpty,createdAt"
+GH_FIELDS = "id,name,nameWithOwner,isArchived,isFork,isMirror,isEmpty,createdAt,defaultBranchRef"
 
 # Statuses, in the order the summary prints them.
-STATUSES = ("candidate", "deferred", "waiting", "registered", "baseline", "ignored")
+STATUSES = ("candidate", "deferred", "waiting", "pending", "blocked", "registered",
+            "baseline", "ignored")
+
+# A repo whose clone fails this many ticks in a row is blocked until a human acts.
+MAX_ATTEMPTS = 3
+# Repo states that stop onboarding until a human clears them (`bin/org-watch unblock`).
+HELD = ("blocked", "conflict")
 
 EPILOG = """\
 statuses
 --------
-  candidate   new since the baseline; the next steps may clone it (still no worker
-              until an approver enables it)
+  candidate   new since the baseline; the next tick clones it into quarantine
   deferred    a candidate over limits.max_new_repos_per_tick; next tick
   waiting     new but empty (no commits yet)
+  pending     cloned into quarantine; waits for an approver (no worker, not indexed)
+  blocked     clone failed 3 times, or the folder holds something else; needs a human
   registered  already in config/repos.yaml or registered by org watch
   baseline    existed when org watch was first run for this owner; never onboarded
   ignored     archived, fork, mirror, or filtered by allow/deny
@@ -61,6 +71,9 @@ examples
   bin/org-watch discover --dry-run          what the next tick would see; writes nothing
   bin/org-watch discover                    the same, and records the baseline on first run
   bin/org-watch discover --dry-run --json   machine-readable, on stdout
+  bin/org-watch tick --dry-run              what a tick would clone and register
+  bin/org-watch tick                        discover, then clone candidates into quarantine
+  bin/org-watch unblock --repo NAME         clear a blocked repo so the next tick retries it
 """
 
 
@@ -71,6 +84,7 @@ class Seen:
     name: str
     full_name: str
     created_at: str
+    default_branch: str = ""
     status: str = ""
     reason: str = ""
 
@@ -109,17 +123,46 @@ def load_baseline() -> dict[str, Any]:
 
 
 def save_baseline(data: dict[str, Any]) -> None:
-    path = baseline_path()
+    write_atomic(baseline_path(), json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """A reader never sees half a file, and a crash never leaves one."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as fh:
         tmp = Path(fh.name)
         try:
-            json.dump(data, fh, indent=2, sort_keys=True)
-            fh.write("\n")
+            fh.write(text)
             fh.flush()
             os.replace(tmp, path)
         finally:
             tmp.unlink(missing_ok=True)
+
+
+def state_path() -> Path:
+    return state_dir() / "state.json"
+
+
+def load_state() -> dict[str, Any]:
+    """Per-repo lifecycle, keyed by GitHub id. Unreadable state stops the tick."""
+    path = state_path()
+    if not path.exists():
+        return {"version": 1, "repos": {}}
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise h.HarnessError(f"cannot read {path}: {exc}. Fix it by hand.") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("repos"), dict):
+        raise h.HarnessError(f"{path} is not an org-watch state file; fix it by hand")
+    return data
+
+
+def save_state(data: dict[str, Any]) -> None:
+    write_atomic(state_path(), json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 # --------------------------------------------------------------------------
@@ -178,14 +221,16 @@ def registered_keys() -> tuple[set[str], set[str]]:
 
 
 def classify(owner: str, rows: list[dict[str, Any]], settings: h.OrgWatchSettings,
-             baseline_ids: set[str] | None) -> list[Seen]:
+             baseline_ids: set[str] | None, held: dict[str, Any] | None = None) -> list[Seen]:
     """Status per repo. ``baseline_ids`` None means no baseline yet for this owner."""
     names, slugs = registered_keys()
     out: list[Seen] = []
     for r in rows:
         s = Seen(owner=owner, id=str(r["id"]), name=str(r["name"]),
                  full_name=str(r.get("nameWithOwner") or f"{owner}/{r['name']}"),
-                 created_at=str(r.get("createdAt") or ""))
+                 created_at=str(r.get("createdAt") or ""),
+                 default_branch=str((r.get("defaultBranchRef") or {}).get("name") or ""))
+        rec = (held or {}).get(s.id) or {}
         denied = _match(s.name, settings.deny)
         if settings.skip_archived and r.get("isArchived"):
             s.status, s.reason = "ignored", "archived"
@@ -201,6 +246,10 @@ def classify(owner: str, rows: list[dict[str, Any]], settings: h.OrgWatchSetting
             s.status, s.reason = "baseline", "no baseline yet: recorded on the first real run"
         elif s.id in baseline_ids:
             s.status, s.reason = "baseline", "existed at baseline"
+        elif rec.get("state") == "pending-approval":
+            s.status, s.reason = "pending", "waiting for an approver: " + str(rec.get("path", ""))
+        elif rec.get("state") in HELD:
+            s.status, s.reason = "blocked", f"{rec['state']}: {rec.get('last_error', '')}"[:120]
         elif s.name.lower() in names or s.full_name.lower() in slugs:
             s.status, s.reason = "registered", "already in the repos list"
         elif r.get("isEmpty"):
@@ -222,15 +271,32 @@ def classify(owner: str, rows: list[dict[str, Any]], settings: h.OrgWatchSetting
 # --------------------------------------------------------------------------
 
 
-def cmd_discover(args: argparse.Namespace) -> int:
+def require(args: argparse.Namespace) -> h.OrgWatchSettings:
     settings = h.org_watch_settings()
     if not settings.owners:
         raise h.HarnessError("org_watch.owners is empty in config/harness.yaml: nothing to watch")
     if not args.dry_run and not settings.enabled:
         raise h.HarnessError("org watch is off (org_watch.enabled is not true). "
                              "Use --dry-run to preview without enabling it.")
+    return settings
 
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    settings = require(args)
+    seen, recorded, failed = discover(settings, args.dry_run)
+    report(seen, args.dry_run)
+    if args.json:
+        json.dump({"dry_run": args.dry_run, "enabled": settings.enabled,
+                   "baseline_recorded": recorded, "failed": failed,
+                   "repos": [s.to_dict() for s in seen]}, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    return 1 if failed else 0
+
+
+def discover(settings: h.OrgWatchSettings, dry_run: bool) -> tuple[list[Seen], list[str], bool]:
+    """List and classify every watched owner. Records the baseline on a first real run."""
     baseline = load_baseline()
+    held = load_state()["repos"]
     seen: list[Seen] = []
     recorded: list[str] = []
     failed = False
@@ -240,14 +306,14 @@ def cmd_discover(args: argparse.Namespace) -> int:
         except h.HarnessError as exc:
             failed = True
             h.error(str(exc))
-            if not args.dry_run:
+            if not dry_run:
                 h.log_usage(tool="org-watch", event="discover", owner=owner, ok=False,
                             detail=str(exc)[:300])
             continue
         entry = baseline["owners"].get(owner.lower())
         ids = set(entry.get("ids") or []) if isinstance(entry, dict) else None
-        found = classify(owner, rows, settings, ids)
-        if ids is None and not args.dry_run:
+        found = classify(owner, rows, settings, ids, held)
+        if ids is None and not dry_run:
             # Every repo that exists now, whatever its status: a repo ignored today
             # (say, archived) must not become a candidate when it is unarchived.
             baseline["owners"][owner.lower()] = {
@@ -259,7 +325,7 @@ def cmd_discover(args: argparse.Namespace) -> int:
                 if s.status == "baseline":
                     s.reason = "existed at baseline"
         seen.extend(found)
-        if not args.dry_run:
+        if not dry_run:
             counts = {k: sum(1 for s in found if s.status == k) for k in STATUSES}
             h.log_usage(tool="org-watch", event="discover", owner=owner, ok=True,
                         baseline_recorded=owner in recorded, **counts)
@@ -270,13 +336,182 @@ def cmd_discover(args: argparse.Namespace) -> int:
             h.ok(f"baseline recorded for {owner}: "
                  f"{len(baseline['owners'][owner.lower()]['ids'])} repo(s) will never be onboarded")
 
+    return seen, recorded, failed
+
+
+# --------------------------------------------------------------------------
+# Clone and register
+# --------------------------------------------------------------------------
+
+
+def git(*args: str, cwd: Path | None = None, timeout: float = 600) -> subprocess.CompletedProcess:
+    # core.hooksPath=/dev/null for this call only: no hook -- the user's global
+    # ones included -- runs while untrusted code lands. Not written into the
+    # clone's config, so a human working there later keeps their own hooks.
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"}
+    return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args],
+                          cwd=str(cwd) if cwd else None, env=env,
+                          capture_output=True, text=True, timeout=timeout)
+
+
+def _last_line(p: subprocess.CompletedProcess) -> str:
+    text = (p.stderr or p.stdout or "").strip()
+    return text.splitlines()[-1] if text else f"git exited {p.returncode}"
+
+
+def origin_slug(dest: Path) -> str:
+    p = git("remote", "get-url", "origin", cwd=dest, timeout=30)
+    if p.returncode != 0:
+        return ""
+    url = p.stdout.strip().lower().removesuffix(".git").rstrip("/")
+    parts = url.replace(":", "/").split("/")
+    return f"{parts[-2]}/{parts[-1]}" if len(parts) >= 2 else ""
+
+
+def quarantine_root(settings: h.OrgWatchSettings, workspace: Path) -> Path:
+    """Where pending repos are cloned. Refused when it sits inside the workspace."""
+    q = Path(settings.quarantine_dir).expanduser().resolve()
+    for inside in (workspace.expanduser().resolve(), h.harness_root().resolve()):
+        if q == inside or inside in q.parents:
+            raise h.HarnessError(f"org_watch.quarantine_dir {q} is inside {inside}: an unapproved "
+                                 "repo there would reach agents working in it. Pick a path "
+                                 "outside the workspace.")
+    return q
+
+
+def unsafe_name(name: str) -> bool:
+    return name in ("", ".", "..") or "/" in name or "\\" in name or name.startswith("-")
+
+
+@dataclass
+class Outcome:
+    seen: Seen
+    action: str      # cloned | adopted | conflict | failed | blocked | would-clone | would-adopt
+    detail: str = ""
+
+
+def onboard(s: Seen, settings: h.OrgWatchSettings, workspace: Path, qroot: Path,
+            state: dict[str, Any], dry_run: bool) -> Outcome:
+    """Clone one candidate into quarantine (or adopt a checkout that is already there).
+
+    Never touches a folder it did not make. Does NOT register the repo in the
+    repos list or index it: that happens only when an approver trusts it, so
+    nothing else in the harness (sync, index, delegate) sees a pending repo.
+    """
+    remote = settings.remote_template.format(owner=s.owner, repo=s.name)
+    rec = state["repos"].setdefault(s.id, {}) if not dry_run else dict(state["repos"].get(s.id, {}))
+    rec.update(name=s.name, owner=s.owner, full_name=s.full_name, remote=remote,
+               branch=s.default_branch)
+
+    def held(kind: str, why: str) -> Outcome:
+        rec.update(state=kind, since=now(), last_error=why)
+        return Outcome(s, kind, why)
+
+    if unsafe_name(s.name):
+        return held("conflict", f"unsafe repo name {s.name!r}")
+
+    # A checkout a human already made in the workspace is adopted where it is;
+    # one left in quarantine by an interrupted tick is adopted there.
+    for dest in (workspace / s.name, qroot / s.name):
+        if dest.exists() or dest.is_symlink():
+            slug = origin_slug(dest) if (dest / ".git").exists() else ""
+            if slug != s.full_name.lower():
+                what = f"origin {slug}" if slug else "not a git checkout"
+                return held("conflict", f"{dest} already exists ({what}); left untouched")
+            if dry_run:
+                return Outcome(s, "would-adopt", str(dest))
+            rec.update(state="pending-approval", since=now(), attempts=0, last_error="",
+                       path=str(dest))
+            return Outcome(s, "adopted", f"existing checkout {dest}")
+
+    dest = qroot / s.name
+    if dry_run:
+        return Outcome(s, "would-clone", f"{remote} -> {dest}")
+    # Clone beside the destination, then rename: a failed or killed clone
+    # never leaves a half checkout where a repo is expected.
+    qroot.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=f".org-watch-{s.name}-", dir=qroot))
+    try:
+        p = git("clone", "--no-recurse-submodules", "--", remote, str(tmp / "repo"))
+        if p.returncode != 0:
+            rec["attempts"] = int(rec.get("attempts") or 0) + 1
+            why = _last_line(p)
+            if rec["attempts"] >= MAX_ATTEMPTS:
+                return held("blocked", f"clone failed {rec['attempts']} times: {why}")
+            rec.update(state="failed", since=now(), last_error=why)
+            return Outcome(s, "failed", f"attempt {rec['attempts']}/{MAX_ATTEMPTS}: {why}")
+        os.rename(tmp / "repo", dest)
+    except subprocess.TimeoutExpired:
+        rec["attempts"] = int(rec.get("attempts") or 0) + 1
+        rec.update(state="failed", since=now(), last_error="git clone timed out")
+        return Outcome(s, "failed", "git clone timed out")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    # Cloned is not trusted: no worker, no index, not in the repos list.
+    rec.update(state="pending-approval", since=now(), attempts=0, last_error="", path=str(dest))
+    return Outcome(s, "cloned", f"{remote} -> {dest}")
+
+
+def cmd_tick(args: argparse.Namespace) -> int:
+    settings = require(args)
+    lock = None
+    if not args.dry_run:
+        lock_path = state_dir() / "tick.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock = lock_path.open("w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            h.warn("another org-watch tick is running; this one does nothing")
+            h.log_usage(tool="org-watch", event="tick", ok=True, skipped="locked")
+            return 75
+
+    seen, _recorded, failed = discover(settings, args.dry_run)
     report(seen, args.dry_run)
+    todo = [s for s in seen if s.status == "candidate"]
+    if not todo:
+        h.info("  nothing to onboard")
+        if args.json:
+            sys.stdout.write(json.dumps({"dry_run": args.dry_run, "onboard": []}) + "\n")
+        return 1 if failed else 0
+
+    state = load_state()
+    workspace = h.load_config().workspace_root
+    qroot = quarantine_root(settings, workspace)
+    h.step(("Would onboard" if args.dry_run else "Onboarding") + f" {len(todo)} repo(s)")
+    outcomes: list[Outcome] = []
+    for s in todo:
+        o = onboard(s, settings, workspace, qroot, state, args.dry_run)
+        outcomes.append(o)
+        bad = o.action in ("conflict", "failed", "blocked")
+        (h.warn if bad else h.ok)(f"{s.full_name}: {o.action} {o.detail}")
+        if not args.dry_run:
+            save_state(state)  # after every repo: a crash loses at most the one in flight
+            h.log_usage(tool="org-watch", event="onboard", repo=s.name, owner=s.owner,
+                        github_id=s.id, action=o.action, ok=not bad, detail=o.detail[:300])
+
     if args.json:
-        json.dump({"dry_run": args.dry_run, "enabled": settings.enabled,
-                   "baseline_recorded": recorded, "failed": failed,
-                   "repos": [s.to_dict() for s in seen]}, sys.stdout, indent=2)
+        json.dump({"dry_run": args.dry_run,
+                   "onboard": [{"name": o.seen.name, "id": o.seen.id, "action": o.action,
+                                "detail": o.detail} for o in outcomes]}, sys.stdout, indent=2)
         sys.stdout.write("\n")
-    return 1 if failed else 0
+    bad = any(o.action in ("conflict", "failed", "blocked") for o in outcomes)
+    return 1 if failed or bad else 0
+
+
+def cmd_unblock(args: argparse.Namespace) -> int:
+    state = load_state()
+    hits = [k for k, r in state["repos"].items()
+            if str(r.get("name", "")).lower() == args.repo.lower() and r.get("state") in HELD]
+    if not hits:
+        raise h.HarnessError(f"no blocked or conflicted repo named {args.repo!r}")
+    for k in hits:
+        h.ok(f"{args.repo}: cleared {state['repos'][k]['state']} "
+             f"({state['repos'][k].get('last_error', '')}); the next tick retries it")
+        del state["repos"][k]
+    save_state(state)
+    h.log_usage(tool="org-watch", event="unblock", repo=args.repo, ok=True)
+    return 0
 
 
 def report(seen: list[Seen], dry_run: bool) -> None:
@@ -306,6 +541,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="record nothing; works while org watch is off")
     d.add_argument("--json", action="store_true", help="write results as JSON on stdout")
     d.set_defaults(func=cmd_discover)
+    t = sub.add_parser("tick", help="discover, then clone new candidates into quarantine")
+    t.add_argument("--dry-run", action="store_true",
+                   help="change nothing; works while org watch is off")
+    t.add_argument("--json", action="store_true", help="write onboarding results as JSON")
+    t.set_defaults(func=cmd_tick)
+    u = sub.add_parser("unblock", help="clear a blocked repo so the next tick retries it")
+    u.add_argument("--repo", required=True, metavar="NAME")
+    u.set_defaults(func=cmd_unblock)
     return p.parse_args(argv)
 
 

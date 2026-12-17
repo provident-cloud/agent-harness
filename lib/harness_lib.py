@@ -696,6 +696,9 @@ class OrgWatchSettings:
     skip_archived: bool = True
     skip_forks: bool = True
     enablement_file: str = ".agent/autonomy.yaml"
+    # Where repos wait for approval. Must be outside workspace_root, so an
+    # unapproved repo's CLAUDE.md and files never reach an agent working there.
+    quarantine_dir: str = "~/.local/state/agent-harness/org-watch/quarantine"
     worker_script: str = ".claude/dev-loop/poll"
     worker_interval: int = 1800
     post_register: tuple[str, ...] = ()
@@ -707,6 +710,7 @@ class OrgWatchSettings:
 
 _ORG_WATCH_KEYS = {"enabled", "owners", "approvers", "credential", "remote_template", "interval",
                    "allow", "deny", "skip_archived", "skip_forks", "enablement_file", "worker",
+                   "quarantine_dir",
                    "post_register", "limits"}
 
 
@@ -788,6 +792,10 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
     if not isinstance(template, str) or "{owner}" not in template or "{repo}" not in template:
         raise _ow_fail("remote_template", f"must contain {{owner}} and {{repo}}, not {template!r}")
 
+    quarantine = section.get("quarantine_dir", OrgWatchSettings.quarantine_dir)
+    if not isinstance(quarantine, str) or not quarantine.strip():
+        raise _ow_fail("quarantine_dir", f"must be a non-empty path, not {quarantine!r}")
+
     worker = section.get("worker") or {}
     if not isinstance(worker, dict):
         raise _ow_fail("worker", "must be a mapping")
@@ -821,6 +829,7 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
         deny=_ow_strs(section, "deny", (".github",)),
         skip_archived=_ow_bool(section, "skip_archived", True),
         skip_forks=_ow_bool(section, "skip_forks", True),
+        quarantine_dir=quarantine.strip(),
         enablement_file=_ow_relpath(section.get("enablement_file", ".agent/autonomy.yaml"),
                                     "enablement_file"),
         worker_script=_ow_relpath(worker.get("script", ".claude/dev-loop/poll"), "worker.script"),
