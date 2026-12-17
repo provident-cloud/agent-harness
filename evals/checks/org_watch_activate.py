@@ -241,6 +241,42 @@ try:
           and "<string>tick</string>" in text and "<integer>600</integer>" in text
           and "__" not in text.split("-->", 1)[1], text[-400:])
     check("agent-has-user", "<key>USER</key>" in text and "KeepAlive" not in text.split("-->", 1)[1])
+    # ------------------------------------------------------------ 4. scaffold
+    sc = WS / "newrepo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(sc)], check=True, env=GENV)
+    (sc / "README").write_text("x\n")
+    g(sc, "add", ".")
+    g(sc, "commit", "-qm", "init")
+    (ROOT / "examples").symlink_to(TARGET / "examples")
+    (sc / "dirty").write_text("x\n")
+    p = run(str(ROOT / "bin" / "org-watch"), "scaffold", "--repo", str(sc))
+    check("scaffold-refuses-dirty", p.returncode != 0 and "uncommitted" in p.stderr)
+    (sc / "dirty").unlink()
+    p = run(str(ROOT / "bin" / "org-watch"), "scaffold", "--repo", str(sc))
+    yaml_text = (sc / FILE).read_text() if (sc / FILE).exists() else ""
+    ow = load_org_watch()
+    try:
+        pol = ow.h.parse_enablement(ow.yaml.safe_load(yaml_text), ow.h.org_watch_settings())
+    except Exception as exc:  # noqa: BLE001 -- reported as the failure
+        pol = exc
+    check("scaffold-writes-valid-policy", p.returncode == 0
+          and g(sc, "branch", "--show-current") == "agent/enable-autonomy"
+          and list(getattr(pol, "issue_authors", ())) == ["alice"], f"{pol} {p.stderr[-300:]}")
+    check("scaffold-never-commits", g(sc, "rev-list", "--count", "HEAD") == "1"
+          and "commit -S" in p.stderr)
+    poll = sc / ".claude" / "dev-loop" / "poll"
+    cost = TMP / "cost.json"
+    (FAKEBIN / "gh-empty").mkdir()
+    (FAKEBIN / "gh-empty" / "gh").write_text("#!/bin/sh\necho '[]'\n")
+    (FAKEBIN / "gh-empty" / "gh").chmod(0o755)
+    q = subprocess.run([str(poll)], cwd=sc, capture_output=True, text=True, timeout=60,
+                       env={**os.environ, "PATH": f"{FAKEBIN / 'gh-empty'}:{os.environ['PATH']}",
+                            "HARNESS_POLICY": json.dumps(pol.to_dict() if hasattr(pol, "to_dict")
+                                                         else {}),
+                            "HARNESS_COST_FILE": str(cost)})
+    check("example-poll-idles", q.returncode == 0 and "nothing to do" in q.stdout
+          and json.loads(cost.read_text()) == {"cost_usd": 0}, q.stderr[-300:])
+
     p = run(str(ROOT / "bin" / "org-watch"), "uninstall")
     check("uninstall-removes-all", p.returncode == 0 and not agent.exists()
           and not list(AGENTS.glob("local.agent-harness.watch.*.plist"))
