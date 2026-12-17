@@ -26,6 +26,7 @@ import argparse
 import base64
 import fcntl
 import fnmatch
+import hashlib
 import json
 import os
 import shlex
@@ -64,7 +65,8 @@ statuses
   candidate   new since the baseline; the next tick clones it into quarantine
   deferred    a candidate over limits.max_new_repos_per_tick; next tick
   waiting     new but empty (no commits yet)
-  pending     cloned into quarantine; waits for an approver (no worker, not indexed)
+  pending     cloned into quarantine (or trust revoked); waits for an approver: no
+              worker, not in the repos list, not indexed
   blocked     clone failed 3 times, or the folder holds something else; needs a human
   registered  already in config/repos.yaml or registered by org watch
   baseline    existed when org watch was first run for this owner; never onboarded
@@ -78,6 +80,7 @@ examples
   bin/org-watch tick --dry-run              what a tick would clone and register
   bin/org-watch tick                        discover, then clone candidates into quarantine
   bin/org-watch verify --repo NAME          re-check key 1 for one repo now
+  bin/org-watch trust --repo NAME           key 2: review and trust a pending repo (interactive)
   bin/org-watch unblock --repo NAME         clear a blocked repo so the next tick retries it
 """
 
@@ -492,12 +495,13 @@ def cmd_tick(args: argparse.Namespace) -> int:
                         github_id=s.id, action=o.action, ok=not bad, detail=o.detail[:300])
 
     keys = check_pending(settings, state, args.dry_run)
+    trust = check_trusted(settings, state, args.dry_run)
 
     if args.json:
         json.dump({"dry_run": args.dry_run,
                    "onboard": [{"name": o.seen.name, "id": o.seen.id, "action": o.action,
                                 "detail": o.detail} for o in outcomes],
-                   "key1": keys}, sys.stdout, indent=2)
+                   "key1": keys, "trusted": trust}, sys.stdout, indent=2)
         sys.stdout.write("\n")
     bad = any(o.action in ("conflict", "failed", "blocked") for o in outcomes)
     return 1 if failed or bad else 0
@@ -536,6 +540,7 @@ class Key1:
     sha: str = ""
     login: str = ""
     policy: dict[str, Any] | None = None
+    error: bool = False  # the check could not run (API error); not a verdict
 
     def to_dict(self) -> dict[str, Any]:
         return {"ok": self.ok, "reason": self.reason, "sha": self.sha, "login": self.login,
@@ -601,7 +606,7 @@ def check_one(settings: h.OrgWatchSettings, rec: dict[str, Any], dry_run: bool) 
     except GhApiError as exc:
         # Fail closed: an API error never counts as enabled. It replaces an
         # earlier "ok" too: what cannot be checked now is not trusted now.
-        k = Key1(False, f"could not check: {exc}")
+        k = Key1(False, f"could not check: {exc}", error=True)
     prev = rec.get("key1") or {}
     changed = (prev.get("ok"), prev.get("sha"), prev.get("reason")) != (k.ok, k.sha, k.reason)
     (h.ok if k.ok else h.warn)(f"{rec['full_name']}: key 1 {'ok' if k.ok else 'missing'} -- {k.reason}")
@@ -641,6 +646,284 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if args.json:
         sys.stdout.write(json.dumps(k.to_dict(), indent=2) + "\n")
     return 0 if k.ok else 1
+
+
+# --------------------------------------------------------------------------
+# Key 2: a person on this machine trusts the repo's agent config
+# --------------------------------------------------------------------------
+
+# Files that decide what an agent or a build does in the repo. Their git blob
+# ids (and modes) at the default branch's head make the trust fingerprint: any
+# change to any of them revokes trust until an approver looks again. fnmatch
+# `*` also matches `/`, so `*/CLAUDE.md` is any depth and `.claude/*` the tree.
+TRUST_SURFACE = (
+    "CLAUDE.md", "*/CLAUDE.md", "CLAUDE.local.md", "*/CLAUDE.local.md",
+    "AGENTS.md", "*/AGENTS.md",
+    ".claude/*", ".codex/*", ".agent/*", ".mcp.json", ".envrc",
+    ".githooks/*", ".husky/*", ".gitattributes", ".gitmodules",
+    ".devcontainer/*", ".vscode/*",
+    "Makefile", "*/Makefile", "*.mk", "justfile", "Taskfile.yml",
+    "package.json", "*/package.json", "Package.swift", "*/Package.swift", "project.yml",
+    "Cargo.toml", "*/Cargo.toml", "build.rs", "*/build.rs",
+    "pyproject.toml", "setup.py", "Brewfile", "scripts/*",
+)
+
+
+def surface(settings: h.OrgWatchSettings, repo: Path, ref: str) -> tuple[str, list[str]]:
+    """(sha256 fingerprint, matched paths) of the trust surface at ``ref``.
+
+    Read from git objects, not the working tree: what is trusted is the
+    branch, not whatever happens to be on disk.
+    """
+    p = git("ls-tree", "-r", "-z", "--full-tree", ref, cwd=repo, timeout=120)
+    if p.returncode != 0:
+        raise h.HarnessError(f"git ls-tree {ref} failed in {repo}: {_last_line(p)}")
+    extra = {settings.worker_script, settings.enablement_file}
+    script_dir = str(Path(settings.worker_script).parent)
+    lines, paths = [], []
+    for entry in p.stdout.split("\0"):
+        if not entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        mode, _kind, blob = meta.split()
+        if (path in extra or (script_dir not in ("", ".") and path.startswith(script_dir + "/"))
+                or any(fnmatch.fnmatchcase(path, pat) for pat in TRUST_SURFACE)):
+            lines.append(f"{mode} {blob} {path}")
+            paths.append(path)
+    digest = hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()
+    return digest, sorted(paths)
+
+
+def fetch(repo: Path, branch: str) -> str:
+    """Fetch the default branch; return the remote-tracking ref. Touches no working tree."""
+    ref = f"refs/remotes/origin/{branch}"
+    p = git("fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{branch}:{ref}", cwd=repo)
+    if p.returncode != 0:
+        raise GhApiError(f"git fetch {branch} failed: {_last_line(p)}")
+    return ref
+
+
+def review_required(owner: str, name: str, branch: str) -> tuple[bool, str]:
+    """Does merging into ``branch`` need at least one approving review?
+
+    Rulesets (repo or org) are readable with read access; classic branch
+    protection needs admin, so a 403 there is "cannot tell", which refuses.
+    """
+    b = urllib.parse.quote(branch, safe="")
+    plan_note = ""
+    try:
+        for rule in gh_api(f"repos/{owner}/{name}/rules/branches/{b}") or []:
+            params = rule.get("parameters") or {}
+            if rule.get("type") == "pull_request" and int(
+                    params.get("required_approving_review_count") or 0) >= 1:
+                return True, "a ruleset requires a reviewed pull request"
+    except GhApiError as exc:
+        # GitHub Free offers no branch rules on private repos, and says so.
+        if "Upgrade to GitHub Pro" in str(exc):
+            plan_note = (" (GitHub offers no branch rules for this private repo on its "
+                         "current plan: a paid plan, or a public repo, is needed)")
+    except (AttributeError, ValueError):
+        pass
+    try:
+        prot = gh_api(f"repos/{owner}/{name}/branches/{b}/protection/required_pull_request_reviews")
+    except GhApiError as exc:
+        return False, f"cannot read branch protection ({exc})"
+    if isinstance(prot, dict) and int(prot.get("required_approving_review_count") or 0) >= 1:
+        return True, "branch protection requires a reviewed pull request"
+    return False, f"{branch} does not require a reviewed pull request{plan_note}"
+
+
+def load_managed() -> list[dict[str, Any]]:
+    path = h.managed_repos_path()
+    if not path.exists():
+        return []
+    try:
+        data = yaml.safe_load(path.read_text()) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        # Never rewrite a file we could not read: that would drop its entries.
+        raise h.HarnessError(f"cannot read {path}: {exc}. Fix it by hand.") from exc
+    repos = data.get("repos") if isinstance(data, dict) else None
+    if not isinstance(repos, list):
+        raise h.HarnessError(f"{path} has no `repos:` list; fix it by hand")
+    return repos
+
+
+def save_managed(repos: list[dict[str, Any]]) -> None:
+    header = ("# Written by bin/org-watch: trusted repos only. Machine-owned: do not edit.\n"
+              "# To take a repo over by hand, add it to config/repos.yaml; that entry wins.\n")
+    write_atomic(h.managed_repos_path(),
+                 header + yaml.safe_dump({"repos": repos}, sort_keys=False, width=100))
+
+
+def post_register(settings: h.OrgWatchSettings, name: str) -> None:
+    """Follow-ups for a newly trusted repo (e.g. indexing). Loud on failure; trust stands."""
+    for template in settings.post_register:
+        argv = shlex.split(template.replace("{name}", name))
+        try:
+            p = subprocess.run(argv, cwd=str(h.harness_root()), capture_output=True,
+                               text=True, timeout=900)
+            ok, why = p.returncode == 0, (_last_line(p) if p.returncode else "")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            ok, why = False, str(exc)
+        if not ok:
+            h.warn(f"post_register `{template}` failed for {name}: {why}")
+        h.log_usage(tool="org-watch", event="post-register", repo=name, ok=ok,
+                    command=template, detail=why[:300])
+
+
+def find_repo(state: dict[str, Any], name: str) -> tuple[str, dict[str, Any]]:
+    for gid, rec in state["repos"].items():
+        if str(rec.get("name", "")).lower() == name.lower():
+            return gid, rec
+    raise h.HarnessError(f"org watch has no repo named {name!r}")
+
+
+def cmd_trust(args: argparse.Namespace) -> int:
+    """Key 2. Interactive on purpose: an agent driving a shell has no terminal,
+    so it cannot approve a repo, whatever it is told to do."""
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        raise h.HarnessError("trust needs a person at a terminal; it never runs unattended")
+    settings = h.org_watch_settings()
+    if not settings.enabled:
+        raise h.HarnessError("org watch is off (org_watch.enabled is not true)")
+    state = load_state()
+    gid, rec = find_repo(state, args.repo)
+    if rec.get("state") != "pending-approval":
+        raise h.HarnessError(f"{rec['full_name']} is {rec.get('state')}, not pending-approval")
+    owner, name, branch = rec["owner"], rec["name"], str(rec.get("branch") or "")
+    if not branch:
+        raise h.HarnessError(f"{rec['full_name']}: default branch unknown; run a tick first")
+
+    try:
+        me = str((gh_api("user") or {}).get("login") or "")
+    except GhApiError as exc:
+        raise h.HarnessError(f"cannot tell who is logged in to gh: {exc}") from exc
+    if not settings.is_approver(me):
+        raise h.HarnessError(f"gh is logged in as {me or 'nobody'}, who is not an approver")
+
+    k1, changed = check_one(settings, rec, dry_run=False)
+    if changed:
+        save_state(state)
+    if not k1.ok:
+        raise h.HarnessError(f"key 1 is missing: {k1.reason}")
+    ok, why = review_required(owner, name, branch)
+    if not ok:
+        raise h.HarnessError(f"refused: {why}. Require a reviewed pull request on {branch} first.")
+
+    src = Path(rec["path"])
+    try:
+        ref = fetch(src, branch)
+    except GhApiError as exc:
+        raise h.HarnessError(str(exc)) from exc
+    head = git("rev-parse", ref, cwd=src).stdout.strip()
+    if git("merge-base", "--is-ancestor", k1.sha, ref, cwd=src).returncode != 0:
+        raise h.HarnessError(f"the enablement commit {k1.sha[:8]} is not on {branch}")
+    digest, paths = surface(settings, src, ref)
+
+    h.step(f"Trust {rec['full_name']} at {branch} {head[:8]}")
+    h.info(f"  key 1      {k1.reason}")
+    h.info(f"  review     {why}")
+    h.info(f"  policy     issues by {', '.join(k1.policy['issue_authors'])} "
+           f"labelled {k1.policy['label']!r}; up to ${k1.policy['daily_usd']:g} and "
+           f"{k1.policy['daily_runs']} runs a day")
+    h.info(f"  surface    {len(paths)} file(s), fingerprint {digest[:12]}. Read them before "
+           "you trust them:")
+    for path in paths:
+        h.info(f"               {path}")
+    h.info(f"  checkout   {src}")
+    sys.stderr.write(f"\nType the repo name ({name}) to trust it, anything else to stop: ")
+    sys.stderr.flush()
+    if input().strip() != name:
+        h.warn("not trusted; nothing changed")
+        return 1
+
+    workspace = h.load_config().workspace_root
+    dest = workspace / name
+    if src.resolve() != dest.resolve():
+        if dest.exists() or dest.is_symlink():
+            raise h.HarnessError(f"{dest} already exists; move it away, then trust again")
+        workspace.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dest))
+    managed = [m for m in load_managed() if str(m.get("github_id")) != gid]
+    managed.append({"name": name, "remote": rec["remote"], "branch": branch, "github_id": gid,
+                    "owner": owner, "trusted_at": now()})
+    save_managed(managed)
+    rec.update(state="trusted", since=now(), path=str(dest), revoked=None,
+               key2={"fingerprint": digest, "commit": head, "files": len(paths),
+                     "by": me, "at": now()})
+    rec.pop("suspended", None)
+    save_state(state)
+    h.log_usage(tool="org-watch", event="trust", repo=name, owner=owner, ok=True, by=me,
+                commit=head, fingerprint=digest)
+    h.ok(f"{rec['full_name']} trusted by {me}; now at {dest}")
+    post_register(settings, name)
+    return 0
+
+
+def revoke(rec: dict[str, Any], gid: str, why: str) -> None:
+    """Back to pending-approval. The checkout stays where it is, but it leaves the
+    repos list, so sync stops pulling into it and the index stops reading it."""
+    managed = load_managed()
+    kept = [m for m in managed if str(m.get("github_id")) != gid]
+    if kept != managed:
+        save_managed(kept)
+    rec.update(state="pending-approval", since=now(), revoked={"why": why, "at": now()})
+    rec.pop("key2", None)
+    rec.pop("suspended", None)
+    h.warn(f"{rec['full_name']}: TRUST REVOKED -- {why}. An approver must run "
+           f"`bin/org-watch trust --repo {rec['name']}` again.")
+    h.log_usage(tool="org-watch", event="revoke", repo=rec["name"], owner=rec["owner"],
+                ok=False, detail=why[:300])
+
+
+def check_trusted(settings: h.OrgWatchSettings, state: dict[str, Any],
+                  dry_run: bool) -> dict[str, Any]:
+    """Each tick: both keys still hold for every trusted repo, or trust is revoked.
+
+    A definite change (key 1 gone, fingerprint moved) revokes. A check that
+    cannot run (API or network error) suspends instead: no worker may run
+    while suspended, and the next good check lifts it without a human.
+    """
+    trusted = [(g, r) for g, r in state["repos"].items() if r.get("state") == "trusted"]
+    if not trusted:
+        return {}
+    h.step(f"Re-checking {len(trusted)} trusted repo(s)")
+    out: dict[str, Any] = {}
+    for gid, rec in trusted:
+        before = json.dumps(rec, sort_keys=True)
+        k1, _ = check_one(settings, rec, dry_run)
+        verdict, why = "ok", ""
+        if k1.error:
+            verdict, why = "suspended", k1.reason
+        elif not k1.ok:
+            verdict, why = "revoked", f"key 1: {k1.reason}"
+        else:
+            try:
+                ref = fetch(Path(rec["path"]), rec["branch"])
+                digest, _paths = surface(settings, Path(rec["path"]), ref)
+                if digest != rec["key2"]["fingerprint"]:
+                    verdict, why = "revoked", "the trust surface changed (agent config or build files)"
+            except (GhApiError, h.HarnessError) as exc:
+                verdict, why = "suspended", f"could not check: {exc}"
+        out[rec["name"]] = {"verdict": verdict, "why": why}
+        if verdict == "ok":
+            (h.ok)(f"{rec['full_name']}: both keys hold")
+        else:
+            h.warn(f"{rec['full_name']}: {verdict} -- {why}")
+        if dry_run:
+            continue
+        if verdict == "revoked":
+            revoke(rec, gid, why)
+        elif verdict == "suspended":
+            if (rec.get("suspended") or {}).get("why") != why:
+                rec["suspended"] = {"why": why, "at": now()}
+                h.log_usage(tool="org-watch", event="suspend", repo=rec["name"], ok=False,
+                            detail=why[:300])
+        elif rec.pop("suspended", None) is not None:
+            h.log_usage(tool="org-watch", event="resume", repo=rec["name"], ok=True)
+        if json.dumps(rec, sort_keys=True) != before:
+            save_state(state)
+    return out
 
 
 def cmd_unblock(args: argparse.Namespace) -> int:
@@ -694,6 +977,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     v.add_argument("--repo", required=True, metavar="NAME")
     v.add_argument("--json", action="store_true", help="write the result as JSON on stdout")
     v.set_defaults(func=cmd_verify)
+    tr = sub.add_parser("trust", help="key 2: a person at this terminal trusts a pending repo")
+    tr.add_argument("--repo", required=True, metavar="NAME")
+    tr.set_defaults(func=cmd_trust)
     u = sub.add_parser("unblock", help="clear a blocked repo so the next tick retries it")
     u.add_argument("--repo", required=True, metavar="NAME")
     u.set_defaults(func=cmd_unblock)
