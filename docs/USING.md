@@ -19,11 +19,14 @@ them by name.
 **2. Your session — the working directory decides your tools.** Claude Code
 resolves skills, commands and `.mcp.json` from the directory you open, and never
 from subdirectories. This is not configurable, and it is the single thing most
-likely to leave you wondering where a command went.
+likely to leave you wondering where a command went. The `agent-harness` plugin
+is the exception: its commands load in every folder, but `fix-issue`,
+`review-pr` and `delegate` need the MCP tools, so they stop and say so outside
+the workspace root.
 
 | Open Claude Code at | Slash commands | Offload / delegate MCP tools |
 |---|---|---|
-| the workspace root | `/fix-issue`, `/review-pr`, `/delegate`, `/harness-init` | yes |
+| the workspace root | the `agent-harness` plugin's: `/agent-harness:fix-issue`, `review-pr`, `delegate`, `harness-init`, `watch-repo` | yes |
 | `acme-api/` | that repo's own skills, and only those | yes — it has its own `.mcp.json` |
 | `acme-web/` | its own skills, which may share names with the other repo's and still differ | **no** — none there yet |
 
@@ -197,13 +200,13 @@ A decision list, not a feature tour.
 
 | You want to | Do this |
 |---|---|
-| Fix something that touches more than one repo | Workspace root → `/fix-issue <n>`. It searches for blast radius, compresses logs, states a per-repo plan, opens a PR per repo. |
+| Fix something that touches more than one repo | Workspace root → `/agent-harness:fix-issue <n>`. It searches for blast radius, compresses logs, states a per-repo plan, opens a PR per repo. |
 | Drive one repo's issue → PR pipeline, merge a round, cut a release | That repo's root → whichever of its own skills covers it. The harness deliberately knows nothing about those; a skill that merges should take its scope from a human who is present. |
 | Read something large before spending frontier tokens on it | `compress_context` (MCP), or `bin/local summarize <file>` from a shell. |
 | Ask "where is this handled?" across repos | `workspace_search` (MCP), or `bin/local search <query>`. Needs a fresh index. |
 | Write a commit message, PR body, or changelog | `draft` (MCP), or `bin/local draft commit`. Better: install the git hook once per repo and never think about it again — `ln -sf <harness>/claude/hooks/commit-msg-local.sh .git/hooks/prepare-commit-msg`. It prefills from the staged diff and can never fail a commit. |
-| Get a first pass over a PR without reading it yourself | Workspace root → `/review-pr <n>`. `local-big` reads; you read the findings. |
-| Work two repos at once, or get a second frontier opinion | Workspace root → `/delegate <repo> <task>`. Runs on Codex or Claude Code (`adapter:`; default from `config/harness.yaml` `delegate:`). **Metered** on that CLI's subscription, journaled as `route=frontier` with adapter, model alias and cost. A trivial delegated review measured ~36k input tokens. |
+| Get a first pass over a PR without reading it yourself | Workspace root → `/agent-harness:review-pr <n>`. `local-big` reads; you read the findings. |
+| Work two repos at once, or get a second frontier opinion | Workspace root → `/agent-harness:delegate <repo> <task>`. Runs on Codex or Claude Code (`adapter:`; default from `config/harness.yaml` `delegate:`). **Metered** on that CLI's subscription, journaled as `route=frontier` with adapter, model alias and cost. A trivial delegated review measured ~36k input tokens. |
 
 **One honest note.** In the journal's whole life, `compress_context` and `draft`
 have **zero MCP invocations** — the work went through `bin/local summarize` and

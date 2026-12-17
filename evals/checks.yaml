@@ -139,3 +139,12 @@ checks:
       edits org_watch.repos, writes a repo gh cannot see, accepts a URL for
       owner/name, or lets config/answers.yaml fall out of step unannounced.
     timeout: 300
+
+  - id: plugin-layout
+    run: uv run --quiet --with pyyaml python -I "$HARNESS_ROOT/evals/checks/plugin_layout.py"
+    trap: >
+      The plugin's marketplace points at a missing folder or a different name;
+      a skill can run without a person starting it, or looks for bin/ in the
+      session's folder; a command is copied back into claude/commands; or
+      bin/init leaves a dead link to a moved command, or removes the user's own.
+    timeout: 120

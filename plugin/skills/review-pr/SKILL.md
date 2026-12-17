@@ -1,6 +1,7 @@
 ---
 description: First-pass pull request review — local-big does the reading, you deliver a short list of findings a human or frontier model can act on in a minute.
 argument-hint: [PR number or URL; omit to use the current branch's PR]
+disable-model-invocation: true
 ---
 
 Review a pull request. You are orchestrating a first pass, not performing one
@@ -8,6 +9,13 @@ yourself: local-big reads the bulk, and the expensive reader — a human, or you
 on your own budget — sees only the distilled findings. Paying frontier tokens to
 read a 2,000-line diff line by line is exactly the cost this command exists to
 avoid.
+
+The local tools (`compress_context`, `workspace_search`, `draft`) and `delegate`
+come from the harness MCP servers. The workspace's `.mcp.json` starts them, so
+they exist only in a session opened at the workspace root (`workspace_root` in
+the harness's `config/harness.yaml`). If they are not in this session, stop and
+say so: tell the user to open Claude Code at the workspace root. Do not do the
+work without them.
 
 1. Identify the PR. If an argument is given, treat it as a PR number or URL.
    Otherwise resolve the current branch's PR:

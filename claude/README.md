@@ -1,24 +1,14 @@
 # Claude Code integration
 
-Everything Claude Code needs to use the harness: three slash commands, two
-hooks, and the two config templates `bin/init` renders into a workspace.
+Hooks and the two config templates `bin/init` renders into a workspace.
 
-## Commands (`commands/`)
+## Commands: now the plugin
 
-`bin/init` symlinks these into `<workspace_root>/.claude/commands/`, where the
-filename becomes the command name. They are symlinks, so editing one here
-changes it in every workspace wired to this checkout.
-
-| Command | What it does |
-|---|---|
-| `/fix-issue <issue>` | Fix a GitHub issue across every repo in the workspace. Searches all siblings before editing, compresses long input first, keeps cross-repo contracts symmetric, and ends with one PR per repo. |
-| `/review-pr [pr]` | First-pass PR review. local-big reads the diff and CI output, local-embed checks that nothing consuming a changed contract was missed, and you get findings grouped Blocking / Should fix / Nit with `file:line` citations. Defaults to the current branch's PR. |
-| `/harness-init [path]` | Agentic setup. Asks the same six questions as `bin/init`, runs it non-interactively, then scans the repos and drafts `config/workspace-context.md` for approval instead of asking a human to write an ecosystem map from a blank page. |
-| `/delegate <repo> <task>` | Hand a scoped task to a frontier Codex session in one configured repo via the delegate MCP server. Metered spend on the user's OpenAI subscription, always journaled; the command file spells out when delegation earns its cost. |
-
-All three name only the aliases `local-big`, `local-fast`, and `local-embed`,
-and reach the models through the MCP tools `compress_context`,
-`workspace_search`, and `draft`.
+The slash commands moved to the `agent-harness` plugin, in `../plugin/skills/`.
+Plugin commands load in every folder, not only the workspace root. Install the
+plugin once per machine (see the README, Commands). `bin/init` no longer links
+commands into `<workspace_root>/.claude/commands/`, and removes the links an
+older run made there.
 
 ## Hooks (`hooks/`)
 
@@ -58,8 +48,8 @@ absolute path of this checkout.
 | `mcp.json.template` | `<workspace_root>/.mcp.json` | Registers the `offload` MCP server (`compress_context`, `workspace_search`, `draft`) as a stdio server launched with `uv run --script`. |
 | `settings.template.json` | `<workspace_root>/.claude/settings.json` | Wires `post-edit-lint.sh` as the `PostToolUse` hook and exports `HARNESS_ROOT`. Nothing else — no permission allowlists you did not ask for. |
 
-Unlike the commands these are rendered copies, not symlinks, because the
-absolute harness path has to be baked in. Change a template and re-run
+These are rendered copies, not symlinks, because the absolute harness path
+has to be baked in. Change a template and re-run
 `bin/init --force` to pick it up (it moves the old file aside as `.bak` first).
 If the workspace already has a hand-written `.mcp.json` or
 `.claude/settings.json`, `bin/init` skips it with a warning rather than

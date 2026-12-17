@@ -55,13 +55,13 @@ The wizard then symlinks `config/workspace-context.md` to `~/workspace/acme/CLAU
 └── acme-web/
 ```
 
-The workspace-context file is the one the wizard cannot fully write for you. `/harness-init`
+The workspace-context file is the one the wizard cannot fully write for you. `/agent-harness:harness-init`
 drafts it by scanning the actual repos — languages, build commands, shared schemas — and you
 edit the draft. Writing an ecosystem map from a blank page is the step everyone skips.
 
 ---
 
-## 3. One `/fix-issue` run
+## 3. One `/agent-harness:fix-issue` run
 
 **acme-api#412** — *Orders API should expose fulfillment ETA*
 
@@ -74,7 +74,7 @@ Run from the workspace root:
 
 ```
 $ claude
-> /fix-issue 412
+> /agent-harness:fix-issue 412
 ```
 
 ### Step 1 — blast radius (`workspace_search`, `local-embed`, local, free)
@@ -173,7 +173,7 @@ pieces of prose from scratch.
 ### Step 5 — retro (skipped)
 
 The run was clean: no wrong assumptions, no undocumented conventions, no human
-corrections. `/fix-issue` step 7 says to skip the context update when the run is clean, so
+corrections. `/agent-harness:fix-issue` step 7 says to skip the context update when the run is clean, so
 nothing is proposed. Every line added to a context file is a token tax on every future
 session; a clean run has nothing to teach.
 
