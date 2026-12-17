@@ -1,0 +1,14 @@
+{
+  "name": "agent-harness-local",
+  "owner": {
+    "name": "agent-harness"
+  },
+  "description": "The agent-harness plugin, served from this checkout.",
+  "plugins": [
+    {
+      "name": "agent-harness",
+      "source": "./plugin",
+      "description": "Harness commands that work from any session, not only the workspace root."
+    }
+  ]
+}

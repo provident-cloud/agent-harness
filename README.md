@@ -354,7 +354,7 @@ proxy state.
 | `bin/litellm-agent` | Install the proxy as a LaunchAgent so it survives reboots and crashes: `install`, `uninstall`, `start`, `stop`, `restart`, `status`. Once installed it **owns** the proxy — `setup.sh --stop` becomes a no-op, so use `restart` here to pick up an edited profile. |
 | `bin/litellm-serve` | Foreground proxy for launchd; takes no arguments and is not meant to be run by hand. `bin/litellm-agent` invokes it. |
 | `bin/issue-watch` | Run a repo's own poll script on an interval, unattended: `install --repo <path>`, `status`, `list`, `logs`, `run`, `start`/`stop`/`restart`, `uninstall`. Refuses to install a job whose environment would fail every tick. See [`docs/USING.md`](docs/USING.md). |
-| `bin/org-watch` | Watch GitHub owners for **new** repos and onboard each one only after two keys: an approver's signed enablement commit, then `trust` at a terminal. `discover`, `tick`, `trust`, `revoke`, `status`, `off`/`on`, `install`/`uninstall`, `scaffold`. Off unless `org_watch.enabled`. See [`docs/ORG-WATCH.md`](docs/ORG-WATCH.md). |
+| `bin/org-watch` | Watch GitHub owners for **new** repos and onboard each one only after two keys: an approver's signed enablement commit, then `trust` at a terminal. `discover`, `tick`, `trust`, `revoke`, `status`, `off`/`on`, `install`/`uninstall`, `scaffold`, `watch add\|remove\|list`. Off unless `org_watch.enabled`. See [`docs/ORG-WATCH.md`](docs/ORG-WATCH.md). |
 | `bin/watch-tick` | The gate in front of every run org watch starts: STOP, trust, budget, slots, a scrubbed environment. Run by launchd, not by hand. |
 
 Every script takes `--help`, and the help text is the reference.
@@ -365,6 +365,21 @@ Every script takes `--help`, and the help text is the reference.
 | `/fix-issue <issue>` | Fix an issue across every repo in the workspace: search for blast radius, compress logs, state the cross-repo plan, implement, test, per-repo PRs. |
 | `/review-pr <pr>` | `local-big` does the first pass (style, obvious bugs, missing tests); you and the frontier model read only the distilled findings. |
 | `/delegate <repo> <task>` | Hand a scoped task to a frontier Codex session in one repo — parallel multi-repo work, second opinions, overflow. Metered and journaled. |
+
+The commands above exist only in sessions opened at the workspace root. The
+`agent-harness` plugin adds commands that work from any folder:
+
+| Plugin command | What it does |
+|---|---|
+| `/agent-harness:watch-repo <owner/name>` | Opt one repo in to org watch: add it to `org_watch.repos`, draft its enablement file and poll script for the repo's own branch and gate, check commit signing, list what a person must do next. It never commits the enablement file and never runs `trust`. |
+
+Install it once per machine, from this checkout. A plugin from a local folder
+loads in place, so a `git pull` here updates it:
+
+```sh
+claude plugin marketplace add <path-to-this-checkout>
+claude plugin install agent-harness@agent-harness-local
+```
 
 | MCP tool | Alias | Job |
 |---|---|---|

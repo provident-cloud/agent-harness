@@ -17,6 +17,12 @@ fixes for common failures. Exact flags: `bin/org-watch --help`.
 Use `owners` for an org you run. Use `repos` for an org you work in but do not
 run: org watch then reads only the repos you name. You can use both.
 
+Change the `repos` list with `bin/org-watch watch add|remove|list owner/name`.
+It checks that gh can see the repo first, and edits `config/harness.yaml` and
+`config/answers.yaml` without losing their comments. From any Claude Code
+session, `/agent-harness:watch-repo owner/name` does that and also drafts the
+repo's files (see the README for the plugin install).
+
 ## The parts
 
 Org watch is a few small jobs on one Mac, started by launchd. No part stays in
