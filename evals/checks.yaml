@@ -96,3 +96,12 @@ checks:
       signed commit, a later change by an outsider, a file that raises a cap
       or adds an approver, or a GitHub API error read as success.
     timeout: 300
+
+  - id: org-watch-trust
+    run: python3 -I "$HARNESS_ROOT/evals/checks/org_watch_trust.py"
+    trap: >
+      A repo is trusted without a person at a terminal, by a non-approver,
+      without key 1 or a required review; or a trusted repo keeps its trust
+      after its agent config changes or key 1 is lost; or a passing API
+      outage revokes trust that only needed re-checking.
+    timeout: 600
