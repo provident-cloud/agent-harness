@@ -46,7 +46,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEMPLATE="$ROOT/launchd/local.agent-harness.watch.plist.template"
 LABEL_PREFIX="local.agent-harness.watch"
-AGENTS_DIR="$HOME/Library/LaunchAgents"
+AGENTS_DIR="${HARNESS_LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
+# Overridable so the self-checks drive a fake; never set either in real use.
+launchctl() { command "${HARNESS_LAUNCHCTL:-launchctl}" "$@"; }
 DOMAIN="gui/$(id -u)"
 
 C_OK=$'\033[32m'; C_WARN=$'\033[33m'; C_ERR=$'\033[31m'; C_DIM=$'\033[2m'; C_OFF=$'\033[0m'
@@ -60,6 +62,8 @@ usage() {
 usage: bin/issue-watch <command> [options]
 
   install --repo <path> [--script .claude/dev-loop/poll] [--interval 1800]
+          [--managed-by org-watch]   run the script through bin/watch-tick (org watch's
+                                     gates: STOP, trust, budget, slots, scrubbed env)
   uninstall (--repo <path> | --name <watch>)
   start|stop|restart --name <watch>
   status [--name <watch>]     launchd state, last exit, recent ticks, staleness
@@ -165,17 +169,19 @@ probe_env() {
 }
 
 cmd_install() {
-  local repo="" script=".claude/dev-loop/poll" interval=1800 name=""
+  local repo="" script=".claude/dev-loop/poll" interval=1800 name="" managed=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --repo) repo="$2"; shift 2 ;;
       --script) script="$2"; shift 2 ;;
       --interval) interval="$2"; shift 2 ;;
       --name) name="$2"; shift 2 ;;
+      --managed-by) managed="$2"; shift 2 ;;
       *) die "unknown option: $1" ;;
     esac
   done
   [ -n "$repo" ] || die "--repo is required"
+  case "$managed" in ''|org-watch) ;; *) die "--managed-by takes only: org-watch" ;; esac
   repo="$(cd "$repo" 2>/dev/null && pwd)" || die "no such directory: $repo"
   [ -n "$name" ] || name="$(basename "$repo")"
   [ -x "$repo/$script" ] || die "not executable: $repo/$script
@@ -218,7 +224,13 @@ except Exception: print("ERR:unparseable output")' 2>/dev/null || echo "ERR:prob
     wait_unloaded "$name" || die "could not unload $(label_for "$name")"
   fi
 
-  sed -e "s|__WATCH_NAME__|$name|g" \
+  # A managed watch runs the poll script THROUGH bin/watch-tick, never directly:
+  # that is where STOP, trust, budget and slots are checked on every tick.
+  local program="<string>$repo/$script</string>"
+  [ "$managed" = org-watch ] && \
+    program="<string>$ROOT/bin/watch-tick</string><string>$repo</string><string>$script</string>"
+  sed -e "s|__PROGRAM_ARGS__|$program|g" \
+      -e "s|__WATCH_NAME__|$name|g" \
       -e "s|__REPO_ROOT__|$repo|g" \
       -e "s|__POLL_SCRIPT__|$script|g" \
       -e "s|__PATH__|$path_value|g" \

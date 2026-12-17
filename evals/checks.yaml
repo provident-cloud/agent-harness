@@ -122,3 +122,12 @@ checks:
       process that merely reused a recorded pid; a stop does not survive a
       reboot; a hand-made watch is touched; or status hides a run or spend.
     timeout: 300
+
+  - id: org-watch-activate
+    run: uv run --quiet --with pyyaml python -I "$HARNESS_ROOT/evals/checks/org_watch_activate.py"
+    trap: >
+      A managed watch runs the poll script directly instead of through
+      watch-tick; a watch exists for an untrusted repo or past
+      max_managed_watches; a trusted repo is re-onboarded; or the org-watch
+      LaunchAgent is invalid, keeps itself alive, or lacks USER.
+    timeout: 600

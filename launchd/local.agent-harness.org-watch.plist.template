@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Org watch LaunchAgent: run `bin/org-watch tick` on an interval. Installed by
+  `bin/org-watch install`, which substitutes every __PLACEHOLDER__. Do not copy
+  this by hand.
+
+  A tick discovers new repos, clones them into quarantine, re-checks both keys
+  for every repo, and keeps the managed watches in step with trust. It never
+  starts a worker itself: each trusted repo's own watch runs bin/watch-tick.
+
+  The same traps as the watch template apply (see bin/issue-watch): USER must be
+  set, PATH is generated from real binaries (never a session shim under
+  $TMPDIR), KeepAlive stays absent (a periodic job's correct state is "exited"),
+  and ProcessType stays Standard.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.agent-harness.org-watch</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__HARNESS_ROOT__/bin/org-watch</string>
+    <string>tick</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>__HARNESS_ROOT__</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>__PATH__</string>
+    <key>USER</key>
+    <string>__USER__</string>
+    <key>HOME</key>
+    <string>__HOME__</string>
+    <key>TMPDIR</key>
+    <string>__TMPDIR__</string>
+    <key>LANG</key>
+    <string>en_US.UTF-8</string>
+  </dict>
+
+  <key>StandardOutPath</key>
+  <string>__HARNESS_ROOT__/var/org-watch/launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HARNESS_ROOT__/var/org-watch/launchd.log</string>
+
+  <key>StartInterval</key>
+  <integer>__INTERVAL__</integer>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>ThrottleInterval</key>
+  <integer>300</integer>
+</dict>
+</plist>

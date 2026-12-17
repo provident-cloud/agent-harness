@@ -38,7 +38,9 @@
 
   <key>ProgramArguments</key>
   <array>
-    <string>__REPO_ROOT__/__POLL_SCRIPT__</string>
+    <!-- __REPO_ROOT__/__POLL_SCRIPT__, or for a watch org watch manages,
+         bin/watch-tick with the repo and script as arguments. -->
+    __PROGRAM_ARGS__
   </array>
 
   <key>WorkingDirectory</key>
