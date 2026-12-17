@@ -759,6 +759,10 @@ class OrgWatchSettings:
     worker_timeout: int = 3600
     post_register: tuple[str, ...] = ()
     limits: OrgWatchLimits = field(default_factory=OrgWatchLimits)
+    # The worker's GitHub App (`bin/org-watch app setup`). Not secrets: the
+    # private key is in the macOS keychain, never in config/. 0 means not set.
+    app_id: int = 0
+    app_installation_id: int = 0
 
     def is_approver(self, login: str) -> bool:
         return login.lower() in {a.lower() for a in self.approvers}
@@ -767,7 +771,7 @@ class OrgWatchSettings:
 _ORG_WATCH_KEYS = {"enabled", "owners", "repos", "approvers", "credential", "remote_template", "interval",
                    "allow", "deny", "skip_archived", "skip_forks", "enablement_file", "worker",
                    "quarantine_dir", "allow_unprotected_branches",
-                   "post_register", "limits"}
+                   "post_register", "limits", "app"}
 
 
 def _ow_fail(key: str, msg: str) -> HarnessError:
@@ -881,6 +885,15 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
            for k in ("daily_usd_per_repo", "daily_usd_global")},
     )
 
+    app = section.get("app") or {}
+    if not isinstance(app, dict):
+        raise _ow_fail("app", "must be a mapping")
+    unknown = sorted(set(app) - {"id", "installation_id"})
+    if unknown:
+        raise _ow_fail("app", f"has unknown key(s): {', '.join(unknown)}")
+    app_ids = {k: _ow_int(app, k, 0, 1, f"app.{k}") if k in app else 0
+               for k in ("id", "installation_id")}
+
     return OrgWatchSettings(
         enabled=enabled,
         owners=owners,
@@ -903,6 +916,8 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
         worker_timeout=_ow_int(worker, "timeout", 3600, 60, "worker.timeout"),
         post_register=_ow_strs(section, "post_register", ()),
         limits=lim,
+        app_id=app_ids["id"],
+        app_installation_id=app_ids["installation_id"],
     )
 
 

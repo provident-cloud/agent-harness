@@ -356,7 +356,7 @@ proxy state.
 | `bin/litellm-agent` | Install the proxy as a LaunchAgent so it survives reboots and crashes: `install`, `uninstall`, `start`, `stop`, `restart`, `status`. Once installed it **owns** the proxy — `setup.sh --stop` becomes a no-op, so use `restart` here to pick up an edited profile. |
 | `bin/litellm-serve` | Foreground proxy for launchd; takes no arguments and is not meant to be run by hand. `bin/litellm-agent` invokes it. |
 | `bin/issue-watch` | Run a repo's own poll script on an interval, unattended: `install --repo <path>`, `status`, `list`, `logs`, `run`, `start`/`stop`/`restart`, `uninstall`. Refuses to install a job whose environment would fail every tick. See [`docs/USING.md`](docs/USING.md). |
-| `bin/org-watch` | Watch GitHub owners for **new** repos and onboard each one only after two keys: an approver's signed enablement commit, then `trust` at a terminal. `discover`, `tick`, `trust`, `revoke`, `status`, `off`/`on`, `install`/`uninstall`, `scaffold`, `watch add\|remove\|list`. Off unless `org_watch.enabled`. See [`docs/ORG-WATCH.md`](docs/ORG-WATCH.md). |
+| `bin/org-watch` | Watch GitHub owners for **new** repos and onboard each one only after two keys: an approver's signed enablement commit, then `trust` at a terminal. `discover`, `tick`, `trust`, `revoke`, `status`, `off`/`on`, `install`/`uninstall`, `scaffold`, `watch add\|remove\|list`, `app setup\|check`. Off unless `org_watch.enabled`. See [`docs/ORG-WATCH.md`](docs/ORG-WATCH.md). |
 | `bin/watch-tick` | The gate in front of every run org watch starts: STOP, trust, budget, slots, a scrubbed environment. Run by launchd, not by hand. |
 
 Every script takes `--help`, and the help text is the reference.
