@@ -1,5 +1,7 @@
 # agent-harness
 
+![agent-harness demo: init, search, summarize, draft, usage report](demo/demo.gif)
+
 A hardware-aware harness for multi-repo agentic development. It offloads high-volume,
 low-judgment work — summarizing test output, searching across repos, drafting commit
 messages — to local and open-source models, so your frontier sessions spend their tokens
@@ -392,6 +394,32 @@ Three tools. Adding a fourth needs a reason stronger than "it seemed useful."
 |---|---|---|
 | `commit-msg-local.sh` | you, per repo: `ln -sf .../commit-msg-local.sh .git/hooks/prepare-commit-msg` | Prefills the commit message from the staged diff using `local-fast`, so commit messages never cost frontier tokens. It is a prefill — your editor still opens. It can never fail a commit. |
 | `post-edit-lint.sh` | `bin/init`, via `claude/settings.template.json` (`PostToolUse` on `Edit`/`Write`) | Runs the repo's lint/typecheck after an agent edits a file. Deterministic, no model, free. |
+
+## Videos
+
+- [`demo/demo.mp4`](demo/demo.mp4) — for engineers, about 2 minutes. Real
+  commands and their real output: `bin/init`, `bin/local models`, `index`,
+  `search`, `summarize`, `draft commit`, then `bin/usage-report`.
+- [`video/out/explainer.mp4`](video/out/explainer.mp4) — for non-technical
+  viewers, 79 seconds. The problem, what the harness does, and the result. On-screen
+  captions, no voice.
+
+**The demo runs in a sandbox.** `demo/setup.sh` sets `HARNESS_ROOT` and `HOME`
+under `/tmp/agent-harness-demo` and starts `demo/stub_proxy.py`, a stub for the
+LiteLLM proxy on port 4999. No model runs, no key is used, and your `config/`,
+`var/`, `~/.claude` and `~/.codex` are not read or changed. The model replies are
+canned text written for the fictional fixtures in `demo/fixtures/`.
+
+Render them again:
+
+```sh
+brew install vhs            # also installs ttyd and ffmpeg
+make demo-video             # demo/demo.gif + demo/demo.mp4, from demo/demo.tape
+
+cd video && npm install
+npm run render              # video/out/explainer.mp4, 1920x1080, 30 fps
+npm run studio              # preview and edit the scenes in a browser
+```
 
 ## License
 
