@@ -1,0 +1,28 @@
+openapi: 3.1.0
+info:
+  title: Acme API
+  version: 1.4.0
+paths:
+  /orders/{id}:
+    get:
+      summary: Get one order
+      responses:
+        "200":
+          description: The order response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+components:
+  schemas:
+    Order:
+      type: object
+      required: [id, status, total_cents]
+      properties:
+        id: {type: string}
+        status: {type: string, enum: [pending, packed, shipped]}
+        total_cents: {type: integer}
+        fulfillment_eta:
+          type: string
+          format: date-time
+          description: Estimated fulfillment time. Optional.

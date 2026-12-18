@@ -1,0 +1,17 @@
+                 frontier agent (Claude Code / Codex)
+                 plans, debugs, implements: judgment
+                 |                                   |
+        offload MCP (free)                   delegate MCP (metered)
+  compress_context  workspace_search  draft    one scoped task -> 2nd CLI
+                 |                             in its own git worktree
+                 v                                   |
+        LiteLLM proxy :4000  (24h disk cache)        v
+     local-big   local-fast   local-embed      delegate/<task-id> branch
+         |                         |                 |
+     Ollama (tier from RAM)   hosted OSS (fallback)  |
+                 |                                   |
+                 +-------> var/usage.jsonl <---------+
+                           one row per call
+                                  |
+                          bin/usage-report
+             tokens per rung, fallbacks, cache hits

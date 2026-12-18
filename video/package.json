@@ -1,0 +1,21 @@
+{
+  "name": "agent-harness-explainer",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Non-technical explainer video for agent-harness (Remotion).",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "render": "remotion render src/index.ts Explainer out/explainer.mp4 --codec h264",
+    "still": "remotion still src/index.ts Explainer out/still.png"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.550",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "remotion": "4.0.550"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.4",
+    "typescript": "7.1.2"
+  }
+}
