@@ -6,8 +6,9 @@
 2. run       exit code passed through; runs.jsonl row with cost; env has no
              tokens or API keys; policy and HARNESS_UNATTENDED are set; the gh
              shim refuses a merge.
-3. budget    daily runs, repo dollars, global dollars; a run with no reported
-             cost spends the day; an unreadable run log refuses.
+3. budget    daily runs, repo dollars, global dollars; idle runs (exit 0, cost
+             0) do not count against daily runs; a run with no reported cost
+             spends the day; an unreadable run log refuses.
 4. slots     no free slot: exit 75, journaled deferred.
 5. timeout   the whole process group is killed.
 6. pushes    on an unprotected branch, a new commit with no pull request
@@ -183,6 +184,19 @@ try:
     (OUT / "ran").unlink(missing_ok=True)
     code, err = tick(TEST_COST="0.1")
     check("daily-runs-cap", not ran() and "daily runs spent (4/4)" in rows()[-1]["reason"],
+          str(rows()[-1]))
+    reset()
+    for _ in range(6):
+        tick(TEST_COST="0")  # idle: found nothing to do
+    (OUT / "ran").unlink(missing_ok=True)
+    tick(TEST_COST="0.1")
+    check("idle-runs-not-counted", ran() and rows()[-1]["outcome"] == "ran", str(rows()[-1]))
+    reset()
+    for _ in range(4):
+        tick(TEST_COST="0", TEST_EXIT="1")  # failed, even at no cost: counts as work
+    (OUT / "ran").unlink(missing_ok=True)
+    tick(TEST_COST="0")
+    check("failed-free-runs-counted", not ran() and "daily runs spent (4/4)" in rows()[-1]["reason"],
           str(rows()[-1]))
     reset()
     tick(TEST_COST="6")
