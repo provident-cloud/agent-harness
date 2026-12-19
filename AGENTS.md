@@ -130,6 +130,11 @@ bin/local health            # local-big must answer
 
 ## If it breaks
 
+- **"What is the harness doing right now?"** — it runs headless `claude -p`
+  (watch ticks, `delegate` adapter `claude`) and `codex exec --json` (`delegate`
+  adapter `codex`). They print nothing until they exit. `bin/local
+  watch-sessions -f` follows their transcripts live. The full guide is in
+  `docs/USING.md`, *Watching the agents work*.
 - **`No module named 'proxy_server'`** — not a missing module. litellm swallows the
   real `ImportError` and retries a bare import, so the traceback names the wrong
   thing. It is the fastapi pin. Get the true cause with
