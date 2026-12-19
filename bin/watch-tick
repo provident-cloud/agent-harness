@@ -20,6 +20,9 @@ Gates, in order (the first that fails ends the tick, exit 0 unless noted):
      route through log_usage: that one swallows errors and can be switched off,
      and a gate that reads it would fail open. Unreadable -> refuse. A run that
      reported no cost -> the repo's budget for the day counts as spent.
+     An idle run (exit 0, cost 0, not killed, no direct push) does not count
+     against the runs cap: a poll that found nothing to do must not use up the
+     day before an issue arrives. Dollars are capped as before.
   4. No free slot (limits.max_concurrent_ticks, process-wide): exit 75,
      journaled `deferred`; the next interval tries again.
 
@@ -116,6 +119,13 @@ def today_rows() -> list[dict[str, Any]]:
     return rows
 
 
+def idle(row: dict[str, Any]) -> bool:
+    """A run that found nothing to do: clean exit, zero cost, not killed, no direct push.
+    Any doubt (a missing field, a non-zero exit) counts the run as work."""
+    return (row.get("exit") == 0 and row.get("cost_usd") == 0
+            and not row.get("timed_out") and not row.get("direct_push"))
+
+
 def budget_problem(name: str, policy: dict[str, Any], settings: h.OrgWatchSettings) -> str:
     try:
         rows = [r for r in today_rows() if r.get("outcome") == "ran"]
@@ -126,8 +136,9 @@ def budget_problem(name: str, policy: dict[str, Any], settings: h.OrgWatchSettin
         return "a run today reported no cost: unknown spend counts as the day's budget"
     runs_cap = min(int(policy.get("daily_runs", 0)), settings.limits.daily_runs_per_repo)
     usd_cap = min(float(policy.get("daily_usd", 0)), settings.limits.daily_usd_per_repo)
-    if len(mine) >= runs_cap:
-        return f"daily runs spent ({len(mine)}/{runs_cap})"
+    worked = [r for r in mine if not idle(r)]
+    if len(worked) >= runs_cap:
+        return f"daily runs spent ({len(worked)}/{runs_cap})"
     spent = sum(float(r["cost_usd"]) for r in mine)
     if spent >= usd_cap:
         return f"daily budget spent (${spent:.2f}/${usd_cap:.2f})"

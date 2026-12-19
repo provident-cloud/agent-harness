@@ -21,4 +21,4 @@ label: agent-ready
 limits:
   max_tries_per_issue: 2
   daily_usd: 5
-  daily_runs: 6
+  daily_runs: 6    # runs that did work; an idle poll (exit 0, cost 0) is free
