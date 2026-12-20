@@ -64,12 +64,14 @@ usage: bin/issue-watch <command> [options]
   install --repo <path> [--script .claude/dev-loop/poll] [--interval 1800]
           [--managed-by org-watch]   run the script through bin/watch-tick (org watch's
                                      gates: STOP, trust, budget, slots, scrubbed env)
+          --script @standard        standard worker; requires --managed-by org-watch
   uninstall (--repo <path> | --name <watch>)
   start|stop|restart --name <watch>
   status [--name <watch>]     launchd state, last exit, recent ticks, staleness
   list                        every installed watch
   logs --name <watch> [-n 40] tail that watch's tick log
   run --repo <path>           run the poll script once, in the foreground, now
+                             standard worker: bin/watch-tick <repo>
 
 The watch name defaults to the repo directory name. Install refuses rather than
 writing a job that would fail every tick: it probes gh auth and claude auth in a
@@ -182,9 +184,12 @@ cmd_install() {
   done
   [ -n "$repo" ] || die "--repo is required"
   case "$managed" in ''|org-watch) ;; *) die "--managed-by takes only: org-watch" ;; esac
+  if [ "$script" = @standard ] && [ "$managed" != org-watch ]; then
+    die "--script @standard requires --managed-by org-watch"
+  fi
   repo="$(cd "$repo" 2>/dev/null && pwd)" || die "no such directory: $repo"
   [ -n "$name" ] || name="$(basename "$repo")"
-  [ -x "$repo/$script" ] || die "not executable: $repo/$script
+  [ "$script" = @standard ] || [ -x "$repo/$script" ] || die "not executable: $repo/$script
      That file is the whole contract. Create it and chmod +x, then retry."
   [ -f "$TEMPLATE" ] || die "missing template: $TEMPLATE"
   case "$interval" in ''|*[!0-9]*) die "--interval must be seconds" ;; esac
@@ -229,6 +234,8 @@ except Exception: print("ERR:unparseable output")' 2>/dev/null || echo "ERR:prob
   local program="<string>$repo/$script</string>"
   [ "$managed" = org-watch ] && \
     program="<string>$ROOT/bin/watch-tick</string><string>$repo</string><string>$script</string>"
+  [ "$script" = @standard ] && \
+    program="<string>$ROOT/bin/watch-tick</string><string>$repo</string>"
   sed -e "s|__PROGRAM_ARGS__|$program|g" \
       -e "s|__WATCH_NAME__|$name|g" \
       -e "s|__REPO_ROOT__|$repo|g" \
@@ -241,7 +248,11 @@ except Exception: print("ERR:unparseable output")' 2>/dev/null || echo "ERR:prob
       "$TEMPLATE" > "$target"
   plutil -lint "$target" >/dev/null || die "generated plist is invalid: $target"
   ok "wrote $target"
-  dim "interval ${interval}s  script $script"
+  if [ "$script" = @standard ]; then
+    dim "interval ${interval}s  script @standard (bin/agent-worker)"
+  else
+    dim "interval ${interval}s  script $script"
+  fi
 
   # launchd holds the log fd and never rotates it, so truncate once now, while
   # nothing has it open. The script's own watch.log is the one it can prune.
@@ -346,7 +357,8 @@ cmd_logs() {
 cmd_run() {
   local repo="$1" script="${2:-.claude/dev-loop/poll}"
   repo="$(cd "$repo" && pwd)" || die "no such directory"
-  [ -x "$repo/$script" ] || die "not executable: $repo/$script"
+  [ -x "$repo/$script" ] || die "not executable: $repo/$script
+     A repo on the standard worker runs with bin/watch-tick <repo>."
   dim "running $script in the foreground with a launchd-shaped environment"
   # cd first: the plist sets WorkingDirectory, and a foreground run has to match
   # it or the two paths differ in the one way that matters. Measured: without

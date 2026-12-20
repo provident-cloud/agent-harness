@@ -7,8 +7,8 @@
 
     bin/watch-tick <repo-path> [<poll-script>]
 
-The seam stays one sentence wide: run the repo's poll script and report its
-exit code. This wrapper only decides WHETHER it may run, and in WHAT
+Run the standard worker or the repo's poll script and report its exit code.
+This wrapper only decides WHETHER it may run, and in WHAT
 environment. Every gate fails closed, and every outcome is journaled.
 
 Gates, in order (the first that fails ends the tick, exit 0 unless noted):
@@ -25,8 +25,8 @@ Gates, in order (the first that fails ends the tick, exit 0 unless noted):
      day before an issue arrives. Dollars are capped as before.
   4. No free slot (limits.max_concurrent_ticks, process-wide): exit 75,
      journaled `deferred`; the next interval tries again.
-  5. The poll's folder or the enablement file differs on disk from the trusted
-     commit (key 2's): refuse. The poll runs from the working tree, so an agent
+  5. The enablement file, or for script workers the poll's folder, differs
+     from the trusted commit (key 2's): refuse. The poll runs from the working tree, so an agent
      that edited it on its branch would otherwise run its own code next tick.
   6. org_watch.app is set, and no token for this repo can be minted: refuse.
      The run acts as the App or not at all. (No App set: it runs as this
@@ -34,6 +34,7 @@ Gates, in order (the first that fails ends the tick, exit 0 unless noted):
      "machine-user".)
 
 The run itself:
+  * standard: bin/agent-worker from the harness; script: the repo's poll;
   * env scrubbed of tokens and API keys (*_TOKEN, *_API_KEY, *_SECRET, ...);
   * a `gh` shim first on PATH that refuses to merge -- defence in depth only:
     the real control is a credential that cannot merge, plus branch rules;
@@ -43,7 +44,8 @@ The run itself:
     the App's bot, unsigned (the signing key is the user's); SSH remotes go
     over HTTPS and SSH itself is refused; GH_CONFIG_DIR is empty, so gh has no
     login to fall back on. See WorkerCredential;
-  * HARNESS_UNATTENDED=1, HARNESS_POLICY (the repo's policy as JSON) and
+  * HARNESS_UNATTENDED=1, HARNESS_POLICY (the repo's policy as JSON),
+    HARNESS_BASE_BRANCH (the configured base or trusted branch), and
     HARNESS_COST_FILE: the script MUST write {"cost_usd": N} there every run,
     0 included. No file means the cost is unknown, and unknown is spent;
   * worker.timeout: then TERM, then KILL, to the whole process group.
@@ -456,10 +458,10 @@ def write_shim(shim_dir: Path) -> None:
         os.replace(tmp_link, hooks / hook)  # never missing, even while another tick writes
 
 
-def protected_branches(rec: dict[str, Any]) -> list[str]:
+def protected_branches(rec: dict[str, Any], base: str = "") -> list[str]:
     """Branches an App run may not push to: the usual long-lived names and the
-    trusted branch. WorkerCredential adds the default branch, read from GitHub."""
-    return sorted(b for b in set(PROTECTED_BRANCHES) | {str(rec.get("branch") or "")} if b)
+    trusted and worker base branches. WorkerCredential adds the default branch."""
+    return sorted(b for b in set(PROTECTED_BRANCHES) | {str(rec.get("branch") or ""), base} if b)
 
 
 def git(repo: Path, *args: str) -> subprocess.CompletedProcess:
@@ -468,9 +470,10 @@ def git(repo: Path, *args: str) -> subprocess.CompletedProcess:
                           env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
 
 
-def worker_drift(repo: Path, commit: str, script: str, enablement: str) -> list[str]:
+def worker_drift(repo: Path, commit: str, script: str | None, enablement: str) -> list[str]:
     """Paths in the poll's folder, or the enablement file, that differ on disk
     from the trusted commit: changed, staged, deleted, or new (ignored too).
+    With no script, compare only the enablement file.
 
     The poll runs from the working tree, outside any agent sandbox, but key 2
     fingerprints git objects. Without this check, an agent that edits the poll
@@ -479,10 +482,12 @@ def worker_drift(repo: Path, commit: str, script: str, enablement: str) -> list[
     """
     if not re.fullmatch(r"[0-9a-f]{40}", commit or ""):
         raise RuntimeError("no trusted commit on record; trust the repo again")
-    folder = str(Path(script).parent)
+    specs = ["--", enablement]
+    if script is not None:
+        folder = str(Path(script).parent)
+        specs.append(script if folder in ("", ".") else folder)
     # bin/issue-watch writes the job's logs there; they are output, never run.
-    specs = ["--", script if folder in ("", ".") else folder, enablement,
-             ":(exclude).claude/dev-loop/log"]
+    specs.append(":(exclude).claude/dev-loop/log")
     changed = git(repo, "diff", "--name-only", "-z", commit, *specs)
     new = git(repo, "ls-files", "--others", "-z", *specs)  # no excludes: ignored files count
     for p in (changed, new):
@@ -582,6 +587,14 @@ def main(argv: list[str]) -> int:
     policy = (rec.get("key1") or {}).get("policy")
     if not (rec.get("key1") or {}).get("ok") or not isinstance(policy, dict):
         return skip(name, "key 1 does not hold")
+    try:
+        worker = h.worker_of(policy)
+    except h.HarnessError as exc:
+        return skip(name, f"bad worker policy: {exc}", 1)
+    standard = worker["kind"] == "standard"
+    base = worker["base_branch"] or str(rec.get("branch") or "")
+    if standard and not base:
+        return skip(name, "standard worker, but no base branch: the trusted branch is unknown", 1)
 
     # 3. budget
     problem = budget_problem(name, policy, settings)
@@ -593,12 +606,15 @@ def main(argv: list[str]) -> int:
     if slot is None:
         return skip(name, f"all {settings.limits.max_concurrent_ticks} slot(s) busy", EXIT_DEFERRED)
 
-    target = (repo / script).resolve()
-    if repo not in target.parents or not os.access(target, os.X_OK):
+    target = h.harness_root() / "bin" / "agent-worker" if standard else (repo / script).resolve()
+    if standard and (not target.is_file() or not os.access(target, os.X_OK)):
+        slot.close()
+        return skip(name, f"standard worker missing or not executable: {target}", 1)
+    if not standard and (repo not in target.parents or not os.access(target, os.X_OK)):
         slot.close()
         return skip(name, f"poll script missing or outside the repo: {script}", 1)
     try:
-        drift = worker_drift(repo, str(rec["key2"].get("commit", "")), script,
+        drift = worker_drift(repo, str(rec["key2"].get("commit", "")), None if standard else script,
                              settings.enablement_file)
     except (RuntimeError, subprocess.TimeoutExpired) as exc:
         slot.close()
@@ -639,15 +655,17 @@ def main(argv: list[str]) -> int:
                     slot.close()
                     return skip(name, f"cannot get the worker's App token ({exc}); "
                                       "check `bin/org-watch app check`", 1)
-                identity = cred.env(shim_dir, protected_branches(rec))
+                identity = cred.env(shim_dir, protected_branches(rec, base))
             else:
                 h.warn(f"watch-tick {name}: no org_watch.app; this run acts as this machine's "
                        "user (`bin/org-watch app setup`)")
             timeout = min(settings.worker_timeout,
                           int(os.environ.get("HARNESS_WATCH_TICK_TIMEOUT", settings.worker_timeout)))
             started = time.monotonic()
+            env = worker_env(policy, cost_file, shim_dir, identity)
+            env["HARNESS_BASE_BRANCH"] = base
             proc = subprocess.Popen([str(target)], cwd=str(repo),
-                                    env=worker_env(policy, cost_file, shim_dir, identity),
+                                    env=env,
                                     start_new_session=True)
             # So `bin/org-watch off` can find and kill this run's process group: it
             # is a session of its own, so unloading the launchd job does not end it.
@@ -694,6 +712,7 @@ def main(argv: list[str]) -> int:
             revoke(name, f"could not confirm no direct push to {rec['branch']}: {exc}")
             pushed = ["unknown"]
     record(repo=name, outcome="ran", exit=code, duration_s=duration, cost_usd=cost,
+           worker=worker["kind"],
            timed_out=timed_out, direct_push=pushed or None,
            identity=cred.name if cred else "machine-user",
            token_refresh_errors=(cred.refresh_errors if cred else None) or None,
