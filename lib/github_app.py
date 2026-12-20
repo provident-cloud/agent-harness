@@ -270,3 +270,17 @@ def find_installation(app_id: int, owner: str) -> int:
 def bot_identity(app_slug: str, user_id: int) -> tuple[str, str]:
     """The commit name and email GitHub links to the App's bot account."""
     return f"{app_slug}[bot]", f"{user_id}+{app_slug}[bot]@users.noreply.github.com"
+
+
+def worker_identity(app_id: int, token: str) -> tuple[str, str]:
+    """(name, email) for the App's bot account, looked up from GitHub.
+
+    The email needs the bot's *user* id, not the App id: with the wrong one,
+    GitHub shows the commits as an unknown author."""
+    slug = str((call("GET", "/app", make_jwt(app_id, load_key(app_id))) or {}).get("slug") or "")
+    if not slug:
+        raise AppError("GitHub returned no slug for the App")
+    user = call("GET", f"/users/{slug}%5Bbot%5D", token) or {}
+    if not user.get("id"):
+        raise AppError(f"GitHub returned no user id for {slug}[bot]")
+    return bot_identity(slug, int(user["id"]))

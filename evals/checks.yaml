@@ -115,6 +115,17 @@ checks:
       losing trust.
     timeout: 600
 
+  - id: org-watch-identity
+    run: python3 -I "$HARNESS_ROOT/evals/checks/org_watch_identity.py"
+    trap: >
+      With an App set, an unattended run holds a token in its env, reaches
+      more than one repo or more than the worker permissions, falls back to
+      the user's git helpers, gh login, SSH key or signing key, commits as
+      someone other than the bot, pushes to a long-lived branch, skips the
+      repo's own hooks, leaves a token unrevoked, or runs when no token can
+      be minted.
+    timeout: 600
+
   - id: org-watch-off
     run: python3 -I "$HARNESS_ROOT/evals/checks/org_watch_off.py"
     trap: >

@@ -129,8 +129,30 @@ writes a line to `var/org-watch/runs.jsonl`.
    job's own `log/` folder does not count. Fix: check out the integration
    branch, or remove the change.
 
+6. With `org_watch.app` set, a token for this repo can be minted. If not, the
+   run is refused (exit 1, journaled). The run acts as the App or not at all.
+
 Then the run gets an environment with no `*_TOKEN`, `*_API_KEY` or `*_SECRET`
 variables, a `gh` that refuses `merge`, and a time limit (`worker.timeout`).
+
+### The worker's identity
+
+With `org_watch.app` set, every run acts as the App's bot account
+(`<app>[bot]`), for one repo:
+
+| Part | What the run gets |
+|---|---|
+| Token | Minted for this repo only, with the worker permissions. It is kept in a 0600 file, never in the environment or on a command line. It is refreshed every 40 minutes, and every token is revoked when the run ends. |
+| `gh` | The shim reads the token on each call. `GH_CONFIG_DIR` is empty, so `gh` has no login to fall back on. |
+| `git` push and fetch | Over HTTPS, with the token from a credential helper that answers for `github.com` only. SSH remotes are rewritten to HTTPS. SSH itself is refused. Your credential helpers (and the system's `osxkeychain`) are switched off. |
+| Commits | Authored and committed by the bot. Not signed, because the signing key is yours. An explicit `-S` fails. |
+| Pushes | Refused to `main`, `master`, `next`, the trusted branch and the default branch. Then the repo's own hooks run. |
+
+The run row in `var/org-watch/runs.jsonl` has `identity`: the bot's name, or
+`machine-user` when no App is set. Without an App, the run acts as you, and
+watch-tick warns on every run.
+
+To see the bot's work live, use `bin/local watch-sessions -f`.
 
 ## Set it up
 
@@ -251,10 +273,14 @@ Checkouts and worktrees stay for review.
   repo is checked: a new commit on the default branch that no pull request
   carries revokes trust. This **detects** a direct push. It does **not
   prevent** one.
-- **Workers do not use the App yet.** `app setup` and `app check` are in
-  place; minting a token for each run is the next step. Until then a worker
-  acts with your own gh login and git config: its PRs and commits show as
-  yours, signed with your key.
+- **The push guard is a hook.** Private repos on the Free plan have no branch
+  rules, and the App token can write to any branch of its repo. The pre-push
+  hook refuses the long-lived branches, but `git push --no-verify` skips it.
+  On an unprotected branch, the direct-push check after the run is the record.
+- **Bot PRs.** A PR the bot opens can be approved by any of you, including the
+  person who filed the issue. The App cannot approve or merge.
+- **Workflow files.** The token has no `workflows` permission. A push that
+  changes `.github/workflows/` is rejected by GitHub. This is deliberate.
 - **Same macOS user.** A worker that runs as your user can still reach your
   keychain logins through git and gh. For real isolation, run workers as a
   separate macOS user that holds only the worker credential.
