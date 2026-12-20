@@ -35,7 +35,7 @@ flowchart LR
     TICK -- clone new repos --> Q[quarantine dir<br/>not indexed]
     TICK -- trusted: install<br/>untrusted: remove --> W([managed watch<br/>one per trusted repo])
     W -- every worker.interval --> WT["bin/watch-tick"]
-    WT -- every gate passes --> POLL["repo's poll script<br/>(.claude/dev-loop/poll)"]
+    WT -- every gate passes --> POLL["standard worker<br/>or custom repo poll"]
     POLL -- branch + pull request --> GH
     WT -. STOP, untrusted, suspended,<br/>over budget, no slot .-> SKIP[skip + journal]
 ```
@@ -43,9 +43,11 @@ flowchart LR
 - **`bin/org-watch tick`** decides which repos get a worker. It never runs a
   model.
 - **`bin/watch-tick`** is the gate in front of every unattended run. It checks
-  the gates, scrubs the environment, starts the poll script, and records the cost.
-- **The poll script** belongs to the repo. Its policy (which issues, how to fix
-  them) is the repo's, not the harness's.
+  the gates, scrubs the environment, starts the selected worker, and records the cost.
+- **The standard worker** ships in the harness. The repo selects it in its
+  signed enablement file. That file sets which issues it can work on.
+- **A custom poll script** belongs to the repo. Use it when the repo needs a
+  different work loop.
 
 ## The lifecycle of a repo
 
@@ -122,12 +124,10 @@ writes a line to `var/org-watch/runs.jsonl`.
    all repos together. A run that reports no cost spends the day. An idle run
    (exit 0, cost 0) does not count against the runs cap.
 4. A slot is free (`limits.max_concurrent_ticks`). If not, the run is deferred.
-5. The poll's folder and the enablement file on disk match the trusted commit.
-   The poll runs from the working tree, outside any agent sandbox, so an agent
-   that edits it on a branch and leaves the checkout there would run its own
-   code next time. A difference (edited, new, even ignored) refuses the run. The
-   job's own `log/` folder does not count. Fix: check out the integration
-   branch, or remove the change.
+5. The enablement file on disk matches the trusted commit. For a custom
+   script, the poll's folder must match too. Edited, new, and ignored files
+   count. The job's own `log/` folder does not count. A difference refuses the
+   run. Check out the integration branch, or remove the change.
 
 6. With `org_watch.app` set, a token for this repo can be minted. If not, the
    run is refused (exit 1, journaled). The run acts as the App or not at all.
@@ -146,13 +146,65 @@ With `org_watch.app` set, every run acts as the App's bot account
 | `gh` | The shim reads the token on each call. `GH_CONFIG_DIR` is empty, so `gh` has no login to fall back on. |
 | `git` push and fetch | Over HTTPS, with the token from a credential helper that answers for `github.com` only. SSH remotes are rewritten to HTTPS. SSH itself is refused. Your credential helpers (and the system's `osxkeychain`) are switched off. |
 | Commits | Authored and committed by the bot. Not signed, because the signing key is yours. An explicit `-S` fails. |
-| Pushes | Refused to `main`, `master`, `next`, the trusted branch and the default branch. Then the repo's own hooks run. |
+| Pushes | Refused to `main`, `master`, `next`, the trusted branch, the worker base branch and the default branch. Then the repo's own hooks run. |
 
 The run row in `var/org-watch/runs.jsonl` has `identity`: the bot's name, or
 `machine-user` when no App is set. Without an App, the run acts as you, and
 watch-tick warns on every run.
 
 To see the bot's work live, use `bin/local watch-sessions -f`.
+
+## The standard worker
+
+The standard worker is `bin/agent-worker` in the harness. Each tick picks the
+oldest ready issue from an allowed author. It skips an issue with an open work
+PR or no tries left. With no issue to work on, it exits with cost 0.
+
+The worker creates its own worktree in a temporary folder outside the checkout.
+Claude edits and commits there. It does not switch the user's checkout. The
+base branch's project config has not had key-2 review. The worker does not load
+it: Claude gets `--setting-sources user --strict-mcp-config`.
+
+The worker resets the worktree to HEAD and removes all uncommitted files before
+the gate runs. The gate runs PR code, like CI. Its environment has no App token
+or token file path, and git has no credential helper. It still runs as the same macOS
+user, so the token file is still readable. This is a known limit.
+
+If the gate passes, the worker pushes the checked commit to `agent/issue-N`
+and opens a PR against the base branch. A gate that changes the tree or HEAD
+stops the push. With no gate, the worker pushes after Claude commits. With no
+new commit, a failed gate, or a gate timeout, it comments on the issue and stops.
+It never merges. It removes its worktree when the run ends.
+
+If a push succeeds but PR creation fails, the next tick creates the PR for that
+branch. It does not run the agent or count a new try. It reports cost 0.
+If that branch already had a PR that a person closed, the worker skips the
+issue. A person deletes the branch to let the worker try again.
+
+Set these keys in the signed enablement file:
+
+| Key under `worker` | Meaning | Default |
+|---|---|---|
+| `kind` | `standard` uses the harness worker. `script` uses the repo poll. | No `worker` block means `script`. A block must name its kind. |
+| `base_branch` | Branch to start from and target with the PR. Standard only. | The trusted branch. |
+| `gate` | Repo-relative executable that must exit 0 before push. Standard only. | No gate. |
+
+For example:
+
+```yaml
+worker:
+  kind: standard
+  base_branch: next
+  gate: scripts/gate.sh
+```
+
+To move from a custom poll, set `worker.kind: standard` in the enablement file.
+Set the base and gate if needed. Delete the poll. An approver must commit the
+change with a verified signature. Merge it to the default branch, then run
+`bin/org-watch trust --repo NAME` again at a terminal. Both keys still apply.
+
+A harness change now changes what every standard repo runs. Review harness PRs
+with that in mind. The repo's trust fingerprint does not cover harness code.
 
 ## Set it up
 
@@ -213,9 +265,10 @@ To see the bot's work live, use `bin/local watch-sessions -f`.
    bin/org-watch scaffold --repo ~/src/acme/new-repo
    ```
 
-   This writes `.agent/autonomy.yaml` and an example poll script on the branch
-   `agent/enable-autonomy`. It never commits. Read both files and edit them.
-   Then, as an approver:
+   This writes `.agent/autonomy.yaml` on the branch `agent/enable-autonomy`.
+   It selects the standard worker. It never commits. Read the file and edit it.
+   Use `--custom-poll` to also write an example poll and select the script worker.
+   In that case, read and edit both files. Then, as an approver:
 
    ```sh
    git commit -S -m "Enable unattended work"   # -S: a signed commit

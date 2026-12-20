@@ -17,6 +17,9 @@
              commit (edited, new, ignored) refuses; a commit on another branch
              that leaves them alone does not; no trusted commit refuses.
 
+8. standard  harness worker selection, base branch, drift, malformed policy and push guard.
+9. enablement worker mapping validation and backward compatibility.
+
 Target tree: $HARNESS_EVAL_TARGET (bin/eval sets it), else the cwd.
 Exit 0 pass, 1 fail, 77 when uv or git is unavailable.
 """
@@ -170,6 +173,8 @@ try:
     # ------------------------------------------------------------ 2. run
     reset()
     code, err = tick(TEST_COST="0.5", TEST_EXIT="3")
+    if not rows():
+        raise RuntimeError(f"tick exited {code} without a journal row: {err}")
     r = rows()[-1]
     env = (OUT / "env.txt").read_text() if (OUT / "env.txt").exists() else ""
     check("runs-and-passes-exit", ran() and code == 3 and r["outcome"] == "ran" and r["exit"] == 3
@@ -314,6 +319,114 @@ try:
     git("checkout", "-q", "main")
     state(key2={"fingerprint": "f", "unprotected": False})
     check("drift-no-trusted-commit-refused", refused("no trusted commit"), str(rows()[-1:]))
+    # ------------------------------------------------------------ 8. standard
+    state()
+    policy = json.loads(STATE.read_text())["repos"]["ID-app"]["key1"]["policy"]
+    standard_policy = {**policy, "worker": {"kind": "standard", "base_branch": "", "gate": ""}}
+
+    def standard(worker=standard_policy["worker"]):
+        state(key1={"ok": True, "policy": {**standard_policy,
+              "worker": worker}})
+        reset()
+
+    worker_path = ROOT / "bin" / "agent-worker"
+    worker_path.write_text('''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+Path(os.environ["OUT"], "standard.json").write_text(json.dumps({
+    "cwd": os.getcwd(), "argv": sys.argv, "base": os.environ["HARNESS_BASE_BRANCH"],
+    "policy": json.loads(os.environ["HARNESS_POLICY"])}))
+Path(os.environ["HARNESS_COST_FILE"]).write_text('{"cost_usd": 0.25}')
+''')
+    worker_path.chmod(0o755)
+    standard()
+    code, err = tick(".claude/dev-loop/poll")
+    result = json.loads((OUT / "standard.json").read_text()) if (OUT / "standard.json").exists() else {}
+    check("standard-runs-harness-worker", code == 0 and not ran()
+          and result.get("cwd") == str(REPO) and result.get("argv") == [str(worker_path)]
+          and result.get("policy") == standard_policy and rows()[-1].get("worker") == "standard"
+          and rows()[-1].get("cost_usd") == 0.25, f"{result} {err[-300:]}")
+    check("standard-base-defaults-to-trusted", result.get("base") == "main", str(result))
+    poll.unlink()
+    standard({"kind": "standard", "base_branch": "release", "gate": "scripts/gate.sh"})
+    code, err = tick()
+    result = json.loads((OUT / "standard.json").read_text()) if (OUT / "standard.json").exists() else {}
+    check("standard-missing-poll-runs", code == 0 and not ran() and result.get("base") == "release",
+          f"{result} {err[-300:]}")
+    (REPO / ".agent").mkdir(exist_ok=True)
+    enable = REPO / ".agent" / "autonomy.yaml"
+    enable.write_text("enabled: true\n")
+    git("add", ".agent/autonomy.yaml"); git("commit", "-qm", "enable worker")
+    trusted_enable = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, env=GENV,
+                                    capture_output=True, text=True, check=True).stdout.strip()
+    standard()
+    saved = json.loads(STATE.read_text())
+    saved["repos"]["ID-app"]["key2"]["commit"] = trusted_enable
+    STATE.write_text(json.dumps(saved))
+    enable.write_text("enabled: false\n")
+    check("standard-edited-enablement-refused", refused()
+          and not (OUT / "standard.json").exists(), str(rows()[-1:]))
+    git("reset", "-q", "--hard", TRUSTED)
+    for bad in (None, [], "standard", {}, {"kind": "other"}, {"kind": []},
+                {"kind": "standard", "base_branch": 3}, {"kind": "standard", "gate": None}):
+        standard(bad)
+        check(f"standard-bad-worker-{bad!r}", refused("bad worker policy")
+              and not (OUT / "standard.json").exists(), str(rows()[-1:]))
+    standard()
+    worker_path.chmod(0o644)
+    check("standard-not-executable-refused", refused("standard worker missing or not executable"))
+    worker_path.unlink()
+    check("standard-missing-worker-refused", refused("standard worker missing or not executable"))
+    state(); reset()
+    code, err = tick(TEST_COST="0.1")
+    check("legacy-policy-still-runs-poll", code == 0 and ran()
+          and rows()[-1].get("worker") == "script", err[-300:])
+
+    # Check the actual App hook with a configured base and an issue branch.
+    import importlib.machinery
+    wt = importlib.machinery.SourceFileLoader("watch_tick", str(TARGET / "bin/watch-tick")).load_module()
+    protected = wt.protected_branches({"branch": "main"}, "release")
+    hook = ORG / "shim" / "hooks" / "pre-push"
+    for branch, expected in (("release", 1), ("agent/issue-7", 0)):
+        p = subprocess.run([str(hook), "origin", str(BARE)], cwd=REPO, text=True,
+                           input=f"refs/heads/agent/issue-7 {TRUSTED} refs/heads/{branch} {'0' * 40}\n",
+                           env={**GENV, "HARNESS_WORKER_PROTECTED": " ".join(protected)},
+                           capture_output=True, timeout=60)
+        check(f"standard-push-hook-{branch}", p.returncode == expected, p.stderr)
+
+    # ------------------------------------------------------------ 9. enablement
+    sys.path.insert(0, str(TARGET / "lib"))
+    import harness_lib as h  # PyYAML is optional at import time; parse dicts here.
+    settings = h.parse_org_watch({"approvers": ["alice", "bob"]})
+    data = {"version": 1, "enabled": True, "issue_authors": ["alice", "bob"],
+            "label": "agent-ready", "limits": {"max_tries_per_issue": 2, "daily_usd": 5,
+                                               "daily_runs": 6}}
+    # The example's data, without a YAML dependency. Activation also parses the file itself.
+    pol = h.parse_enablement({**data, "worker": {"kind": "standard"}}, settings)
+    check("enablement-example", pol.worker_kind == "standard" and pol.base_branch == "" and pol.gate == "")
+    pol = h.parse_enablement(data, settings)
+    check("enablement-legacy", pol.worker_kind == "script"
+          and pol.to_dict()["worker"] == {"kind": "script", "base_branch": "", "gate": ""}
+          and h.worker_of({}) == pol.to_dict()["worker"])
+    worker = {"kind": "standard", "base_branch": "next", "gate": "scripts/gate.sh"}
+    check("enablement-standard", h.parse_enablement({**data, "worker": worker}, settings).to_dict()["worker"] == worker)
+    bad_workers = [None, [], "standard", {}, {"kind": "other"}, {"kind": "standard", "unknown": 1},
+                   {"kind": "script", "base_branch": ""}, {"kind": "script", "gate": ""},
+                   {"kind": "standard", "base_branch": None}, {"kind": "standard", "gate": 3}]
+    for base in ("a..b", "a b", "-next", "a:b", "a~b", "a^b", "a?b", "a*b", "a[b", "a\\b",
+                 "a" * 101, "a\tb", "a\nb", "/a", "a/", "a.", "a//b", "a/.b", "a.lock", "@", "HEAD", "a@{b"):
+        bad_workers.append({"kind": "standard", "base_branch": base})
+    for gate in ("/gate.sh", "a/../gate", "a..b", "a b", "a\tb", "a\nb", "-gate", "a" * 201):
+        bad_workers.append({"kind": "standard", "gate": gate})
+    for bad in bad_workers:
+        try:
+            h.parse_enablement({**data, "worker": bad}, settings)
+        except h.HarnessError:
+            rejected = True
+        else:
+            rejected = False
+        check(f"enablement-rejects-{bad!r}", rejected)
+
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 

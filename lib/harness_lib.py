@@ -58,6 +58,7 @@ __all__ = [
     "org_watch_settings",
     "EnablementPolicy",
     "parse_enablement",
+    "worker_of",
     "save_yaml",
     "yaml_indent",
     "yaml_quiet",
@@ -941,20 +942,37 @@ class EnablementPolicy:
     max_tries_per_issue: int
     daily_usd: float
     daily_runs: int
+    worker_kind: str = "script"
+    base_branch: str = ""
+    gate: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {"issue_authors": list(self.issue_authors), "label": self.label,
                 "max_tries_per_issue": self.max_tries_per_issue, "daily_usd": self.daily_usd,
-                "daily_runs": self.daily_runs}
+                "daily_runs": self.daily_runs,
+                "worker": {"kind": self.worker_kind, "base_branch": self.base_branch,
+                           "gate": self.gate}}
 
 
-_ENABLEMENT_KEYS = {"version", "enabled", "issue_authors", "label", "limits"}
+_ENABLEMENT_KEYS = {"version", "enabled", "issue_authors", "label", "limits", "worker"}
 _ENABLEMENT_LIMITS = {  # repo key -> (harness cap attribute, integer?)
     "max_tries_per_issue": ("max_tries_per_issue", True),
     "daily_usd": ("daily_usd_per_repo", False),
     "daily_runs": ("daily_runs_per_repo", True),
 }
 _LABEL = re.compile(r"^[^\s,][^,]{0,49}$")
+
+
+def worker_of(policy: dict) -> dict:
+    """Read a stored policy. Old records use the repo script; malformed ones refuse."""
+    worker = policy.get("worker", {"kind": "script"})
+    if not isinstance(worker, dict) or worker.get("kind") not in ("standard", "script"):
+        raise HarnessError("worker must be a mapping with kind standard or script")
+    out = {"kind": worker["kind"], "base_branch": worker.get("base_branch", ""),
+           "gate": worker.get("gate", "")}
+    if not all(isinstance(out[k], str) for k in ("base_branch", "gate")):
+        raise HarnessError("worker.base_branch and worker.gate must be strings")
+    return out
 
 
 def parse_enablement(data: Any, settings: OrgWatchSettings) -> EnablementPolicy:
@@ -999,7 +1017,29 @@ def parse_enablement(data: Any, settings: OrgWatchSettings) -> EnablementPolicy:
             raise fail(f"limits.{key} is {v}, above the harness cap of {cap}: a repo can "
                        "only lower a limit")
         out[key] = v if integer else float(v)
-    return EnablementPolicy(issue_authors=tuple(authors), label=label, **out)
+    try:
+        worker = worker_of(data)
+    except HarnessError as exc:
+        raise fail(str(exc)) from exc
+    if "worker" in data:
+        unknown = set(data["worker"]) - {"kind", "base_branch", "gate"}
+        if unknown:
+            raise fail(f"worker has unknown key(s): {', '.join(sorted(map(str, unknown)))}")
+        if worker["kind"] == "script" and {"base_branch", "gate"} & data["worker"].keys():
+            raise fail("worker.base_branch and worker.gate require kind standard")
+    base, gate = worker["base_branch"], worker["gate"]
+    if base and (len(base) > 100 or base.startswith(("-", "/")) or base.endswith(("/", "."))
+                 or base in ("@", "HEAD") or ".." in base or "@{" in base
+                 or re.search(r"[\s\x00-\x1f\x7f:~^?*\[\\]", base)
+                 or any(not p or p.startswith(".") or p.endswith(".lock")
+                        for p in base.split("/"))):
+        raise fail("worker.base_branch must be a valid git branch name, at most 100 characters")
+    if gate and (len(gate) > 200 or gate.startswith(("-", "/")) or ".." in gate
+                 or re.search(r"[\s\x00]", gate)):
+        raise fail("worker.gate must be a relative path without '..' or whitespace, "
+                   "not starting with '-', at most 200 characters")
+    return EnablementPolicy(issue_authors=tuple(authors), label=label, **out,
+                            worker_kind=worker["kind"], base_branch=base, gate=gate)
 
 
 # --------------------------------------------------------------------------

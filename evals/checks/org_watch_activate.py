@@ -11,6 +11,9 @@
                 org_watch.interval and loads it; `uninstall` removes it and
                 every managed watch.
 
+4. scaffold     default selects the standard worker; --custom-poll writes a script
+                policy and an executable example that idles without cost.
+
 The fake binaries live under the harness's var/ (gitignored): issue-watch
 refuses a claude under the system temp dir, as it must for a real install.
 
@@ -111,18 +114,20 @@ API: dict = {}
 ROWS: list = []
 
 
-def make_repo(name: str) -> dict:
+def make_repo(name: str, standard: bool = False) -> dict:
     """A remote with a poll script and an enablement commit, cloned into the workspace."""
     bare, src = TMP / "remotes" / f"{name}.git", TMP / "src" / name
     bare.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True, env=GENV)
     subprocess.run(["git", "init", "-q", "-b", "main", str(src)], check=True, env=GENV)
     poll = src / ".claude" / "dev-loop" / "poll"
-    poll.parent.mkdir(parents=True)
-    poll.write_text("#!/bin/sh\nexit 0\n")
-    poll.chmod(0o755)
+    if not standard:
+        poll.parent.mkdir(parents=True)
+        poll.write_text("#!/bin/sh\nexit 0\n")
+        poll.chmod(0o755)
+    policy = POLICY + ("worker:\n  kind: standard\n" if standard else "")
     (src / ".agent").mkdir()
-    (src / FILE).write_text(POLICY)
+    (src / FILE).write_text(policy)
     g(src, "remote", "add", "origin", f"file://{bare}")
     g(src, "add", ".")
     g(src, "commit", "-qm", "enable")
@@ -133,7 +138,7 @@ def make_repo(name: str) -> dict:
         {"sha": sha, "author": {"login": "alice"}, "committer": {"login": "alice"},
          "commit": {"verification": {"verified": True, "reason": "valid"}}}]
     API[f"repos/acme/{name}/contents/{FILE}?ref={sha}"] = {
-        "type": "file", "content": base64.b64encode(POLICY.encode()).decode()}
+        "type": "file", "content": base64.b64encode(policy.encode()).decode()}
     ROWS.append({"id": f"ID-{name}", "name": name, "nameWithOwner": f"acme/{name}",
                  "createdAt": "2026-02-01", "isArchived": False, "isFork": False,
                  "isMirror": False, "isEmpty": False, "defaultBranchRef": {"name": "main"}})
@@ -144,7 +149,9 @@ def make_repo(name: str) -> dict:
     return {"name": name, "owner": "acme", "full_name": f"acme/{name}", "branch": "main",
             "remote": f"file://{bare}", "state": "trusted", "path": str(WS / name),
             "key1": {"ok": True, "sha": sha, "reason": f"enabled by alice in signed commit {sha[:8]}",
-                     "login": "alice", "policy": None},
+                     "login": "alice",
+                     "policy": ow.h.parse_enablement(ow.yaml.safe_load(policy),
+                                                      ow.h.org_watch_settings()).to_dict()},
             "key2": {"fingerprint": digest, "unprotected": False}}
 
 
@@ -210,8 +217,24 @@ try:
           f"{args} {p.stderr[-300:]}")
     run(str(ROOT / "bin" / "issue-watch"), "uninstall", "--name", "plain")
 
+    standard_repo = WS / "standard"
+    standard_repo.mkdir()
+    p = run(str(ROOT / "bin" / "issue-watch"), "install", "--repo", str(standard_repo),
+            "--script", "@standard")
+    check("standard-unmanaged-refused", p.returncode != 0
+          and "requires --managed-by org-watch" in p.stderr)
+    p = run(str(ROOT / "bin" / "issue-watch"), "install", "--repo", str(standard_repo),
+            "--script", "@standard", "--managed-by", "org-watch")
+    f = AGENTS / "local.agent-harness.watch.standard.plist"
+    check("standard-install-without-poll", p.returncode == 0
+          and program_args(f) == [str(ROOT / "bin/watch-tick"), str(standard_repo)]
+          and "script @standard (bin/agent-worker)" in p.stdout, p.stderr[-300:])
+    p = run(str(ROOT / "bin" / "issue-watch"), "run", "--repo", str(standard_repo))
+    check("standard-run-guidance", p.returncode != 0 and "bin/watch-tick <repo>" in p.stderr)
+    run(str(ROOT / "bin" / "issue-watch"), "uninstall", "--name", "standard")
+
     # ------------------------------------------------------------ 2. reconcile
-    alpha, beta = make_repo("alpha"), make_repo("beta")
+    alpha, beta = make_repo("alpha", standard=True), make_repo("beta")
     write_state([alpha, beta])
     p = run(str(ROOT / "bin" / "org-watch"), "tick", "--json")
     data = json.loads(p.stdout or "{}")
@@ -219,6 +242,10 @@ try:
     check("tick-installs-watch", w.get("alpha") == "installed"
           and (AGENTS / "local.agent-harness.watch.alpha.plist").exists()
           and (LOADED / "local.agent-harness.watch.alpha").exists(), f"{w} {p.stderr[-400:]}")
+    check("reconcile-standard-without-poll",
+          program_args(AGENTS / "local.agent-harness.watch.alpha.plist")
+          == [str(ROOT / "bin/watch-tick"), str(WS / "alpha")]
+          and not (WS / "alpha/.claude/dev-loop/poll").exists(), str(w))
     check("cap-holds", w.get("beta") == "capped"
           and not (AGENTS / "local.agent-harness.watch.beta.plist").exists(), str(w))
     p = run(str(ROOT / "bin" / "org-watch"), "tick", "--json")
@@ -229,6 +256,13 @@ try:
     w = json.loads(p.stdout or "{}").get("watches", {})
     check("revoked-loses-watch", w.get("alpha") == "removed" and w.get("beta") == "installed"
           and not (AGENTS / "local.agent-harness.watch.alpha.plist").exists(), f"{w} {p.stderr[-300:]}")
+
+    from unittest.mock import patch
+    ow = load_org_watch()
+    bad = {**alpha, "name": "bad", "key1": {"ok": True, "policy": {"worker": []}}}
+    with patch.dict(os.environ, env()):
+        w = ow.reconcile_watches(ow.h.org_watch_settings(), {"repos": {"bad": bad}}, True)
+    check("reconcile-malformed-worker-refused", w.get("bad") == "bad-policy", str(w))
 
     # ------------------------------------------------------------ 3. agent
     p = run(str(ROOT / "bin" / "org-watch"), "install")
@@ -261,10 +295,22 @@ try:
         pol = exc
     check("scaffold-writes-valid-policy", p.returncode == 0
           and g(sc, "branch", "--show-current") == "agent/enable-autonomy"
-          and list(getattr(pol, "issue_authors", ())) == ["alice"], f"{pol} {p.stderr[-300:]}")
+          and list(getattr(pol, "issue_authors", ())) == ["alice"]
+          and getattr(pol, "worker_kind", "") == "standard", f"{pol} {p.stderr[-300:]}")
     check("scaffold-never-commits", g(sc, "rev-list", "--count", "HEAD") == "1"
           and "commit -S" in p.stderr)
+    check("scaffold-default-no-poll", not (sc / ".claude/dev-loop/poll").exists()
+          and "Read the enablement file." in p.stderr)
+    sc = WS / "custom"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(sc)], check=True, env=GENV)
+    (sc / "README").write_text("x\n")
+    g(sc, "add", "."); g(sc, "commit", "-qm", "init")
+    p = run(str(ROOT / "bin" / "org-watch"), "scaffold", "--repo", str(sc), "--custom-poll")
+    pol = ow.h.parse_enablement(ow.yaml.safe_load((sc / FILE).read_text()), ow.h.org_watch_settings())
     poll = sc / ".claude" / "dev-loop" / "poll"
+    check("scaffold-custom-poll", p.returncode == 0 and os.access(poll, os.X_OK)
+          and pol.worker_kind == "script" and "Read the enablement file and poll." in p.stderr,
+          p.stderr[-300:])
     cost = TMP / "cost.json"
     (FAKEBIN / "gh-empty").mkdir()
     (FAKEBIN / "gh-empty" / "gh").write_text("#!/bin/sh\necho '[]'\n")

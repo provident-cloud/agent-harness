@@ -18,6 +18,11 @@ issue_authors: [alice, bob]
 # And only issues carrying this label.
 label: agent-ready
 
+worker:
+  kind: standard          # Use the harness worker. No worker block means script.
+  # base_branch: next     # Start here and target PRs here. Default: trusted branch.
+  # gate: scripts/gate.sh # Must pass before push. Default: no gate.
+
 limits:
   max_tries_per_issue: 2
   daily_usd: 5
