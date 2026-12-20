@@ -118,6 +118,17 @@ def main() -> int:
                 f"The worker made no change for this issue.\n\n{message}")
             return 0
         if gate:
+            # The gate runs outside the agent's tool rules, so it must be the base
+            # branch's gate: refuse one the agent added, changed or left edited.
+            same = subprocess.run(["git", "diff", "--quiet", f"origin/{base}", "--", gate],
+                                  cwd=wt, stdin=subprocess.DEVNULL, timeout=120)
+            known = subprocess.run(["git", "cat-file", "-e", f"origin/{base}:{gate}"],
+                                   cwd=wt, stdin=subprocess.DEVNULL, timeout=120)
+            if same.returncode or known.returncode:
+                run("gh", "issue", "comment", n, "--body",
+                    f"The worker did not push: the change edits the gate `{gate}`, or "
+                    f"origin/{base} has no such gate. A person must make that change.")
+                return 0
             # Run the executable directly; no shell, cd prefix or pipeline.
             p = subprocess.run([str(wt / gate)], cwd=wt, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, text=True, timeout=GATE_TIMEOUT)

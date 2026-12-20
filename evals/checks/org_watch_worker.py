@@ -78,7 +78,13 @@ if mode in ("badjson", "crash"):
     print("not JSON")
     print("acme claude failed", file=sys.stderr)
     sys.exit(3 if mode == "crash" else 0)
-if mode == "commit":
+if mode in ("edit-gate", "edit-gate-dirty"):
+    g = Path("scripts/gate.sh")
+    g.write_text(g.read_text() + "# loosened\n")
+    if mode == "edit-gate":
+        git("add", "scripts/gate.sh")
+        git("commit", "-qm", "Loosen the acme gate")
+if mode in ("commit", "edit-gate-dirty"):
     Path("work.txt").write_text("fixed the acme issue\n")
     git("add", "work.txt")
     git("commit", "-qm", "Fix the acme issue")
@@ -230,6 +236,14 @@ try:
     check("agent-tools", "Bash(scripts/gate.sh:*)" in allowed
           and "Bash(git push" not in allowed and "Bash(gh pr" not in allowed
           and "Bash(git:*)" not in allowed and "Bash(gh:*)" not in allowed, allowed)
+
+    for mode in ("edit-gate", "edit-gate-dirty"):
+        setup(f"gate-{mode}")
+        p = tick(mode=mode, gate="scripts/gate.sh")
+        comments = calls("issue", "comment")
+        check(f"gate-{mode}-refused", p.returncode == 0 and len(comments) == 1
+              and "edits the gate" in comments[0][-1] and not rows("gate") and not pushed()
+              and not calls("pr", "create") and clean() and cost() == 0.25, p.stderr)
 
     setup("no-commit")
     p = tick(mode="nothing", gate="scripts/gate.sh")
