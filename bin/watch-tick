@@ -25,6 +25,9 @@ Gates, in order (the first that fails ends the tick, exit 0 unless noted):
      day before an issue arrives. Dollars are capped as before.
   4. No free slot (limits.max_concurrent_ticks, process-wide): exit 75,
      journaled `deferred`; the next interval tries again.
+  5. The poll's folder or the enablement file differs on disk from the trusted
+     commit (key 2's): refuse. The poll runs from the working tree, so an agent
+     that edited it on its branch would otherwise run its own code next tick.
 
 The run itself:
   * env scrubbed of tokens and API keys (*_TOKEN, *_API_KEY, *_SECRET, ...);
@@ -193,6 +196,29 @@ def git(repo: Path, *args: str) -> subprocess.CompletedProcess:
                           env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
 
 
+def worker_drift(repo: Path, commit: str, script: str, enablement: str) -> list[str]:
+    """Paths in the poll's folder, or the enablement file, that differ on disk
+    from the trusted commit: changed, staged, deleted, or new (ignored too).
+
+    The poll runs from the working tree, outside any agent sandbox, but key 2
+    fingerprints git objects. Without this check, an agent that edits the poll
+    on its branch, and leaves the checkout there, has the next run execute it.
+    Raises RuntimeError when it cannot tell: the caller refuses.
+    """
+    if not re.fullmatch(r"[0-9a-f]{40}", commit or ""):
+        raise RuntimeError("no trusted commit on record; trust the repo again")
+    folder = str(Path(script).parent)
+    # bin/issue-watch writes the job's logs there; they are output, never run.
+    specs = ["--", script if folder in ("", ".") else folder, enablement,
+             ":(exclude).claude/dev-loop/log"]
+    changed = git(repo, "diff", "--name-only", "-z", commit, *specs)
+    new = git(repo, "ls-files", "--others", "-z", *specs)  # no excludes: ignored files count
+    for p in (changed, new):
+        if p.returncode != 0:
+            raise RuntimeError((p.stderr or "").strip()[-200:] or "git failed")
+    return sorted({x for p in (changed, new) for x in p.stdout.split("\0") if x})
+
+
 def branch_head(repo: Path, branch: str) -> str:
     ref = f"refs/remotes/origin/{branch}"
     p = git(repo, "fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{branch}:{ref}")
@@ -292,6 +318,17 @@ def main(argv: list[str]) -> int:
     if repo not in target.parents or not os.access(target, os.X_OK):
         slot.close()
         return skip(name, f"poll script missing or outside the repo: {script}", 1)
+    try:
+        drift = worker_drift(repo, str(rec["key2"].get("commit", "")), script,
+                             settings.enablement_file)
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        slot.close()
+        return skip(name, f"cannot compare the poll with the trusted commit ({exc})", 1)
+    if drift:
+        slot.close()
+        return skip(name, "the poll or enablement file on disk differs from the trusted "
+                          f"commit: {', '.join(drift[:5])}. Check out the integration "
+                          "branch or remove the change; do not trust it blind", 1)
 
     unprotected = bool(rec["key2"].get("unprotected"))
     before = ""
