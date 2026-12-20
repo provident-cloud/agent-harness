@@ -13,6 +13,9 @@
 5. timeout   the whole process group is killed.
 6. pushes    on an unprotected branch, a new commit with no pull request
              revokes trust; one carried by a PR does not; a failed check revokes.
+7. drift     a poll or enablement file on disk that differs from the trusted
+             commit (edited, new, ignored) refuses; a commit on another branch
+             that leaves them alone does not; no trusted commit refuses.
 
 Target tree: $HARNESS_EVAL_TARGET (bin/eval sets it), else the cwd.
 Exit 0 pass, 1 fail, 77 when uv or git is unavailable.
@@ -90,7 +93,7 @@ def state(**over) -> None:
            "key1": {"ok": True, "policy": {"issue_authors": ["alice"], "label": "agent-ready",
                                            "max_tries_per_issue": 3, "daily_usd": 5.0,
                                            "daily_runs": 4}},
-           "key2": {"fingerprint": "f", "unprotected": False}}
+           "key2": {"fingerprint": "f", "unprotected": False, "commit": TRUSTED}}
     for k, v in over.items():
         if v is None:
             rec.pop(k, None)
@@ -142,6 +145,8 @@ try:
     for args in (["remote", "add", "origin", f"file://{BARE}"], ["add", "."],
                  ["commit", "-qm", "init"], ["push", "-q", "origin", "main"]):
         subprocess.run(["git", *args], cwd=REPO, check=True, env=GENV)
+    TRUSTED = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, check=True, env=GENV,
+                             capture_output=True, text=True).stdout.strip()
     config()
 
     # ------------------------------------------------------------ 1. gates
@@ -249,7 +254,7 @@ try:
           and rows()[-1].get("timed_out") is True, f"child {child} alive {alive} {rows()[-1:]}")
 
     # ------------------------------------------------------------ 6. pushes
-    state(key2={"fingerprint": "f", "unprotected": True})
+    state(key2={"fingerprint": "f", "unprotected": True, "commit": TRUSTED})
     reset()
     tick(TEST_COST="0.1")
     check("unprotected-clean-run-keeps-trust", ran()
@@ -264,12 +269,51 @@ try:
     check("direct-push-revokes", s["state"] == "pending-approval"
           and "direct push to main" in s["revoked"]["why"] and rows()[-1].get("direct_push"),
           f"{s.get('state')} {err[-300:]}")
-    state(key2={"fingerprint": "f", "unprotected": True})
+    state(key2={"fingerprint": "f", "unprotected": True, "commit": TRUSTED})
     reset()
     tick(TEST_COST="0.1", TEST_PUSH_MAIN="1", FAKE_PULLS_FAIL="1")
     s = json.loads(STATE.read_text())["repos"]["ID-app"]
     check("unverifiable-push-revokes", s["state"] == "pending-approval"
           and "could not confirm" in s["revoked"]["why"], str(s.get("revoked")))
+
+    # ------------------------------------------------------------ 7. drift
+    def git(*a: str) -> None:
+        subprocess.run(["git", *a], cwd=REPO, check=True, env=GENV, capture_output=True)
+
+    def refused(needle: str = "differs from the trusted commit") -> bool:
+        reset()
+        code, _ = tick(TEST_COST="0.1")
+        r = rows()[-1]
+        return code == 1 and not ran() and r["outcome"] == "skipped" and needle in r["reason"]
+
+    git("checkout", "-q", "main"); git("reset", "-q", "--hard", TRUSTED); git("clean", "-qfdx")
+    state()
+    poll.write_text(POLL + "# planted\n")
+    check("drift-edited-poll-refused", refused(), str(rows()[-1:]))
+    git("checkout", "-q", "--", ".")
+    git("checkout", "-q", "-b", "agent/issue-1")
+    poll.write_text(POLL + "# planted\n")
+    git("commit", "-qam", "agent edits its own poll")
+    check("drift-committed-on-branch-refused", refused(), str(rows()[-1:]))
+    git("checkout", "-q", "main")
+    (poll.parent / "helper.py").write_text("print('x')\n")
+    check("drift-new-file-refused", refused(), str(rows()[-1:]))
+    (poll.parent / "helper.py").unlink()
+    (REPO / ".agent").mkdir()
+    (REPO / ".agent" / "autonomy.yaml").write_text("enabled: true\n")
+    check("drift-new-enablement-refused", refused(), str(rows()[-1:]))
+    shutil.rmtree(REPO / ".agent")
+    (poll.parent / "log").mkdir()
+    (poll.parent / "log" / "launchd.log").write_text("tick\n")
+    git("checkout", "-q", "-b", "agent/issue-2")
+    (REPO / "src.txt").write_text("work\n")
+    git("add", "src.txt"); git("commit", "-qm", "ordinary work")
+    reset()
+    tick(TEST_COST="0.1")
+    check("drift-other-branch-clean-runs", ran(), str(rows()[-1:]))
+    git("checkout", "-q", "main")
+    state(key2={"fingerprint": "f", "unprotected": False})
+    check("drift-no-trusted-commit-refused", refused("no trusted commit"), str(rows()[-1:]))
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 

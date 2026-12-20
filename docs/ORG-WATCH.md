@@ -122,6 +122,12 @@ writes a line to `var/org-watch/runs.jsonl`.
    all repos together. A run that reports no cost spends the day. An idle run
    (exit 0, cost 0) does not count against the runs cap.
 4. A slot is free (`limits.max_concurrent_ticks`). If not, the run is deferred.
+5. The poll's folder and the enablement file on disk match the trusted commit.
+   The poll runs from the working tree, outside any agent sandbox, so an agent
+   that edits it on a branch and leaves the checkout there would run its own
+   code next time. A difference (edited, new, even ignored) refuses the run. The
+   job's own `log/` folder does not count. Fix: check out the integration
+   branch, or remove the change.
 
 Then the run gets an environment with no `*_TOKEN`, `*_API_KEY` or `*_SECRET`
 variables, a `gh` that refuses `merge`, and a time limit (`worker.timeout`).
