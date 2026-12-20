@@ -28,11 +28,21 @@ Gates, in order (the first that fails ends the tick, exit 0 unless noted):
   5. The poll's folder or the enablement file differs on disk from the trusted
      commit (key 2's): refuse. The poll runs from the working tree, so an agent
      that edited it on its branch would otherwise run its own code next tick.
+  6. org_watch.app is set, and no token for this repo can be minted: refuse.
+     The run acts as the App or not at all. (No App set: it runs as this
+     machine's user, with a warning, and the run row says identity
+     "machine-user".)
 
 The run itself:
   * env scrubbed of tokens and API keys (*_TOKEN, *_API_KEY, *_SECRET, ...);
   * a `gh` shim first on PATH that refuses to merge -- defence in depth only:
     the real control is a credential that cannot merge, plus branch rules;
+  * with the App: a token for this repo only (github_app.mint_token), in a
+    0600 file the gh shim and a git credential helper read on each call,
+    refreshed every 40 minutes, every one revoked at the end. git commits as
+    the App's bot, unsigned (the signing key is the user's); SSH remotes go
+    over HTTPS and SSH itself is refused; GH_CONFIG_DIR is empty, so gh has no
+    login to fall back on. See WorkerCredential;
   * HARNESS_UNATTENDED=1, HARNESS_POLICY (the repo's policy as JSON) and
     HARNESS_COST_FILE: the script MUST write {"cost_usd": N} there every run,
     0 included. No file means the cost is unknown, and unknown is spent;
@@ -55,16 +65,19 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import github_app as ga  # noqa: E402
 import harness_lib as h  # noqa: E402
 
 EXIT_DEFERRED = 75
@@ -80,8 +93,244 @@ for a in "$@"; do
     merge|*/merge|*/merges) echo "gh shim: merging is refused in an unattended run" >&2; exit 3 ;;
   esac
 done
+if [ "${1:-}" = auth ]; then
+  # Only `gh auth status`, and never with the token shown, in any flag form
+  # (--show-token, --show-token=true, -t, -ht, ...).
+  [ "${2:-}" = status ] || { echo "gh shim: refused; only 'gh auth status' is allowed" >&2; exit 3; }
+  for a in "$@"; do
+    case "$a" in
+      --show-token*) echo "gh shim: printing the token is refused" >&2; exit 3 ;;
+      --*) ;;
+      -*t*) echo "gh shim: printing the token is refused" >&2; exit 3 ;;
+    esac
+  done
+fi
+if [ -n "${HARNESS_WORKER_AUTH_FILE:-}" ]; then
+  # The run's App token, re-read on every call: watch-tick refreshes the file
+  # before the token's hour ends. No file means no token, never a fall-back
+  # to the gh login of the user who owns this machine.
+  GH_TOKEN="$(cat "$HARNESS_WORKER_AUTH_FILE" 2>/dev/null)" || GH_TOKEN=""
+  if [ -z "$GH_TOKEN" ]; then
+    echo "gh shim: the worker token is gone; refusing to run gh" >&2; exit 4
+  fi
+  export GH_TOKEN
+fi
 exec "__REAL_GH__" "$@"
 '''
+
+# git asks this for a password over HTTPS (credential.helper=harness-worker).
+# It answers for github.com only, and only with the run's token.
+GIT_CRED_HELPER = r'''#!/bin/sh
+# Written by bin/watch-tick.
+# Anything it cannot answer ends with quit=true: no later helper, no prompt.
+[ "$1" = get ] || exit 0
+host="" proto=""
+while IFS= read -r line && [ -n "$line" ]; do
+  case "$line" in host=*) host="${line#host=}" ;; protocol=*) proto="${line#protocol=}" ;; esac
+done
+if [ "$proto" != https ] || [ "$host" != github.com ]; then echo quit=true; exit 0; fi
+tok="$(cat "${HARNESS_WORKER_AUTH_FILE:-/nonexistent}" 2>/dev/null)" || tok=""
+if [ -z "$tok" ]; then echo quit=true; exit 0; fi
+printf 'username=x-access-token\npassword=%s\n' "$tok"
+'''
+
+# Blocks git over SSH: it would authenticate with the machine user's own key.
+NO_SSH = r'''#!/bin/sh
+echo "watch-tick: git over SSH is refused in an unattended run; the remote is rewritten to HTTPS" >&2
+exit 128
+'''
+
+# core.hooksPath for an App run points at a folder where every hook is this
+# script. pre-push first refuses a push to a long-lived branch: these repos may
+# have no branch rule, and the App token can write to any branch. Then, for
+# every hook, it runs the repo's own hook, so the repo's checks still apply.
+# Defence in depth only (`--no-verify` skips it); the journal row and the
+# direct-push check are the record.
+HOOK_DISPATCH = r'''#!/bin/sh
+# Written by bin/watch-tick.
+hook="$(basename "$0")"
+input=""
+if [ "$hook" = pre-push ]; then
+  input="$(cat)"
+  bad="$(printf '%s\n' "$input" | while read -r lref lsha rref rsha; do
+    for b in $HARNESS_WORKER_PROTECTED; do
+      [ "$rref" = "refs/heads/$b" ] && echo "$rref"
+    done
+  done)"
+  if [ -n "$bad" ]; then
+    echo "watch-tick: an unattended run may not push to $bad; push a work branch and open a PR" >&2
+    exit 1
+  fi
+fi
+top="$(git rev-parse --show-toplevel 2>/dev/null)" || top=.
+# The repo's own hooks path as git would find it (local, worktree, includes),
+# without watch-tick's GIT_CONFIG_* pairs (COUNT unset: git ignores them all).
+own="$(env -u GIT_CONFIG_COUNT git config --path --get core.hooksPath 2>/dev/null)"
+if [ -n "$own" ]; then
+  case "$own" in /*) ;; *) own="$top/$own" ;; esac
+else
+  own="$(git rev-parse --git-common-dir)/hooks"
+fi
+[ -x "$own/$hook" ] || exit 0
+if [ "$hook" = pre-push ]; then
+  printf '%s\n' "$input" | "$own/$hook" "$@"
+else
+  exec "$own/$hook" "$@"
+fi
+'''
+HOOK_NAMES = ("applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit",
+              "pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-commit",
+              "pre-rebase", "post-checkout", "post-merge", "pre-push", "post-rewrite",
+              "pre-auto-gc", "post-index-change", "reference-transaction")
+PROTECTED_BRANCHES = ("main", "master", "next")
+
+# Refresh the hour-long installation token this long before it would expire.
+TOKEN_REFRESH_SECS = 40 * 60
+
+
+class WorkerCredential:
+    """The run's GitHub identity: the org-watch App, as one repo, for one run.
+
+    A token for ONE repo with the worker permissions (github_app.mint_token),
+    written to a 0600 file that the gh shim and the git credential helper read
+    on every call. A thread mints a fresh one every TOKEN_REFRESH_SECS, because
+    a run may outlast the token's hour. Every token minted is revoked at the end.
+
+    The environment it adds makes git and gh act as the App's bot and nothing
+    else: commits authored by the bot and not signed (the signing key is the
+    user's own), SSH remotes rewritten to HTTPS, SSH itself refused, the user's
+    credential helpers and gh login out of reach. A worker that calls the user's
+    keychain on purpose still can: see KNOWN GAP.
+    """
+
+    def __init__(self, app_id: int, installation_id: int, repo: str, tmp: Path) -> None:
+        self.app_id, self.installation_id, self.repo = app_id, installation_id, repo
+        self.file = tmp / "worker-auth"
+        self.gh_config = tmp / "gh-config"
+        self.tokens: list[str] = []
+        self.refresh_errors = 0
+        self.default_branch = ""
+        self._stop = threading.Event()
+        self._lock = threading.Lock()  # a mint and close() never interleave
+        self._thread: threading.Thread | None = None
+        self._closed: int | None = None
+        self._draining = False  # set by close(), under the lock
+        self.name = self.email = ""
+
+    def start(self) -> None:
+        """Mint the first token, find the bot's identity and the repo's default
+        branch. Raises AppError or OSError; close() cleans up either way."""
+        self._mint()
+        tok = self.tokens[-1]
+        self.name, self.email = ga.worker_identity(self.app_id, tok)
+        repo = ga.call("GET", f"/repos/{self.repo}", tok) or {}
+        self.default_branch = str(repo.get("default_branch") or "")
+        if not self.default_branch:
+            raise ga.AppError(f"GitHub returned no default branch for {self.repo}")
+        self.gh_config.mkdir(mode=0o700)
+        self._thread = threading.Thread(target=self._refresh, daemon=True)
+        self._thread.start()
+
+    def _mint(self) -> None:
+        if self._stop.is_set():
+            return
+        # The network call runs outside the lock, so close() never waits on it.
+        tok = ga.mint_token(self.app_id, self.installation_id, self.repo)
+        with self._lock:
+            late = self._draining
+            if not late:
+                self.tokens.append(tok.value)  # recorded first: close() revokes it
+                part = self.file.with_suffix(".new")
+                fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(tok.value)
+                os.replace(part, self.file)  # readers see the old token or the new
+        if late:  # close() already ran: this one is never published, only revoked
+            try:
+                ga.revoke_token(tok.value)
+            except ga.AppError as exc:
+                h.warn(f"watch-tick {self.repo}: could not revoke a late worker token ({exc}); "
+                       "it expires within the hour")
+
+    def _refresh(self) -> None:
+        wait = TOKEN_REFRESH_SECS
+        while not self._stop.wait(wait):
+            try:
+                self._mint()
+                wait = TOKEN_REFRESH_SECS
+            except (ga.AppError, OSError) as exc:
+                # Loud, not fatal: the old token has minutes left. Try again
+                # each minute; when it ends, the worker's gh and git fail closed.
+                self.refresh_errors += 1
+                wait = 60
+                h.warn(f"watch-tick {self.repo}: could not refresh the worker token ({exc})")
+
+    def env(self, shim_dir: Path, protected: list[str]) -> dict[str, str]:
+        cfg = [
+            ("credential.helper", ""),                   # drop the repo's helpers...
+            ("credential.https://github.com.helper", ""),
+            ("credential.helper", "harness-worker"),     # ...and answer with the token
+            ("url.https://github.com/.insteadOf", "git@github.com:"),
+            ("url.https://github.com/.insteadOf", "ssh://git@github.com/"),
+            ("commit.gpgsign", "false"),                 # the signing key is the user's
+            ("tag.gpgsign", "false"),
+            ("gpg.program", "/usr/bin/false"),           # and an explicit -S fails
+            ("gpg.ssh.program", "/usr/bin/false"),
+            ("http.extraHeader", ""),                    # no Authorization header
+            ("core.askPass", "/usr/bin/false"),          # nothing asks a person
+        ]
+        if shutil.which("git-lfs"):  # `git lfs install` put these in the global config
+            cfg += [("filter.lfs.clean", "git-lfs clean -- %f"),
+                    ("filter.lfs.smudge", "git-lfs smudge -- %f"),
+                    ("filter.lfs.process", "git-lfs filter-process"),
+                    ("filter.lfs.required", "true")]
+        # HOOK_DISPATCH drops every pair to find the repo's own hooks path.
+        cfg.append(("core.hooksPath", str(shim_dir / "hooks")))
+        env = {"GIT_CONFIG_COUNT": str(len(cfg)),
+               "GIT_CONFIG_NOSYSTEM": "1",       # Xcode's system config adds osxkeychain
+               "GIT_CONFIG_GLOBAL": "/dev/null",  # the user's helpers, rewrites, signing key
+               "GIT_CONFIG_PARAMETERS": "",       # nothing inherited overrides the above
+               "GIT_ASKPASS": "/usr/bin/false", "SSH_ASKPASS": "/usr/bin/false",
+               "SSH_AUTH_SOCK": "",              # no agent holding the user's keys
+               "HARNESS_WORKER_PROTECTED": " ".join(
+                   sorted(set(protected) | {self.default_branch} - {""}))}
+        for i, (k, v) in enumerate(cfg):
+            env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = k, v
+        env.update(
+            HARNESS_WORKER_AUTH_FILE=str(self.file),
+            HARNESS_WORKER_IDENTITY=self.name,
+            GH_CONFIG_DIR=str(self.gh_config),  # no gh login to fall back on
+            GIT_SSH_COMMAND=str(shim_dir / "no-ssh"),
+            GIT_TERMINAL_PROMPT="0",
+            GIT_AUTHOR_NAME=self.name, GIT_AUTHOR_EMAIL=self.email,
+            GIT_COMMITTER_NAME=self.name, GIT_COMMITTER_EMAIL=self.email,
+        )
+        return env
+
+    def close(self) -> int:
+        """Stop refreshing, delete the file, revoke every token. Returns the
+        number that could not be revoked (they expire within the hour).
+        Safe to call twice: the second call returns the first's count."""
+        if self._closed is not None:
+            return self._closed
+        self._stop.set()
+        with self._lock:  # held only for file work, never for a network call
+            self._draining = True
+            tokens, self.tokens = list(self.tokens), []
+            try:
+                self.file.unlink(missing_ok=True)
+            except OSError as exc:
+                h.warn(f"watch-tick {self.repo}: could not delete the token file ({exc})")
+        failed = 0
+        for tok in tokens:
+            try:
+                ga.revoke_token(tok)
+            except ga.AppError as exc:
+                failed += 1
+                h.warn(f"watch-tick {self.repo}: could not revoke a worker token ({exc}); "
+                       "it expires within the hour")
+        self._closed = failed
+        return failed
 
 
 def org_dir() -> Path:
@@ -165,7 +414,8 @@ def take_slot(n: int) -> Any:
     return None
 
 
-def worker_env(policy: dict[str, Any], cost_file: Path, shim_dir: Path) -> dict[str, str]:
+def worker_env(policy: dict[str, Any], cost_file: Path, shim_dir: Path,
+               identity: dict[str, str] | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items()
            if k in KEEP_ENV or (not SECRET_ENV.search(k) and not k.startswith(("OTEL_", "AWS_")))}
     for k in list(env):
@@ -174,6 +424,7 @@ def worker_env(policy: dict[str, Any], cost_file: Path, shim_dir: Path) -> dict[
     env["PATH"] = f"{shim_dir}:{env.get('PATH', '/usr/bin:/bin')}"
     env.update(HARNESS_UNATTENDED="1", HARNESS_POLICY=json.dumps(policy),
                HARNESS_COST_FILE=str(cost_file))
+    env.update(identity or {})  # after the scrub: the run's own credential, by design
     return env
 
 
@@ -185,9 +436,30 @@ def write_shim(shim_dir: Path) -> None:
             real = str(cand)
             break
     shim_dir.mkdir(parents=True, exist_ok=True)
-    shim = shim_dir / "gh"
-    shim.write_text(GH_SHIM.replace("__REAL_GH__", real or "/usr/bin/false"))
-    shim.chmod(0o755)
+    for fname, body in (("gh", GH_SHIM.replace("__REAL_GH__", real or "/usr/bin/false")),
+                        ("git-credential-harness-worker", GIT_CRED_HELPER),
+                        ("no-ssh", NO_SSH)):
+        part = shim_dir / f".{fname}.{os.getpid()}"  # ticks run side by side: swap whole
+        part.write_text(body)
+        part.chmod(0o755)
+        os.replace(part, shim_dir / fname)
+    hooks = shim_dir / "hooks"
+    hooks.mkdir(exist_ok=True)
+    part = hooks / f".dispatch.{os.getpid()}"
+    part.write_text(HOOK_DISPATCH)
+    part.chmod(0o755)
+    os.replace(part, hooks / "dispatch")
+    for hook in HOOK_NAMES:
+        tmp_link = hooks / f".{hook}.{os.getpid()}"
+        tmp_link.unlink(missing_ok=True)
+        tmp_link.symlink_to("dispatch")
+        os.replace(tmp_link, hooks / hook)  # never missing, even while another tick writes
+
+
+def protected_branches(rec: dict[str, Any]) -> list[str]:
+    """Branches an App run may not push to: the usual long-lived names and the
+    trusted branch. WorkerCredential adds the default branch, read from GitHub."""
+    return sorted(b for b in set(PROTECTED_BRANCHES) | {str(rec.get("branch") or "")} if b)
 
 
 def git(repo: Path, *args: str) -> subprocess.CompletedProcess:
@@ -270,7 +542,14 @@ def kill_group(proc: subprocess.Popen) -> None:
             continue
 
 
+def _on_term(signum: int, frame: Any) -> None:
+    raise SystemExit(128 + signum)
+
+
 def main(argv: list[str]) -> int:
+    # launchd stops a job with SIGTERM. Turned into SystemExit, it runs the
+    # finally blocks: the worker is killed and its App tokens are revoked.
+    signal.signal(signal.SIGTERM, _on_term)
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__, file=sys.stderr)
         return 2
@@ -343,33 +622,64 @@ def main(argv: list[str]) -> int:
         cost_file = Path(tmp) / "cost.json"
         shim_dir = org_dir() / "shim"
         write_shim(shim_dir)
-        timeout = min(settings.worker_timeout,
-                      int(os.environ.get("HARNESS_WATCH_TICK_TIMEOUT", settings.worker_timeout)))
-        started = time.monotonic()
-        proc = subprocess.Popen([str(target)], cwd=str(repo),
-                                env=worker_env(policy, cost_file, shim_dir),
-                                start_new_session=True)
-        # So `bin/org-watch off` can find and kill this run's process group: it
-        # is a session of its own, so unloading the launchd job does not end it.
-        running = org_dir() / "running" / f"{name}.json"
-        running.parent.mkdir(parents=True, exist_ok=True)
-        running.write_text(json.dumps({"pid": proc.pid, "repo": name,
-                                       "lstart": process_start(proc.pid)}))
-        timed_out = False
+        cred: WorkerCredential | None = None
+        identity: dict[str, str] = {}
         try:
-            code = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            kill_group(proc)
-            code = proc.returncode if proc.returncode is not None else -9
-        running.unlink(missing_ok=True)
-        duration = round(time.monotonic() - started, 1)
-        cost: float | None = None
-        try:
-            cost = float(json.loads(cost_file.read_text())["cost_usd"])
-        except (OSError, ValueError, KeyError, TypeError):
-            h.warn(f"watch-tick {name}: the poll script wrote no cost to HARNESS_COST_FILE; "
-                   "unknown spend counts as the day's budget")
+            # 6. identity. With an App configured, the run acts as the App or not at
+            # all. Without one it acts as this machine's user, loudly.
+            if settings.app_id and settings.app_installation_id:
+                cred = WorkerCredential(settings.app_id, settings.app_installation_id,
+                                        str(rec.get("full_name") or ""), Path(tmp))
+                try:
+                    if not cred.repo or "/" not in cred.repo:
+                        raise ga.AppError("the repo's state record has no owner/name")
+                    cred.start()
+                except (ga.AppError, OSError) as exc:
+                    cred.close()
+                    slot.close()
+                    return skip(name, f"cannot get the worker's App token ({exc}); "
+                                      "check `bin/org-watch app check`", 1)
+                identity = cred.env(shim_dir, protected_branches(rec))
+            else:
+                h.warn(f"watch-tick {name}: no org_watch.app; this run acts as this machine's "
+                       "user (`bin/org-watch app setup`)")
+            timeout = min(settings.worker_timeout,
+                          int(os.environ.get("HARNESS_WATCH_TICK_TIMEOUT", settings.worker_timeout)))
+            started = time.monotonic()
+            proc = subprocess.Popen([str(target)], cwd=str(repo),
+                                    env=worker_env(policy, cost_file, shim_dir, identity),
+                                    start_new_session=True)
+            # So `bin/org-watch off` can find and kill this run's process group: it
+            # is a session of its own, so unloading the launchd job does not end it.
+            running = org_dir() / "running" / f"{name}.json"
+            running.parent.mkdir(parents=True, exist_ok=True)
+            running.write_text(json.dumps({"pid": proc.pid, "repo": name,
+                                           "lstart": process_start(proc.pid)}))
+            timed_out = False
+            try:
+                code = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                kill_group(proc)
+                code = proc.returncode if proc.returncode is not None else -9
+            except BaseException:  # SIGTERM (see main) or an error: the token dies, so does the run
+                kill_group(proc)
+                raise
+            finally:
+                unrevoked = cred.close() if cred else 0
+            running.unlink(missing_ok=True)
+            duration = round(time.monotonic() - started, 1)
+            cost: float | None = None
+            try:
+                cost = float(json.loads(cost_file.read_text())["cost_usd"])
+            except (OSError, ValueError, KeyError, TypeError):
+                h.warn(f"watch-tick {name}: the poll script wrote no cost to HARNESS_COST_FILE; "
+                       "unknown spend counts as the day's budget")
+        finally:
+            # Every path out -- a skip, an exception, SIGTERM -- revokes. A no-op
+            # when the run's own close() already did it.
+            if cred:
+                cred.close()
     slot.close()
     pushed: list[str] = []
     if unprotected:
@@ -384,7 +694,10 @@ def main(argv: list[str]) -> int:
             revoke(name, f"could not confirm no direct push to {rec['branch']}: {exc}")
             pushed = ["unknown"]
     record(repo=name, outcome="ran", exit=code, duration_s=duration, cost_usd=cost,
-           timed_out=timed_out, direct_push=pushed or None)
+           timed_out=timed_out, direct_push=pushed or None,
+           identity=cred.name if cred else "machine-user",
+           token_refresh_errors=(cred.refresh_errors if cred else None) or None,
+           tokens_unrevoked=unrevoked or None)
     if timed_out:
         h.warn(f"watch-tick {name}: killed after {timeout}s")
     return code if code >= 0 else 1
