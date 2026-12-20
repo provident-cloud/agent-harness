@@ -162,10 +162,24 @@ PR or no tries left. With no issue to work on, it exits with cost 0.
 
 The worker creates its own worktree in a temporary folder outside the checkout.
 Claude edits and commits there. It does not switch the user's checkout. The
-worker then runs the gate, if set. If the gate passes, the worker pushes
-`agent/issue-N` and opens a PR against the base branch. With no gate, it pushes
-after Claude commits. With no new commit or a failed gate, it comments on the
-issue and stops. It never merges. It removes its worktree when the run ends.
+base branch's project config has not had key-2 review. The worker does not load
+it: Claude gets `--setting-sources user --strict-mcp-config`.
+
+The worker resets the worktree to HEAD and removes all uncommitted files before
+the gate runs. The gate runs PR code, like CI. Its environment has no App token
+or token file path, and git has no credential helper. It still runs as the same macOS
+user, so the token file is still readable. This is a known limit.
+
+If the gate passes, the worker pushes the checked commit to `agent/issue-N`
+and opens a PR against the base branch. A gate that changes the tree or HEAD
+stops the push. With no gate, the worker pushes after Claude commits. With no
+new commit, a failed gate, or a gate timeout, it comments on the issue and stops.
+It never merges. It removes its worktree when the run ends.
+
+If a push succeeds but PR creation fails, the next tick creates the PR for that
+branch. It does not run the agent or count a new try. It reports cost 0.
+If that branch already had a PR that a person closed, the worker skips the
+issue. A person deletes the branch to let the worker try again.
 
 Set these keys in the signed enablement file:
 
