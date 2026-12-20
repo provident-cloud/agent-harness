@@ -12,23 +12,27 @@ by a listed author, has no open PR and has not used its tries. Hand it to
 It never merges and never pushes to the default branch; the harness enforces
 both as well, so this is a second line, not the only one.
 
-Copy it to .claude/dev-loop/poll and adapt it. The policy is yours: this file
+Most repos should use the standard worker instead. For a custom worker,
+copy this to .claude/dev-loop/poll and adapt it. The policy is yours: this file
 lives in your repo, not in the harness.
 """
 import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 policy = json.loads(os.environ["HARNESS_POLICY"])
 cost_file = Path(os.environ["HARNESS_COST_FILE"])
-tries_file = Path(".git") / "agent-tries.json"  # inside .git: never committed
+common = subprocess.run(["git", "rev-parse", "--git-common-dir"], capture_output=True,
+                        text=True, check=True, timeout=60).stdout.strip()
+tries_file = Path(common).resolve() / "agent-tries.json"  # shared by worktrees; never committed
 tries = json.loads(tries_file.read_text()) if tries_file.exists() else {}
 
 
 def gh(*args: str) -> list:
-    out = subprocess.run(["gh", *args], capture_output=True, text=True, check=True).stdout
+    out = subprocess.run(["gh", *args], capture_output=True, text=True, check=True, timeout=60).stdout
     return json.loads(out or "[]")
 
 
@@ -59,20 +63,43 @@ if pick is None:
 n = str(pick["number"])
 tries[n] = tries.get(n, 0) + 1
 tries_file.write_text(json.dumps(tries))
-prompt = (f"Fix GitHub issue #{n} ({pick['title']}). Read it with `gh issue view {n}`. "
-          f"Work on a new branch named agent/issue-{n}. Run the repo's tests. Push that "
-          f"branch and open a pull request that says 'Fixes #{n}'. Never push to the "
-          "default branch. Never merge. If you cannot fix it, comment on the issue why.")
-p = subprocess.run(["claude", "-p", prompt, "--output-format", "json",
-                    "--permission-mode", "acceptEdits",
-                    "--allowedTools", "Read Edit Write Bash(git:*) Bash(gh issue:*) "
-                    "Bash(gh pr create:*) Bash(gh pr view:*)"],
-                   capture_output=True, text=True)
-try:
-    result = json.loads(p.stdout)
-except ValueError:
-    print(p.stderr[-500:], file=sys.stderr)
-    sys.exit(1)  # no cost written: watch-tick counts the day as spent
-done(float(result.get("total_cost_usd") or 0))
-print(f"issue #{n}: try {tries[n]}, error={result.get('is_error')}")
-sys.exit(1 if result.get("is_error") else 0)
+base = os.environ.get("HARNESS_BASE_BRANCH") or (policy.get("worker") or {}).get("base_branch")
+if not base:
+    base = subprocess.run(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+                          capture_output=True, text=True, check=True,
+                          timeout=60).stdout.strip().removeprefix("origin/")
+with tempfile.TemporaryDirectory(prefix="custom-poll-") as tmp:
+    wt = Path(tmp) / "wt"
+    try:
+        subprocess.run(["git", "fetch", "origin", base], check=True, timeout=300)
+        subprocess.run(["git", "worktree", "add", "-B", f"agent/issue-{n}", str(wt),
+                        f"origin/{base}"], check=True, timeout=300)
+        gate = "scripts/gate.sh" if (wt / "scripts/gate.sh").is_file() else ""
+        prompt = (f"Fix GitHub issue #{n} ({pick['title']}). Read it with `gh issue view {n}`. "
+                  f"You are already on branch agent/issue-{n} in the current directory. "
+                  "Do not create worktrees or switch branches. Run the repo's tests. "
+                  "Run any check from the current directory, never with cd or a pipe. "
+                  + (f"Run exactly `{gate}` and require success before push. " if gate else "")
+                  + f"Commit, push this branch and open a PR with `gh pr create --base {base}` "
+                  f"that says 'Fixes #{n}'. Never push to the base branch. Never merge. "
+                  "If you cannot fix it, comment on the issue why.")
+        allowed = ("Read Edit Write Glob Grep Bash(git:*) Bash(gh issue:*) "
+                   "Bash(gh pr create:*) Bash(gh pr view:*)")
+        if gate:
+            allowed += f" Bash({gate}:*)"
+        p = subprocess.run(["claude", "-p", prompt, "--output-format", "json",
+                            "--permission-mode", "acceptEdits", "--allowedTools", allowed],
+                           cwd=wt, capture_output=True, text=True, timeout=2700)
+        try:
+            result = json.loads(p.stdout)
+        except ValueError:
+            print(p.stderr[-500:], file=sys.stderr)
+            sys.exit(1)  # no cost written: watch-tick counts the day as spent
+        done(float(result.get("total_cost_usd") or 0))
+        print(f"issue #{n}: try {tries[n]}, error={result.get('is_error')}")
+        sys.exit(1 if result.get("is_error") else 0)
+    finally:
+        try:
+            subprocess.run(["git", "worktree", "remove", "--force", str(wt)], timeout=60)
+        finally:
+            subprocess.run(["git", "worktree", "prune"], timeout=60)

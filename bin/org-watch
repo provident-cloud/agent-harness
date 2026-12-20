@@ -86,7 +86,7 @@ examples
   bin/org-watch tick                        discover, then clone candidates into quarantine
   bin/org-watch verify --repo NAME          re-check key 1 for one repo now
   bin/org-watch trust --repo NAME           key 2: review and trust a pending repo (interactive)
-  bin/org-watch scaffold --repo PATH        example enablement file + poll script on a branch
+  bin/org-watch scaffold --repo PATH        standard worker enablement file on a branch
   bin/org-watch install                     the LaunchAgent: a tick every org_watch.interval
   bin/org-watch uninstall                   remove it and every managed watch (state stays)
   bin/org-watch status                      state, slots, runs and spend today
@@ -921,6 +921,12 @@ def cmd_trust(args: argparse.Namespace) -> int:
     h.info(f"  policy     issues by {', '.join(k1.policy['issue_authors'])} "
            f"labelled {k1.policy['label']!r}; up to ${k1.policy['daily_usd']:g} and "
            f"{k1.policy['daily_runs']} runs a day")
+    worker = h.worker_of(k1.policy)
+    if worker["kind"] == "standard":
+        h.info(f"  worker     standard, base {worker['base_branch'] or branch}, "
+               f"gate {worker['gate'] or 'none'}")
+    else:
+        h.info(f"  worker     script ({settings.worker_script})")
     h.info(f"  surface    {len(paths)} file(s), fingerprint {digest[:12]}. Read them before "
            "you trust them:")
     for path in paths:
@@ -1365,6 +1371,12 @@ def reconcile_watches(settings: h.OrgWatchSettings, state: dict[str, Any],
                         detail=(p.stderr or "")[-300:])
     count = len([n for n in have if n in want])
     for name, rec in sorted(want.items()):
+        try:
+            worker = h.worker_of((rec.get("key1") or {}).get("policy") or {})
+        except h.HarnessError as exc:
+            out[name] = "bad-policy"
+            h.warn(f"{name}: {exc}; no watch installed")
+            continue
         if name in have:
             continue
         if count >= settings.limits.max_managed_watches:
@@ -1372,8 +1384,8 @@ def reconcile_watches(settings: h.OrgWatchSettings, state: dict[str, Any],
             h.warn(f"{name}: trusted, but max_managed_watches "
                    f"({settings.limits.max_managed_watches}) is reached; no watch")
             continue
-        script = Path(rec["path"]) / settings.worker_script
-        if not os.access(script, os.X_OK):
+        script = "@standard" if worker["kind"] == "standard" else settings.worker_script
+        if worker["kind"] == "script" and not os.access(Path(rec["path"]) / script, os.X_OK):
             out[name] = "no-script"
             h.warn(f"{name}: trusted, but {settings.worker_script} is missing or not executable")
             continue
@@ -1381,7 +1393,7 @@ def reconcile_watches(settings: h.OrgWatchSettings, state: dict[str, Any],
             out[name] = "would-install"
             continue
         p = subprocess.run([issue_watch, "install", "--repo", rec["path"], "--managed-by",
-                            "org-watch", "--script", settings.worker_script,
+                            "org-watch", "--script", script,
                             "--interval", str(settings.worker_interval), "--name", name],
                            capture_output=True, text=True, timeout=300)
         ok = p.returncode == 0
@@ -1395,7 +1407,7 @@ def reconcile_watches(settings: h.OrgWatchSettings, state: dict[str, Any],
 
 
 def cmd_scaffold(args: argparse.Namespace) -> int:
-    """Put the example enablement file and poll script on a new branch. Never commits:
+    """Put enablement and an optional custom poll on a new branch. Never commits:
     key 1 is an approver's OWN signed commit, so the commit is theirs to make."""
     settings = h.org_watch_settings()
     repo = Path(args.repo).expanduser().resolve()
@@ -1416,21 +1428,24 @@ def cmd_scaffold(args: argparse.Namespace) -> int:
         authors = ", ".join(settings.approvers) or "your-login"
         text = text.replace("issue_authors: [alice, bob]", f"issue_authors: [{authors}]")
         text = text.replace("Fictional example (Acme).", "Written by bin/org-watch scaffold.")
+        if args.custom_poll:
+            text = text.replace("kind: standard", "kind: script")
         enable.parent.mkdir(parents=True, exist_ok=True)
         enable.write_text(text)
         wrote.append(settings.enablement_file)
-    if not poll.exists():
+    if args.custom_poll and not poll.exists():
         poll.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src / "poll", poll)
         poll.chmod(0o755)
         wrote.append(settings.worker_script)
     if not wrote:
-        h.info("both files already exist; nothing written")
+        h.info("requested files already exist; nothing written")
     for f in wrote:
         h.ok(f"wrote {f}")
     h.info("")
     h.info("Next, as an approver (" + (", ".join(settings.approvers) or "none set") + "):")
-    h.info(f"  1. Read both files. Edit issue_authors, label and limits.")
+    read = "the enablement file and poll" if args.custom_poll else "the enablement file"
+    h.info(f"  1. Read {read}. Edit issue_authors, label, limits and worker.")
     h.info(f"  2. git -C {repo} add -A && git -C {repo} commit -S -m 'Enable unattended work'")
     h.info("     (-S: key 1 needs a signed commit, with an email linked to your GitHub account)")
     h.info(f"  3. Push {branch}, open a pull request, merge it to the default branch.")
@@ -1799,10 +1814,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     tr = sub.add_parser("trust", help="key 2: a person at this terminal trusts a pending repo")
     tr.add_argument("--repo", required=True, metavar="NAME")
     tr.set_defaults(func=cmd_trust)
-    sc = sub.add_parser("scaffold", help="put an example enablement file and poll script "
+    sc = sub.add_parser("scaffold", help="put standard worker enablement "
                         "on a new branch of a checkout (never commits)")
     sc.add_argument("--repo", required=True, metavar="PATH")
     sc.add_argument("--branch", default="agent/enable-autonomy")
+    sc.add_argument("--custom-poll", action="store_true",
+                    help="also write an example poll and select worker kind script")
     sc.set_defaults(func=cmd_scaffold)
     ins = sub.add_parser("install", help="install the org-watch LaunchAgent (needs enabled)")
     ins.set_defaults(func=cmd_install)
