@@ -126,6 +126,14 @@ checks:
       be minted.
     timeout: 600
 
+  - id: org-watch-worker
+    run: python3 -I "$HARNESS_ROOT/evals/checks/org_watch_worker.py"
+    trap: >
+      The standard worker edits the user's checkout, takes an ineligible
+      issue, pushes a failed gate or an empty change, opens a PR against the
+      wrong base, hides an unknown cost, or leaves its worktree behind.
+    timeout: 600
+
   - id: org-watch-off
     run: python3 -I "$HARNESS_ROOT/evals/checks/org_watch_off.py"
     trap: >

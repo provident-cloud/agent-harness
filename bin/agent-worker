@@ -1,0 +1,153 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Fix one eligible issue in a temporary worktree, then gate and open a PR.
+
+watch-tick supplies HARNESS_POLICY, HARNESS_COST_FILE and HARNESS_BASE_BRANCH.
+Tries stay in git's common directory; the user's checkout stays untouched.
+"""
+import json
+import math
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+# watch-tick's worker.timeout (default 1 h) is the real limit: it sends TERM to
+# the whole group, and _on_term turns that into the cleanup below.
+CLAUDE_TIMEOUT = 45 * 60
+GATE_TIMEOUT = 45 * 60
+
+
+def run(*args: str, cwd: Path | None = None, timeout: int = 120,
+        check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(args, cwd=cwd, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                          timeout=timeout, check=check)
+
+
+def gh(*args: str) -> list:
+    return json.loads(run("gh", *args).stdout or "[]")
+
+
+def _on_term(signum: int, frame: object) -> None:
+    raise SystemExit(1)  # so `finally` removes the worktree; no cost: unknown is spent
+
+
+def main() -> int:
+    signal.signal(signal.SIGTERM, _on_term)
+    tmp = None
+    cost = None
+    try:
+        base = os.environ.get("HARNESS_BASE_BRANCH", "")
+        if not base.strip():
+            raise ValueError("HARNESS_BASE_BRANCH is required")
+        policy = json.loads(os.environ["HARNESS_POLICY"])
+        cost_file = Path(os.environ["HARNESS_COST_FILE"])
+        gate = policy.get("worker", {}).get("gate", "")
+        if (not isinstance(gate, str) or len(gate) > 200 or ".." in gate
+                or Path(gate).is_absolute() or gate.startswith("-")
+                or any(c.isspace() for c in gate)):
+            raise ValueError("worker gate must be a relative path without '..', leading '-' or whitespace")
+        common = Path(run("git", "rev-parse", "--git-common-dir").stdout.strip()).resolve()
+        tries_file = common / "agent-tries.json"
+        tries = json.loads(tries_file.read_text()) if tries_file.exists() else {}
+        issues = []
+        for author in policy["issue_authors"]:
+            issues += gh("issue", "list", "--state", "open", "--label", policy["label"],
+                         "--author", author, "--json", "number,title,createdAt")
+        busy = {pr["headRefName"] for pr in gh("pr", "list", "--state", "open",
+                                             "--json", "body,headRefName")}
+        pick = None
+        for issue in sorted(issues, key=lambda i: i["createdAt"]):
+            n = str(issue["number"])
+            if f"agent/issue-{n}" not in busy and tries.get(n, 0) < policy["max_tries_per_issue"]:
+                pick = issue
+                break
+        if pick is None:
+            print("nothing to do")
+            cost = 0
+            return 0
+
+        n = str(pick["number"])
+        branch = f"agent/issue-{n}"
+        tries[n] = tries.get(n, 0) + 1
+        tries_file.write_text(json.dumps(tries))
+        run("git", "fetch", "origin", base, timeout=300)
+        # A caller's TMPDIR may point inside its checkout. Keep our work outside it.
+        tmp = Path(tempfile.mkdtemp(prefix="agent-worker-", dir="/tmp"))
+        wt = tmp / "wt"
+        run("git", "worktree", "prune")  # a killed run's stale entry would block -B
+        run("git", "worktree", "add", "-B", branch, str(wt), f"origin/{base}")
+        prompt = (f"Fix GitHub issue #{n} ({pick['title']}). Read it with `gh issue view {n}`. "
+                  f"You are already on branch {branch} in the current directory. "
+                  "Do not create worktrees or switch branches. Commit your change. "
+                  "Do NOT push and do NOT open a PR; the worker does that. Never merge. "
+                  "If you cannot fix it, say why in your final message.")
+        allowed = ("Read Edit Write Glob Grep Bash(git add:*) Bash(git commit:*) "
+                   "Bash(git status:*) Bash(git diff:*) Bash(git log:*) Bash(gh issue view:*)")
+        if gate:
+            prompt += f" Run the gate as exactly `{gate}` from the current directory (never cd, never pipe)."
+            allowed += f" Bash({gate}:*)"
+        p = run("claude", "-p", prompt, "--output-format", "json", "--permission-mode",
+                "acceptEdits", "--allowedTools", allowed, cwd=wt,
+                timeout=CLAUDE_TIMEOUT, check=False)
+        try:
+            result = json.loads(p.stdout)
+            reported_cost = float(result["total_cost_usd"])
+            if not math.isfinite(reported_cost) or reported_cost < 0:
+                raise ValueError("invalid cost")
+        except (ValueError, TypeError, KeyError):
+            print("agent-worker: unreadable Claude result or cost", file=sys.stderr)
+            print(p.stderr[-1500:], file=sys.stderr)
+            return 1  # unknown cost: watch-tick counts the day as spent
+        cost = reported_cost
+        print(f"issue #{n}: try {tries[n]}, error={result.get('is_error')}")
+        if p.returncode or result.get("is_error"):
+            print(p.stderr[-1500:], file=sys.stderr)
+            return 1
+
+        message = str(result.get("result") or "")[:1500]
+        commits = int(run("git", "rev-list", "--count", f"origin/{base}..{branch}", cwd=wt).stdout)
+        if not commits:
+            run("gh", "issue", "comment", n, "--body",
+                f"The worker made no change for this issue.\n\n{message}")
+            return 0
+        if gate:
+            # Run the executable directly; no shell, cd prefix or pipeline.
+            p = subprocess.run([str(wt / gate)], cwd=wt, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True, timeout=GATE_TIMEOUT)
+            if p.returncode:
+                tail = "\n".join(p.stdout.splitlines()[-40:])
+                run("gh", "issue", "comment", n, "--body", f"The worker's gate failed.\n\n{tail}")
+                return 0
+        run("git", "push", "-u", "origin", f"HEAD:refs/heads/{branch}", cwd=wt, timeout=300)
+        run("gh", "pr", "create", "--base", base, "--head", branch,
+            "--title", pick["title"], "--body", f"Fixes #{n}\n\n{message}", cwd=wt)
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        print(f"agent-worker: {exc}", file=sys.stderr)
+        if isinstance(exc, subprocess.CalledProcessError):
+            print((exc.stderr or "")[-1500:], file=sys.stderr)
+        return 1
+    finally:
+        if tmp is not None:
+            for args in (("git", "worktree", "remove", "--force", str(tmp / "wt")),
+                         None, ("git", "worktree", "prune")):
+                try:
+                    if args is None:
+                        shutil.rmtree(tmp)
+                    else:
+                        run(*args)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    print(f"agent-worker: cleanup failed: {exc}", file=sys.stderr)
+        if cost is not None:
+            cost_file.write_text(json.dumps({"cost_usd": cost}))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
