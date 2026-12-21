@@ -7,13 +7,16 @@ Exit 0 pass, 1 fail, 77 when uv or git is unavailable.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 TARGET = Path(os.environ.get("HARNESS_EVAL_TARGET") or os.getcwd()).resolve()
@@ -33,18 +36,48 @@ POLICY = {"label": "agent-ready", "issue_authors": ["acme-maintainer"],
           "max_tries_per_issue": 2}
 
 FAKE_GH = r'''#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 a = sys.argv[1:]
 out = Path(os.environ["OUT"])
-with (out / "gh.jsonl").open("a") as f:
-    f.write(json.dumps({"argv": a, "cwd": os.getcwd()}) + "\n")
 def opt(flag): return a[a.index(flag) + 1]
+stdin = sys.stdin.read() if (not sys.stdin.isatty() or any(
+    flag in a and opt(flag) == "-" for flag in ("--input", "--body-file"))) else ""
+row = {"argv": a, "cwd": os.getcwd(), "stdin": stdin}
+with (out / "gh.jsonl").open("a") as f:
+    f.write(json.dumps(row) + "\n")
+with (out / "events.jsonl").open("a") as f:
+    f.write(json.dumps({"tool": "gh", **row}) + "\n")
 fixture = json.loads((out / "fixture.json").read_text())
+status = a[:1] in (["label"], ["api"]) or a[:2] == ["issue", "edit"]
+if status and os.environ.get("TEST_STATUS_HANG") == "1":
+    time.sleep(30)
+if status and os.environ.get("TEST_STATUS_FAIL") == "1":
+    sys.exit(1)
 if a[:2] in (["issue", "list"], ["pr", "list"]):
-    if "--limit" not in a or opt("--limit") != ("1" if "--head" in a else "1000"):
+    limit = "1" if "--head" in a else "1000"
+    if a[:2] == ["issue", "list"] and opt("--label") == "agent:running":
+        limit = "100"
+    if "--limit" not in a or opt("--limit") != limit:
         sys.exit(2)
-if a[:2] == ["issue", "list"]:
+if a[:2] == ["label", "list"]:
+    assert opt("--limit") == "200" and opt("--json") == "name"
+    print(json.dumps(fixture.get("labels", [])))
+elif a[:2] in (["label", "create"], ["issue", "edit"]):
+    sys.exit(0)
+elif a[:1] == ["api"]:
+    assert opt("--input") == "-"
+    method = opt("--method")
+    import re
+    pattern = (r"repos/\{owner\}/\{repo\}/issues/\d+/comments" if method == "POST"
+               else r"repos/\{owner\}/\{repo\}/issues/comments/\d+")
+    assert method in ("POST", "PATCH") and any(re.fullmatch(pattern, arg) for arg in a)
+    assert isinstance(json.loads(stdin)["body"], str)
+    print(json.dumps({"id": 99} if method == "POST" else {}))
+elif a[:2] == ["issue", "list"] and opt("--label") == "agent:running":
+    assert opt("--state") == "all" and opt("--json") == "number"
+    print(json.dumps(fixture.get("running", [])))
+elif a[:2] == ["issue", "list"]:
     assert opt("--state") == "open" and opt("--label") == "agent-ready"
     print(json.dumps([i for i in fixture["issues"] if i["author"] == opt("--author")]))
 elif a[:2] == ["pr", "list"] and "--head" in a:
@@ -66,12 +99,14 @@ else:
 '''
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
-import json, os, subprocess, sys
+import json, os, subprocess, sys, time
 from pathlib import Path
 def git(*a):
     return subprocess.run(["git", *a], check=True, capture_output=True,
                           text=True, timeout=120).stdout.strip()
 common = Path(git("rev-parse", "--git-common-dir")).resolve()
+with (Path(os.environ["OUT"]) / "events.jsonl").open("a") as f:
+    f.write(json.dumps({"tool": "claude", "branch": git("branch", "--show-current")}) + "\n")
 with (Path(os.environ["OUT"]) / "claude.jsonl").open("a") as f:
     f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(),
                         "path": os.environ["PATH"],
@@ -94,14 +129,23 @@ if mode in ("edit-gate", "edit-gate-dirty"):
     if mode == "edit-gate":
         git("add", "scripts/gate.sh")
         git("commit", "-qm", "Loosen the acme gate")
-if mode in ("commit", "commit-dirty", "edit-gate-dirty"):
+if mode in ("commit", "commit-dirty", "edit-gate-dirty", "leak-commit", "slow-commit"):
     Path("work.txt").write_text("fixed the acme issue\n")
     git("add", "work.txt")
     git("commit", "-qm", "Fix the acme issue")
 if mode == "commit-dirty":
     Path("extra.txt").write_text("acme uncommitted file\n")
+if mode == "slow-commit":
+    time.sleep(4)
+with (Path(os.environ["OUT"]) / "events.jsonl").open("a") as f:
+    f.write(json.dumps({"tool": "claude-finished"}) + "\n")
+message = "Fixed the acme issue." if mode in ("commit", "slow-commit") else "Cannot fix the acme issue."
+if mode in ("leak", "leak-commit"):
+    message = ("ghs_" + "A" * 36 + " "
+               + os.environ["TEST_SECRET"]
+               + " @acme-maintainer")
 print(json.dumps({"is_error": mode == "is_error", "total_cost_usd": 0.25,
-                  "result": "Fixed the acme issue." if mode == "commit" else "Cannot fix the acme issue."}))
+                  "result": message}))
 '''
 
 GATE = r'''#!/usr/bin/env python3
@@ -133,18 +177,29 @@ def check(name: str, cond: object, detail: str = "") -> None:
         FAILS.append(name)
 
 
+@contextmanager
+def case(name: str):
+    """An unexpected result fails this case, without hiding later cases."""
+    try:
+        yield
+    except Exception as exc:
+        check(name, False, f"{type(exc).__name__}: {exc}")
+
+
 def git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=cwd, env=GENV, check=True,
                           capture_output=True, text=True, timeout=120).stdout.strip()
 
 
-def issue(n: int = 1, author: str = "acme-maintainer") -> dict:
+def issue(n: int = 1, author: str = "acme-maintainer", labels: tuple = ()) -> dict:
     return {"number": n, "title": f"Fix acme issue {n}", "author": author,
-            "createdAt": f"2026-01-{n:02d}T00:00:00Z"}
+            "createdAt": f"2026-01-{n:02d}T00:00:00Z",
+            "labels": [{"name": label} for label in labels]}
 
 
 def setup(name: str, issues: list | None = None, prs: list | None = None,
-          closed: list | None = None) -> None:
+          closed: list | None = None, labels: list | None = None,
+          running: list | None = None) -> None:
     global REPO, BARE, OUT, COST, TRIES, BEFORE, BASES, WORKTREES
     case = TMP / name
     case.mkdir()
@@ -159,7 +214,8 @@ def setup(name: str, issues: list | None = None, prs: list | None = None,
     WORKTREES = git(REPO, "worktree", "list", "--porcelain")
     BASES = git(BARE, "show-ref", "--heads", "main", "next")
     (OUT / "fixture.json").write_text(json.dumps({"issues": [issue()] if issues is None else issues,
-                                                "prs": prs or [], "closed": closed or []}))
+                                                "prs": prs or [], "closed": closed or [],
+                                                "labels": labels or [], "running": running or []}))
 
 
 def tick_env(mode: str = "commit", gate: str = "", **extra: str) -> dict:
@@ -191,6 +247,93 @@ def rows(tool: str) -> list[dict]:
 
 def calls(*args: str) -> list[list[str]]:
     return [r["argv"] for r in rows("gh") if r["argv"][:len(args)] == list(args)]
+
+
+def option(argv: list[str], flag: str) -> str | None:
+    return argv[argv.index(flag) + 1] if flag in argv else None
+
+
+def api_rows(method: str) -> list[dict]:
+    return [r for r in rows("gh") if r["argv"][:1] == ["api"]
+            and option(r["argv"], "--method") == method]
+
+
+def posts() -> list[str]:
+    return [json.loads(r["stdin"])["body"] for r in api_rows("POST")]
+
+
+def patches() -> list[str]:
+    return [json.loads(r["stdin"])["body"] for r in api_rows("PATCH")]
+
+
+def failure_comments() -> list[str]:
+    return [body for body in posts() if not body.startswith("**Agent worker**")]
+
+
+def edits() -> list[list[str]]:
+    return calls("issue", "edit")
+
+
+def labels(argv: list[str], flag: str) -> set[str]:
+    return {label for i, arg in enumerate(argv) if arg == flag
+            for label in argv[i + 1].split(",")}
+
+
+def adds(argv: list[str]) -> set[str]:
+    return labels(argv, "--add-label")
+
+
+def removes(argv: list[str]) -> set[str]:
+    return labels(argv, "--remove-label")
+
+
+def label_edit(n: int = 1, add: tuple = (), remove: tuple = ()) -> bool:
+    return any(a[2] == str(n) and set(add) <= adds(a) and set(remove) <= removes(a)
+               for a in edits())
+
+
+def never_added(label: str, n: int = 1) -> bool:
+    return not any(a[2] == str(n) and label in adds(a) for a in edits())
+
+
+def stopped() -> bool:
+    return label_edit(remove=("agent:running",)) and never_added("agent:complete")
+
+
+def pr_body() -> str:
+    creates = [r for r in rows("gh") if r["argv"][:2] == ["pr", "create"]]
+    if len(creates) != 1:
+        return ""
+    row = creates[0]
+    if option(row["argv"], "--body-file") == "-":
+        return row["stdin"]
+    return option(row["argv"], "--body") or ""
+
+
+def pr_argv_without_body() -> list[list[str]]:
+    """Keep recovery's exact argument check, allowing either body transport."""
+    result = []
+    for argv in calls("pr", "create"):
+        args = list(argv)
+        flag = "--body-file" if "--body-file" in args else "--body"
+        if flag in args:
+            i = args.index(flag)
+            del args[i:i + 2]
+        result.append(args)
+    return result
+
+
+def outside_fences(body: str) -> str:
+    """Remove complete backtick fences, including fences longer than three."""
+    return re.sub(r"(?m)^(`{3,})[^\n]*\n[\s\S]*?^\1[ \t]*(?:\n|$)", "", body)
+
+
+def tries() -> dict:
+    return json.loads(TRIES.read_text())
+
+
+def try_counts(data: dict) -> dict:
+    return {k: v for k, v in data.items() if not k.startswith("_")}
 
 
 def cost() -> float | None:
@@ -246,210 +389,401 @@ try:
     git(SEED, "commit", "-qm", "Acme gate on next")
     git(SEED, "checkout", "-q", "main")
 
-    setup("nothing-to-do", issues=[])
-    p = tick()
-    check("nothing-to-do", p.returncode == 0 and "nothing to do" in p.stdout
-          and cost() == 0 and not rows("claude") and not TRIES.exists() and clean(), p.stderr)
+    with case("nothing-to-do"):
+        setup("nothing-to-do", issues=[])
+        p = tick()
+        check("nothing-to-do", p.returncode == 0 and "nothing to do" in p.stdout
+              and cost() == 0 and not rows("claude") and not TRIES.exists() and clean()
+              and not calls("label") and not edits() and not calls("api"), p.stderr)
 
-    setup("happy-path", issues=[issue(2), issue(1)])
-    p = tick()
-    agents, prs = rows("claude"), calls("pr", "create")
-    check("happy-path", p.returncode == 0 and len(agents) == 1 and len(prs) == 1
-          and Path(agents[0]["cwd"]) != REPO and not Path(agents[0]["cwd"]).is_relative_to(REPO)
-          and agents[0]["branch"] == "agent/issue-1"
-          and agents[0]["start"] == git(BARE, "rev-parse", "next")
-          and agents[0]["tries"] == {"1": 1} and pushed() and not pushed(2)
-          and prs[0][prs[0].index("--base") + 1] == "next"
-          and prs[0][prs[0].index("--head") + 1] == "agent/issue-1"
-          and prs[0][prs[0].index("--title") + 1] == "Fix acme issue 1"
-          and prs[0][prs[0].index("--body") + 1] == "Fixes #1\n\nFixed the acme issue."
-          and BEFORE[1] == "main" and clean() and cost() == 0.25, p.stderr)
+    with case("happy-path"):
+        setup("happy-path", issues=[issue(2), issue(1)])
+        p = tick()
+        agents, prs = rows("claude"), calls("pr", "create")
+        check("happy-path", p.returncode == 0 and len(agents) == 1 and len(prs) == 1
+              and Path(agents[0]["cwd"]) != REPO and not Path(agents[0]["cwd"]).is_relative_to(REPO)
+              and agents[0]["branch"] == "agent/issue-1"
+              and agents[0]["start"] == git(BARE, "rev-parse", "next")
+              and try_counts(agents[0]["tries"]) == {"1": 1} and pushed() and not pushed(2)
+              and prs[0][prs[0].index("--base") + 1] == "next"
+              and prs[0][prs[0].index("--head") + 1] == "agent/issue-1"
+              and prs[0][prs[0].index("--title") + 1] == "Fix acme issue 1"
+              and pr_body().startswith("Fixes #1") and "Fixed the acme issue." in pr_body()
+              and BEFORE[1] == "main" and clean() and cost() == 0.25, p.stderr)
 
-    setup("gate-fails")
-    p = tick(gate="scripts/gate.sh", TEST_GATE_FAIL="1")
-    comments = calls("issue", "comment")
-    check("gate-fails", p.returncode == 0 and len(comments) == 1 and rows("gate")
-          and "gate line 49" in comments[0][-1] and "gate line 9\n" not in comments[0][-1]
-          and not pushed() and not calls("pr", "create") and clean() and cost() == 0.25, p.stderr)
+    with case("gate-fails"):
+        setup("gate-fails")
+        p = tick(gate="scripts/gate.sh", TEST_GATE_FAIL="1")
+        comments = failure_comments()
+        check("gate-fails", p.returncode == 0 and len(comments) == 1 and rows("gate")
+              and "gate line 49" in comments[0] and "gate line 9\n" not in comments[0]
+              and not pushed() and not calls("pr", "create") and clean() and cost() == 0.25, p.stderr)
 
-    setup("gate-passes")
-    p = tick(gate="scripts/gate.sh")
-    agents, gates = rows("claude"), rows("gate")
-    check("gate-passes", p.returncode == 0 and len(gates) == 1 and len(agents) == 1
-          and gates[0]["cwd"] == agents[0]["cwd"]
-          and len(gates[0]["argv"]) == 1
-          and Path(gates[0]["argv"][0]).resolve() == Path(agents[0]["cwd"]) / "scripts/gate.sh"
-          and pushed() and calls("pr", "create") and clean() and cost() == 0.25, p.stderr)
-    allowed = agents[0]["argv"][agents[0]["argv"].index("--allowedTools") + 1] if agents else ""
-    check("agent-tools", "Bash(scripts/gate.sh:*)" in allowed
-          and "Bash(git push" not in allowed and "Bash(gh pr" not in allowed
-          and "Bash(git:*)" not in allowed and "Bash(gh:*)" not in allowed, allowed)
-    argv = agents[0]["argv"] if agents else []
-    check("agent-config", "--setting-sources" in argv
-          and argv[argv.index("--setting-sources") + 1] == "user"
-          and "--strict-mcp-config" in argv, str(argv))
-    env = gates[0]["env"] if gates else {}
-    check("gate-auth-scrubbed", bool(gates)
-          and all(k not in gates[0]["env_keys"] for k in ("HARNESS_WORKER_AUTH_FILE", "GH_TOKEN",
-                                                        "GITHUB_TOKEN", "GH_CONFIG_DIR"))
-          and env.get("GIT_CONFIG_NOSYSTEM") == "1"
-          and env.get("GIT_CONFIG_GLOBAL") == "/dev/null"
-          and env.get("PATH") == agents[0]["path"]
-          and env.get("GIT_CONFIG_COUNT") == "2"
-          and env.get("GIT_CONFIG_KEY_0") == "core.askPass"
-          and env.get("GIT_CONFIG_KEY_1") == "credential.helper"
-          and env.get("GIT_CONFIG_VALUE_1") == "", p.stderr)
-    check("gate-helpers-reset", bool(gates)
-          and not any(line.strip() for line in gates[0]["helpers"].splitlines()), p.stderr)
+    with case("gate-passes"):
+        setup("gate-passes")
+        p = tick(gate="scripts/gate.sh")
+        agents, gates = rows("claude"), rows("gate")
+        check("gate-passes", p.returncode == 0 and len(gates) == 1 and len(agents) == 1
+              and gates[0]["cwd"] == agents[0]["cwd"]
+              and len(gates[0]["argv"]) == 1
+              and Path(gates[0]["argv"][0]).resolve() == Path(agents[0]["cwd"]) / "scripts/gate.sh"
+              and pushed() and calls("pr", "create") and clean() and cost() == 0.25, p.stderr)
+        allowed = agents[0]["argv"][agents[0]["argv"].index("--allowedTools") + 1] if agents else ""
+        check("agent-tools", "Bash(scripts/gate.sh:*)" in allowed
+              and "Bash(git push" not in allowed and "Bash(gh pr" not in allowed
+              and "Bash(git:*)" not in allowed and "Bash(gh:*)" not in allowed, allowed)
+        argv = agents[0]["argv"] if agents else []
+        check("agent-config", "--setting-sources" in argv
+              and argv[argv.index("--setting-sources") + 1] == "user"
+              and "--strict-mcp-config" in argv, str(argv))
+        env = gates[0]["env"] if gates else {}
+        check("gate-auth-scrubbed", bool(gates)
+              and all(k not in gates[0]["env_keys"] for k in ("HARNESS_WORKER_AUTH_FILE", "GH_TOKEN",
+                                                            "GITHUB_TOKEN", "GH_CONFIG_DIR"))
+              and env.get("GIT_CONFIG_NOSYSTEM") == "1"
+              and env.get("GIT_CONFIG_GLOBAL") == "/dev/null"
+              and env.get("PATH") == agents[0]["path"]
+              and env.get("GIT_CONFIG_COUNT") == "2"
+              and env.get("GIT_CONFIG_KEY_0") == "core.askPass"
+              and env.get("GIT_CONFIG_KEY_1") == "credential.helper"
+              and env.get("GIT_CONFIG_VALUE_1") == "", p.stderr)
+        check("gate-helpers-reset", bool(gates)
+              and not any(line.strip() for line in gates[0]["helpers"].splitlines()), p.stderr)
 
-    setup("gate-edit-gate")
-    p = tick(mode="edit-gate", gate="scripts/gate.sh")
-    comments = calls("issue", "comment")
-    check("gate-edit-gate-refused", p.returncode == 0 and len(comments) == 1
-          and "edits the gate" in comments[0][-1] and not rows("gate") and not pushed()
-          and not calls("pr", "create") and clean() and cost() == 0.25, p.stderr)
-
-    for mode in ("commit-dirty", "edit-gate-dirty"):
-        setup(mode)
-        p = tick(mode=mode, gate="scripts/gate.sh")
-        gates = rows("gate")
-        check(f"{mode}-reset", p.returncode == 0 and len(gates) == 1
-              and gates[0]["status"] == "" and pushed() and calls("pr", "create")
-              and git(BARE, "rev-parse", "agent/issue-1") == gates[0]["head"]
-              and not calls("issue", "comment") and clean() and cost() == 0.25, p.stderr)
-
-    for mode in ("1", "commit"):
-        setup(f"gate-changes-{mode}")
-        p = tick(gate="scripts/gate.sh", TEST_GATE_DIRTY=mode)
-        comments = calls("issue", "comment")
-        check(f"gate-changes-{mode}-refused", p.returncode == 0 and len(comments) == 1
-              and "gate changed the worktree" in comments[0][-1] and rows("gate") and not pushed()
+    with case("gate-edit-gate"):
+        setup("gate-edit-gate")
+        p = tick(mode="edit-gate", gate="scripts/gate.sh")
+        comments = failure_comments()
+        check("gate-edit-gate-refused", p.returncode == 0 and len(comments) == 1
+              and "edits the gate" in comments[0] and not rows("gate") and not pushed()
               and not calls("pr", "create") and clean() and cost() == 0.25, p.stderr)
 
-    setup("no-commit")
-    p = tick(mode="nothing", gate="scripts/gate.sh")
-    comments = calls("issue", "comment")
-    check("no-commit", p.returncode == 0 and len(comments) == 1
-          and comments[0][-1].startswith("The worker made no change for this issue.")
-          and "Cannot fix the acme issue." in comments[0][-1] and not pushed()
-          and not calls("pr", "create") and not rows("gate") and clean() and cost() == 0.25, p.stderr)
+    for mode in ("commit-dirty", "edit-gate-dirty"):
+        with case(mode):
+            setup(mode)
+            p = tick(mode=mode, gate="scripts/gate.sh")
+            gates = rows("gate")
+            check(f"{mode}-reset", p.returncode == 0 and len(gates) == 1
+                  and gates[0]["status"] == "" and pushed() and calls("pr", "create")
+                  and git(BARE, "rev-parse", "agent/issue-1") == gates[0]["head"]
+                  and not failure_comments() and clean() and cost() == 0.25, p.stderr)
 
-    setup("tries-cap", issues=[issue(1), issue(2)])
-    TRIES.write_text(json.dumps({"1": 2, "2": 1}))
-    p = tick(mode="nothing")
-    check("tries-updated-in-common-dir", p.returncode == 0
-          and json.loads(TRIES.read_text()) == {"1": 2, "2": 2}
-          and rows("claude")[0]["tries"] == {"1": 2, "2": 2}
-          and rows("claude")[0]["branch"] == "agent/issue-2" and clean(), p.stderr)
-    count = len(rows("claude"))
-    p = tick()
-    check("tries-cap-respected", p.returncode == 0 and cost() == 0 and len(rows("claude")) == count
-          and json.loads(TRIES.read_text()) == {"1": 2, "2": 2} and clean(), p.stderr)
+    for mode in ("1", "commit"):
+        with case(f"gate-changes-{mode}"):
+            setup(f"gate-changes-{mode}")
+            p = tick(gate="scripts/gate.sh", TEST_GATE_DIRTY=mode)
+            comments = failure_comments()
+            check(f"gate-changes-{mode}-refused", p.returncode == 0 and len(comments) == 1
+                  and "gate changed the worktree" in comments[0] and rows("gate") and not pushed()
+                  and not calls("pr", "create") and clean() and cost() == 0.25, p.stderr)
 
-    setup("linked-checkout")
-    linked = REPO.parent / "linked"
-    git(REPO, "worktree", "add", "-b", "acme-checkout", str(linked), "main")
-    REPO = linked
-    BEFORE = (git(REPO, "rev-parse", "HEAD"), git(REPO, "branch", "--show-current"))
-    WORKTREES = git(REPO, "worktree", "list", "--porcelain")
-    p = tick(mode="nothing")
-    check("linked-checkout-common-dir", p.returncode == 0 and (REPO / ".git").is_file()
-          and json.loads(TRIES.read_text()) == {"1": 1} and clean(), p.stderr)
+    with case("no-commit"):
+        setup("no-commit")
+        p = tick(mode="nothing", gate="scripts/gate.sh")
+        comments = failure_comments()
+        check("no-commit", p.returncode == 0 and len(comments) == 1
+              and comments[0].startswith("The worker made no change for this issue.")
+              and "Cannot fix the acme issue." in comments[0] and not pushed()
+              and not calls("pr", "create") and not rows("gate") and clean() and cost() == 0.25, p.stderr)
 
-    setup("unlisted-author", issues=[issue(author="acme-outsider")])
-    p = tick()
-    check("unlisted-author-ignored", p.returncode == 0 and cost() == 0 and not rows("claude")
-          and not pushed() and clean(), p.stderr)
+    with case("tries-cap"):
+        setup("tries-cap", issues=[issue(1), issue(2)])
+        TRIES.write_text(json.dumps({"1": 2, "2": 1}))
+        p = tick(mode="nothing")
+        check("tries-updated-in-common-dir", p.returncode == 0
+              and try_counts(tries()) == {"1": 2, "2": 2}
+              and try_counts(rows("claude")[0]["tries"]) == {"1": 2, "2": 2}
+              and rows("claude")[0]["branch"] == "agent/issue-2" and clean(), p.stderr)
+        count = len(rows("claude"))
+        fixture = json.loads((OUT / "fixture.json").read_text())
+        fixture["issues"][1]["labels"] = [{"name": "agent:needs-human"}]
+        (OUT / "fixture.json").write_text(json.dumps(fixture))
+        p = tick()
+        check("tries-cap-respected", p.returncode == 0 and cost() == 0 and len(rows("claude")) == count
+              and try_counts(tries()) == {"1": 2, "2": 2} and clean(), p.stderr)
 
-    setup("open-pr", prs=[{"headRefName": "agent/issue-1", "body": "Fixes #1"}])
-    p = tick()
-    check("open-pr-skipped", p.returncode == 0 and cost() == 0 and not rows("claude")
-          and not pushed() and clean(), p.stderr)
+    with case("linked-checkout"):
+        setup("linked-checkout")
+        linked = REPO.parent / "linked"
+        git(REPO, "worktree", "add", "-b", "acme-checkout", str(linked), "main")
+        REPO = linked
+        BEFORE = (git(REPO, "rev-parse", "HEAD"), git(REPO, "branch", "--show-current"))
+        WORKTREES = git(REPO, "worktree", "list", "--porcelain")
+        p = tick(mode="nothing")
+        check("linked-checkout-common-dir", p.returncode == 0 and (REPO / ".git").is_file()
+              and try_counts(tries()) == {"1": 1} and clean(), p.stderr)
+
+    with case("unlisted-author"):
+        setup("unlisted-author", issues=[issue(author="acme-outsider")])
+        p = tick()
+        check("unlisted-author-ignored", p.returncode == 0 and cost() == 0 and not rows("claude")
+              and not pushed() and clean(), p.stderr)
+
+    with case("open-pr"):
+        setup("open-pr", prs=[{"headRefName": "agent/issue-1", "body": "Fixes #1"}])
+        p = tick()
+        check("open-pr-skipped", p.returncode == 0 and cost() == 0 and not rows("claude")
+              and not pushed() and clean(), p.stderr)
 
     for mode in ("badjson", "crash", "is_error"):
-        setup(f"claude-{mode}")
-        p = tick(mode=mode)
-        check(f"claude-{mode}", p.returncode == 1 and bool(rows("claude")) and clean()
-              and not pushed() and not calls("pr", "create")
-              and (cost() == 0.25 if mode == "is_error" else not COST.exists())
-              and (mode == "is_error" or "acme claude failed" in p.stderr), p.stderr)
+        with case(f"claude-{mode}"):
+            setup(f"claude-{mode}")
+            p = tick(mode=mode)
+            check(f"claude-{mode}", p.returncode == 1 and bool(rows("claude")) and clean()
+                  and not pushed() and not calls("pr", "create")
+                  and (cost() == 0.25 if mode == "is_error" else not COST.exists())
+                  and (mode == "is_error" or "acme claude failed" in p.stderr)
+                  and stopped(), p.stderr)
 
     for name, value in (("missing", None), ("empty", "")):
-        setup(f"base-{name}")
-        env = {**GENV, "HARNESS_POLICY": json.dumps(POLICY), "HARNESS_COST_FILE": str(COST)}
-        env.pop("HARNESS_BASE_BRANCH", None)
-        if value is not None:
-            env["HARNESS_BASE_BRANCH"] = value
-        p = subprocess.run(["uv", "run", "--quiet", "--script", str(TARGET / "bin/agent-worker")],
-                           cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
-        check(f"base-{name}-refused", p.returncode == 1 and "HARNESS_BASE_BRANCH" in p.stderr
-              and not COST.exists() and not TRIES.exists() and clean(), p.stderr)
+        with case(f"base-{name}"):
+            setup(f"base-{name}")
+            env = {**GENV, "HARNESS_POLICY": json.dumps(POLICY), "HARNESS_COST_FILE": str(COST)}
+            env.pop("HARNESS_BASE_BRANCH", None)
+            if value is not None:
+                env["HARNESS_BASE_BRANCH"] = value
+            p = subprocess.run(["uv", "run", "--quiet", "--script", str(TARGET / "bin/agent-worker")],
+                               cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
+            check(f"base-{name}-refused", p.returncode == 1 and "HARNESS_BASE_BRANCH" in p.stderr
+                  and not COST.exists() and not TRIES.exists() and clean(), p.stderr)
 
     for name, gate in (("absolute", "/tmp/gate"), ("parent", "scripts/../gate"),
                        ("option", "-gate"), ("space", "scripts/my gate")):
-        setup(f"gate-{name}")
-        p = tick(gate=gate)
-        check(f"gate-{name}-refused", p.returncode == 1 and "gate" in p.stderr
-              and not rows("claude") and not TRIES.exists() and clean(), p.stderr)
+        with case(f"gate-{name}"):
+            setup(f"gate-{name}")
+            p = tick(gate=gate)
+            check(f"gate-{name}-refused", p.returncode == 1 and "gate" in p.stderr
+                  and not rows("claude") and not TRIES.exists() and clean(), p.stderr)
 
-    setup("claude-timeout")
-    p = tick(mode="hang-child", AGENT_WORKER_CLAUDE_TIMEOUT="3")
-    check("claude-timeout", p.returncode == 1 and grandchild_dead()
-          and not COST.exists() and not pushed() and not calls("pr", "create") and clean(), p.stderr)
+    with case("claude-timeout"):
+        setup("claude-timeout")
+        p = tick(mode="hang-child", AGENT_WORKER_CLAUDE_TIMEOUT="3")
+        check("claude-timeout", p.returncode == 1 and grandchild_dead()
+              and not COST.exists() and not pushed() and not calls("pr", "create")
+              and clean() and stopped(), p.stderr)
 
     # watch-tick's timeout: the worker must stop its child's separate group too.
-    setup("sigterm")
-    proc = subprocess.Popen(["uv", "run", "--quiet", "--script", str(TARGET / "bin/agent-worker")],
-                            cwd=REPO, env=tick_env("hang-child"), start_new_session=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    deadline = time.monotonic() + 60
-    while not (OUT / "grandchild.pid").exists() and time.monotonic() < deadline:
-        time.sleep(0.2)
-    os.killpg(proc.pid, 15)
-    try:
-        code = proc.wait(timeout=10)  # watch-tick's grace before KILL
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, 9)
-        code = None
-    check("sigterm-cleanup", bool(rows("claude")) and code not in (0, None)
-          and grandchild_dead() and not COST.exists() and not pushed() and clean(), f"exit {code}")
+    with case("sigterm"):
+        setup("sigterm")
+        proc = subprocess.Popen(["uv", "run", "--quiet", "--script", str(TARGET / "bin/agent-worker")],
+                                cwd=REPO, env=tick_env("hang-child"), start_new_session=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 60
+        while not (OUT / "grandchild.pid").exists() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        os.killpg(proc.pid, 15)
+        try:
+            code = proc.wait(timeout=20)  # watch-tick's grace before KILL
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, 9)
+            code = None
+        check("sigterm-cleanup", bool(rows("claude")) and code not in (0, None)
+              and grandchild_dead() and not COST.exists() and not pushed() and clean()
+              and label_edit(remove=("agent:running",)), f"exit {code}")
+        proc.communicate(timeout=5)
 
-    setup("push-fails")
-    hook = BARE / "hooks/pre-receive"
-    hook.write_text("#!/bin/sh\necho 'acme push refused' >&2\nexit 1\n")
-    hook.chmod(0o755)
-    p = tick()
-    check("push-fails", p.returncode == 1 and not pushed() and not calls("pr", "create")
-          and cost() == 0.25 and clean(), p.stderr)
+    with case("push-fails"):
+        setup("push-fails")
+        hook = BARE / "hooks/pre-receive"
+        hook.write_text("#!/bin/sh\necho 'acme push refused' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        p = tick()
+        check("push-fails", p.returncode == 1 and not pushed() and not calls("pr", "create")
+              and cost() == 0.25 and clean() and stopped(), p.stderr)
 
-    setup("pr-fails")
-    p = tick(TEST_PR_FAIL="1")
-    check("pr-fails", p.returncode == 1 and pushed() and calls("pr", "create")
-          and cost() == 0.25 and clean(), p.stderr)
+    with case("pr-fails"):
+        setup("pr-fails")
+        p = tick(TEST_PR_FAIL="1")
+        check("pr-fails", p.returncode == 1 and pushed() and calls("pr", "create")
+              and cost() == 0.25 and clean() and stopped(), p.stderr)
 
     for fail in (False, True):
-        setup(f"recover-pr-{fail}")
-        git(REPO, "push", "origin", "origin/next:refs/heads/agent/issue-1")
-        if fail:
-            TRIES.write_text(json.dumps({"1": 1}))
-        before_tries = TRIES.read_text() if TRIES.exists() else None
-        p = tick(**({"TEST_PR_FAIL": "1"} if fail else {}))
-        check(f"recover-pr-{fail}", p.returncode == int(fail) and cost() == 0
-              and calls("pr", "create") == [["pr", "create", "--base", "next",
-                                            "--head", "agent/issue-1", "--title", "Fix acme issue 1",
-                                            "--body", "Fixes #1"]]
-              and not rows("claude") and not rows("gate")
-              and (TRIES.read_text() if TRIES.exists() else None) == before_tries
-              and pushed() and clean(), p.stderr)
+        with case(f"recover-pr-{fail}"):
+            setup(f"recover-pr-{fail}")
+            git(REPO, "push", "origin", "origin/next:refs/heads/agent/issue-1")
+            if fail:
+                TRIES.write_text(json.dumps({"1": 1}))
+            before_tries = TRIES.read_text() if TRIES.exists() else None
+            p = tick(**({"TEST_PR_FAIL": "1"} if fail else {}))
+            check(f"recover-pr-{fail}", p.returncode == int(fail) and cost() == 0
+                  and pr_argv_without_body() == [["pr", "create", "--base", "next",
+                                                  "--head", "agent/issue-1", "--title", "Fix acme issue 1"]]
+                  and pr_body() == "Fixes #1"
+                  and not api_rows("POST") and not api_rows("PATCH")
+                  and (fail or label_edit(add=("agent:complete",),
+                                          remove=("agent:running", "agent:needs-human")))
+                  and not rows("claude") and not rows("gate")
+                  and (TRIES.read_text() if TRIES.exists() else None) == before_tries
+                  and pushed() and clean(), p.stderr)
 
     # A person closed the PR: the branch stays, the worker never reopens it.
-    setup("recover-closed", issues=[issue(1), issue(2)],
-          closed=[{"headRefName": "agent/issue-1", "number": 7}])
-    git(REPO, "push", "origin", "origin/next:refs/heads/agent/issue-1")
-    p = tick(mode="nothing")
-    check("recover-skips-closed-pr", p.returncode == 0 and not calls("pr", "create")
-          and [r["branch"] for r in rows("claude")] == ["agent/issue-2"]
-          and json.loads(TRIES.read_text()) == {"2": 1} and clean(), p.stderr)
+    with case("recover-closed"):
+        setup("recover-closed", issues=[issue(1), issue(2)],
+              closed=[{"headRefName": "agent/issue-1", "number": 7}])
+        git(REPO, "push", "origin", "origin/next:refs/heads/agent/issue-1")
+        p = tick(mode="nothing")
+        check("recover-skips-closed-pr", p.returncode == 0 and not calls("pr", "create")
+              and [r["branch"] for r in rows("claude")] == ["agent/issue-2"]
+              and try_counts(tries()) == {"2": 1} and clean(), p.stderr)
+
+    with case("status-happy"):
+        setup("status-happy")
+        p = tick()
+        expected_labels = {
+            "agent:running": ("fbca04", "A worker is on this issue now"),
+            "agent:complete": ("0e8a16", "The worker opened a PR"),
+            "agent:needs-human": ("d93f0b", "The worker stopped; a person must act"),
+        }
+        creates = calls("label", "create")
+        events = rows("events")
+        agent_at = next(i for i, event in enumerate(events) if event["tool"] == "claude")
+        before_agent = [event for event in events[:agent_at] if event["tool"] == "gh"]
+        starts = [r for r in before_agent if r["argv"][:3] == ["issue", "edit", "1"]
+                  and "agent:running" in adds(r["argv"])
+                  and {"agent:complete", "agent:needs-human"} <= removes(r["argv"])]
+        start_posts = [r for r in before_agent if r["argv"][:1] == ["api"]
+                       and option(r["argv"], "--method") == "POST"
+                       and "repos/{owner}/{repo}/issues/1/comments" in r["argv"]
+                       and json.loads(r["stdin"])["body"].startswith(
+                           "**Agent worker** — try 1 of 2")]
+        bodies = posts() + patches()
+        check("status-happy", p.returncode == 0 and pushed() and clean() and cost() == 0.25
+              and len(calls("label", "list")) == 1
+              and len(creates) == 3 and {a[2] for a in creates} == set(expected_labels)
+              and all(option(a, "--color") == expected_labels[a[2]][0]
+                      and option(a, "--description") == expected_labels[a[2]][1]
+                      and "--force" not in a for a in creates)
+              and len(starts) == 1 and len(start_posts) == 1
+              and before_agent.index(starts[0]) < before_agent.index(start_posts[0])
+              and any(r["argv"][:2] == ["label", "list"]
+                      for r in before_agent[:before_agent.index(starts[0])])
+              and len(posts()) == 1 and not failure_comments()
+              and bool(patches()) and "PR #1" in patches()[-1]
+              and "repos/{owner}/{repo}/issues/comments/99" in api_rows("PATCH")[-1]["argv"]
+              and bool(edits()) and "agent:complete" in adds(edits()[-1])
+              and {"agent:running", "agent:needs-human"} <= removes(edits()[-1])
+              and all(option(a, "--input") == "-" for a in calls("api"))
+              and all("**Agent worker**" not in arg
+                      and all(body not in arg for body in bodies)
+                      for r in rows("gh") for arg in r["argv"]), p.stderr)
+
+    with case("labels-exist"):
+        setup("labels-exist", labels=[{"name": name} for name in
+                                     ("agent:running", "agent:complete", "agent:needs-human")])
+        p = tick()
+        check("labels-exist", p.returncode == 0 and pushed() and clean()
+              and len(calls("label", "list")) == 1 and not calls("label", "create")
+              and label_edit(add=("agent:complete",), remove=("agent:running",)), p.stderr)
+
+    for name, extra in (
+        ("status-api-fails", {"TEST_STATUS_FAIL": "1"}),
+        ("status-api-hangs", {"TEST_STATUS_HANG": "1", "AGENT_WORKER_STATUS_TIMEOUT": "1"}),
+    ):
+        with case(name):
+            setup(name)
+            started = time.monotonic()
+            p = tick(**extra)
+            elapsed = time.monotonic() - started
+            status_calls = [r for r in rows("gh") if r["argv"][:1] in (["label"], ["api"])
+                            or r["argv"][:2] == ["issue", "edit"]]
+            check(name, p.returncode == 0 and pushed() and calls("pr", "create")
+                  and clean() and cost() == 0.25 and 1 <= len(status_calls) <= 3
+                  and (name != "status-api-hangs" or elapsed < 20),
+                  f"elapsed {elapsed:.2f}s; status calls {len(status_calls)}; rc {p.returncode}; {p.stdout} {p.stderr}")
+
+    for name, mode, used, extra in (
+        ("needs-human-gate-edit", "edit-gate", 0, {}),
+        ("needs-human-gate-last-try", "commit", 1, {"TEST_GATE_FAIL": "1"}),
+        ("no-needs-human-first-try", "commit", 0, {"TEST_GATE_FAIL": "1"}),
+    ):
+        with case(name):
+            setup(name)
+            if used:
+                TRIES.write_text(json.dumps({"1": used}))
+            p = tick(mode=mode, gate="scripts/gate.sh", **extra)
+            needs_human = name != "no-needs-human-first-try"
+            check(name, p.returncode == 0 and clean() and cost() == 0.25 and not pushed()
+                  and label_edit(add=("agent:needs-human",) if needs_human else (),
+                                 remove=("agent:running",))
+                  and ("1" in tries().get("_parked", [])) == needs_human
+                  and (needs_human or never_added("agent:needs-human")), p.stderr)
+
+    with case("needs-human-excluded"):
+        setup("needs-human-excluded", issues=[issue(1, labels=("agent:needs-human",)), issue(2)])
+        p = tick()
+        check("needs-human-excluded", p.returncode == 0
+              and [r["branch"] for r in rows("claude")] == ["agent/issue-2"]
+              and pushed(2) and not pushed(1) and clean(), p.stderr)
+
+    with case("parked-retry"):
+        setup("parked-retry")
+        TRIES.write_text(json.dumps({"1": 2, "_parked": ["1"]}))
+        p = tick(mode="commit")
+        check("parked-retry", p.returncode == 0
+              and [r["branch"] for r in rows("claude")] == ["agent/issue-1"]
+              and tries()["1"] == 2 and "1" not in tries().get("_parked", [])
+              and pushed() and clean() and cost() == 0.25, p.stderr)
+
+    for used in (1, 2):
+        name = "stale-running-repaired" if used == 1 else "stale-running-last-try"
+        with case(name):
+            setup(name, issues=[], running=[{"number": 5}])
+            TRIES.write_text(json.dumps({"5": used}))
+            p = tick()
+            repair_posts = api_rows("POST")
+            check(name, p.returncode == 0 and cost() == 0 and not rows("claude") and clean()
+                  and label_edit(5, add=("agent:needs-human",) if used == 2 else (),
+                                 remove=("agent:running",))
+                  and len(repair_posts) == 1
+                  and "repos/{owner}/{repo}/issues/5/comments" in repair_posts[0]["argv"]
+                  and "stopped without a report" in posts()[0] and f"{used} of 2" in posts()[0]
+                  and (never_added("agent:needs-human", 5) if used == 1
+                       else "5" in tries().get("_parked", [])), p.stderr)
+
+    with case("lock-busy"):
+        setup("lock-busy")
+        with (TRIES.parent / "agent-worker.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            p = tick()
+        check("lock-busy", p.returncode == 0 and "another worker is running" in p.stdout
+              and cost() == 0 and not rows("claude") and not calls("label")
+              and not calls("api") and not edits() and clean(), p.stderr)
+
+    for mode in ("leak", "leak-commit"):
+        name = "redaction" if mode == "leak" else "redaction-pr"
+        with case(name):
+            setup(name)
+            secret = "acme-auth-secret-value-0123456789"
+            token = "ghs_" + "A" * 36
+            (OUT / "token").write_text(secret)
+            p = tick(mode=mode, TEST_SECRET=secret)
+            bodies = posts() + patches() + [pr_body()]
+            transport = [text for r in rows("gh") for text in [*r["argv"], r["stdin"]]]
+            message = failure_comments()[0] if mode == "leak" else pr_body()
+            check(name, p.returncode == 0 and clean() and cost() == 0.25
+                  and all(secret not in text and token not in text for text in transport + bodies)
+                  and "@acme-maintainer" in message
+                  and all("@acme-maintainer" not in outside_fences(body) for body in bodies)
+                  and (len(failure_comments()) == 1 and message.startswith(
+                      "The worker made no change for this issue.")
+                      and not pushed() and not calls("pr", "create") if mode == "leak"
+                      else pushed() and bool(calls("pr", "create"))
+                      and pr_body().startswith("Fixes #1")), p.stderr)
+
+    with case("heartbeat"):
+        setup("heartbeat")
+        p = tick(mode="slow-commit", AGENT_WORKER_HEARTBEAT="1")
+        updates = patches()
+        events = rows("events")
+        agent_at = next(i for i, event in enumerate(events) if event["tool"] == "claude")
+        finished_at = next(i for i, event in enumerate(events) if event["tool"] == "claude-finished")
+        live_updates = [event for event in events[agent_at + 1:finished_at]
+                        if event["tool"] == "gh" and event["argv"][:1] == ["api"]
+                        and option(event["argv"], "--method") == "PATCH"]
+        check("heartbeat", p.returncode == 0 and pushed() and clean() and cost() == 0.25
+              and len(updates) >= 2 and "PR #1" in updates[-1]
+              and bool(live_updates)
+              and any("PR #1" not in body for body in updates[:-1]), p.stderr)
 except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as exc:
     check("fixture-or-worker", False, str(exc))
 finally:
