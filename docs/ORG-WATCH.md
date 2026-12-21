@@ -206,6 +206,19 @@ repeat that reason. The worker posts at most 10 of these comments in one tick
 and keeps the record under `_queued`. When `watch-tick` skips the worker (daily
 limit, busy slot), no comment comes until the next tick that runs.
 
+**More than one worker in a repo.** Each worker runs in a lane
+(`HARNESS_WORKER_LANE`, 0 to 3; 0 by default). A lane runs one worker at a
+time: lane 0 holds `agent-worker.lock`, lane N holds `agent-worker-laneN.lock`,
+in git's common directory. A worker claims its issue with
+`agent-claims/issue-N.lock` and holds the claim until it exits. Another lane
+skips a claimed issue. After the claim, the worker checks the issue again (open
+PR, pushed branch, tries), because another lane may have taken it since the
+first look. Only one worker at a time closes issues, repairs labels and posts
+the waiting and queued comments (`agent-housekeeping.lock`); the others only
+pick. A repair skips an issue whose claim is held. Every write to
+`agent-tries.json` re-reads the file under `agent-tries.lock` and replaces it
+whole, so two workers never lose each other's counts.
+
 ### What the issue shows
 
 | Label | Colour | Meaning |
@@ -460,7 +473,8 @@ Checkouts and worktrees stay for review.
 | `last tick is older than 2x the interval` | launchd is not running the job. | `bin/org-watch install` again; see `var/org-watch/launchd.log`. |
 | `agent:running` stays after a worker stops | The worker stopped before it could report. | The next tick repairs the label and adds a comment. If no tries remain, it adds `agent:needs-human`. |
 | The status comment says the commit status `gate` was not posted (HTTP 403). | The App has no Commit statuses permission, so approve to merge does not fire. | Give the App Commit statuses read and write. Accept the change on the installation. |
-| `another worker is running` | Another run holds `agent-worker.lock` in git's common directory. | Wait for that run to end. |
+| `another worker is running` | Another run of the same lane holds its lock (`agent-worker.lock`, or `agent-worker-laneN.lock`) in git's common directory. | Wait for that run to end. |
+| `issue #N: skipped; another worker has it` | A run in another lane holds the claim on that issue. | Nothing: this run takes the next issue. |
 
 ## Limits
 
