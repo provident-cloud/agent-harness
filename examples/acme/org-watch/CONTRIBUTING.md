@@ -43,6 +43,7 @@ post it.
 | `agent:needs-human` | the worker, or a person | Stopped. A person must act. |
 
 - The worker takes the **oldest** labeled issue first.
+- After you label an issue, expect a "queued" comment within a tick or two.
 - **Depends on.** If an issue needs the code of #N, write `Depends on #N`.
   You can label it now. The worker waits until the PR for #N is **merged into
   the base branch**, or #N is closed as completed. Use only `#N` refs on that
