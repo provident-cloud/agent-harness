@@ -77,6 +77,8 @@ refused("template-no-repo", {**ON, "remote_template": "git@github.com:{owner}/x.
         "must contain {owner} and {repo}")
 refused("script-escapes", {**ON, "worker": {"script": "../evil"}}, "org_watch.worker.script must be a path inside")
 refused("script-absolute", {**ON, "worker": {"script": "/tmp/evil"}}, "org_watch.worker.script must be a path inside")
+refused("build-cache-config-bool", {**ON, "worker": {"shared_build_cache": "false"}},
+        "org_watch.worker.shared_build_cache must be true or false")
 refused("worker-typo", {**ON, "worker": {"scirpt": "x"}}, "org_watch.worker has unknown key(s): scirpt")
 refused("limits-typo", {**ON, "limits": {"daily_usd": 5}}, "org_watch.limits has unknown key(s): daily_usd")
 refused("limits-negative", {**ON, "limits": {"daily_usd_global": -1}}, "org_watch.limits.daily_usd_global")

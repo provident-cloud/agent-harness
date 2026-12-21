@@ -709,12 +709,20 @@ def run_child(*args: str, cwd: Path, timeout: float, env: dict | None = None,
         live_child = None
 
 
-def gate_env() -> dict:
+def build_env(wt: Path) -> dict:
+    env = os.environ.copy()
+    cache = env.get("HARNESS_BUILD_CACHE_DIR")
+    if cache and (wt / "Cargo.toml").is_file():
+        env["CARGO_TARGET_DIR"] = cache
+    return env
+
+
+def gate_env(wt: Path) -> dict:
     # The gate runs PR code outside the agent's tool rules. Remove the App token
     # and rebuild watch-tick's git config pairs without any credential helper,
     # so `git config --get-all credential.helper` shows no harness-worker at all
     # (an appended empty value would only hide it). Every other pair stays.
-    env = os.environ.copy()
+    env = build_env(wt)
     for key in ("HARNESS_WORKER_AUTH_FILE", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"):
         env.pop(key, None)
     try:
@@ -958,7 +966,7 @@ def main() -> int:
             p = run_child("claude", "-p", prompt, "--output-format", "json", "--permission-mode",
                           "acceptEdits", "--allowedTools", allowed,
                           "--setting-sources", "user", "--strict-mcp-config", cwd=wt,
-                          timeout=launch_limit)
+                          timeout=launch_limit, env=build_env(wt))
             try:
                 result = json.loads(p.stdout)
                 reported_cost = float(result["total_cost_usd"])
@@ -1020,7 +1028,7 @@ def main() -> int:
             status.gate(gate, "running", timeout=gate_timeout)
             gate_at = time.monotonic()
             try:
-                p = run_child(str(wt / gate), cwd=wt, env=gate_env(),
+                p = run_child(str(wt / gate), cwd=wt, env=gate_env(wt),
                               timeout=gate_timeout, combine_output=True)
             except subprocess.TimeoutExpired:
                 outcome = "gate timed out"
