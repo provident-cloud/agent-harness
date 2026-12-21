@@ -172,11 +172,16 @@ try:
 
     # ------------------------------------------------------------ 2. run
     reset()
-    code, err = tick(TEST_COST="0.5", TEST_EXIT="3")
+    before = time.time()
+    code, err = tick(TEST_COST="0.5", TEST_EXIT="3", HARNESS_WATCH_TICK_TIMEOUT="90")
+    after = time.time()
+    env = (OUT / "env.txt").read_text() if (OUT / "env.txt").exists() else ""
+    deadline = dict(line.split("=", 1) for line in env.splitlines() if "=" in line).get(
+        "HARNESS_WORKER_DEADLINE", "0")
+    check("env-has-deadline", before + 90 <= float(deadline) <= after + 90, deadline)
     if not rows():
         raise RuntimeError(f"tick exited {code} without a journal row: {err}")
     r = rows()[-1]
-    env = (OUT / "env.txt").read_text() if (OUT / "env.txt").exists() else ""
     check("runs-and-passes-exit", ran() and code == 3 and r["outcome"] == "ran" and r["exit"] == 3
           and r["cost_usd"] == 0.5, f"{r} {err[-200:]}")
     check("env-scrubbed", env and "ghp_secret" not in env and "sk-x" not in env

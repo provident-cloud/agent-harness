@@ -193,6 +193,12 @@ Claude edits and commits there. It does not switch the user's checkout. The
 base branch's project config has not had key-2 review. The worker does not load
 it: Claude gets `--setting-sources user --strict-mcp-config`.
 
+The agent and gate share the tick's deadline. The worker keeps five minutes for
+the push, PR, and final report. If a gate is set, it also holds back 15 minutes
+from the agent. The gate can use time the agent leaves over. Each phase runs for
+at most 45 minutes. If fewer than five minutes remain for the agent, the worker
+does not start it: it comments and adds `agent:needs-human`, with no try used.
+
 The worker resets the worktree to HEAD and removes all uncommitted files before
 the gate runs. The gate runs PR code, like CI. Its environment has no App token
 or token file path, and git has no credential helper. It still runs as the same macOS

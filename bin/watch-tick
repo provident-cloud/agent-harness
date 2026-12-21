@@ -48,7 +48,8 @@ The run itself:
     HARNESS_BASE_BRANCH (the configured base or trusted branch), and
     HARNESS_COST_FILE: the script MUST write {"cost_usd": N} there every run,
     0 included. No file means the cost is unknown, and unknown is spent;
-  * worker.timeout: then TERM, then KILL, to the whole process group.
+  * HARNESS_WORKER_DEADLINE: Unix epoch seconds when the group gets TERM.
+    KILL follows if the group does not stop.
 
 UNPROTECTED BRANCHES. A repo trusted under allow_unprotected_branches has no
 branch rule to stop a direct push. So the default branch head is fetched
@@ -662,8 +663,9 @@ def main(argv: list[str]) -> int:
                        "user (`bin/org-watch app setup`)")
             timeout = min(settings.worker_timeout,
                           int(os.environ.get("HARNESS_WATCH_TICK_TIMEOUT", settings.worker_timeout)))
-            started = time.monotonic()
             env = worker_env(policy, cost_file, shim_dir, identity)
+            started = time.monotonic()
+            env["HARNESS_WORKER_DEADLINE"] = str(time.time() + timeout)
             env["HARNESS_BASE_BRANCH"] = base
             proc = subprocess.Popen([str(target)], cwd=str(repo),
                                     env=env,
@@ -676,7 +678,7 @@ def main(argv: list[str]) -> int:
                                            "lstart": process_start(proc.pid)}))
             timed_out = False
             try:
-                code = proc.wait(timeout=timeout)
+                code = proc.wait(timeout=max(0, started + timeout - time.monotonic()))
             except subprocess.TimeoutExpired:
                 timed_out = True
                 kill_group(proc)
