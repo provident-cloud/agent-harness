@@ -763,6 +763,7 @@ class OrgWatchSettings:
     worker_script: str = ".claude/dev-loop/poll"
     worker_interval: int = 1800
     worker_timeout: int = 3600
+    worker_shared_build_cache: bool = False
     post_register: tuple[str, ...] = ()
     limits: OrgWatchLimits = field(default_factory=OrgWatchLimits)
     # The worker's GitHub App (`bin/org-watch app setup`). Not secrets: the
@@ -784,10 +785,10 @@ def _ow_fail(key: str, msg: str) -> HarnessError:
     return HarnessError(f"config/harness.yaml: org_watch.{key} {msg}")
 
 
-def _ow_bool(section: dict, key: str, default: bool) -> bool:
+def _ow_bool(section: dict, key: str, default: bool, where: str | None = None) -> bool:
     v = section.get(key, default)
     if not isinstance(v, bool):
-        raise _ow_fail(key, f"must be true or false, not {v!r}")
+        raise _ow_fail(where or key, f"must be true or false, not {v!r}")
     return v
 
 
@@ -872,7 +873,7 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
     worker = section.get("worker") or {}
     if not isinstance(worker, dict):
         raise _ow_fail("worker", "must be a mapping")
-    unknown = sorted(set(worker) - {"script", "interval", "timeout"})
+    unknown = sorted(set(worker) - {"script", "interval", "timeout", "shared_build_cache"})
     if unknown:
         raise _ow_fail("worker", f"has unknown key(s): {', '.join(unknown)}")
 
@@ -926,6 +927,8 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
         worker_interval=_ow_int(worker, "interval", 1800, ORG_WATCH_MIN_INTERVAL,
                                 "worker.interval"),
         worker_timeout=_ow_int(worker, "timeout", 3600, 60, "worker.timeout"),
+        worker_shared_build_cache=_ow_bool(worker, "shared_build_cache", False,
+                                          "worker.shared_build_cache"),
         post_register=_ow_strs(section, "post_register", ()),
         limits=lim,
         app_id=app_ids["id"],

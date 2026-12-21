@@ -30,6 +30,8 @@ FAILS: list[str] = []
 TMP = Path(tempfile.mkdtemp()).resolve()
 FAKEBIN, SEED = TMP / "fakebin", TMP / "seed"
 GENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+GENV.pop("CARGO_TARGET_DIR", None)
+GENV.pop("HARNESS_BUILD_CACHE_DIR", None)
 GENV.pop("HARNESS_WORKER_DEADLINE", None)
 GENV.pop("AGENT_WORKER_CLAUDE_TIMEOUT", None)
 GENV.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
@@ -175,6 +177,7 @@ with (Path(os.environ["OUT"]) / "events.jsonl").open("a") as f:
     f.write(json.dumps({"tool": "claude", "branch": git("branch", "--show-current")}) + "\n")
 with (Path(os.environ["OUT"]) / "claude.jsonl").open("a") as f:
     f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(),
+                        "target_dir": os.environ.get("CARGO_TARGET_DIR"),
                         "path": os.environ["PATH"],
                         "branch": git("branch", "--show-current"),
                         "start": git("rev-parse", "HEAD"),
@@ -221,6 +224,7 @@ def git(*args):
     return subprocess.run(["git", *args], capture_output=True, text=True, timeout=120)
 with (Path(os.environ["OUT"]) / "gate.jsonl").open("a") as f:
     f.write(json.dumps({"argv": sys.argv, "cwd": os.getcwd(), "env_keys": list(os.environ),
+                        "target_dir": os.environ.get("CARGO_TARGET_DIR"),
                         "env": {k: v for k, v in os.environ.items()
                                 if k.startswith("GIT_CONFIG_") or k == "PATH"},
                         "helpers": git("config", "--get-all", "credential.helper").stdout,
@@ -527,6 +531,29 @@ try:
               and pr_body().startswith("Fixes #1") and "Fixed the acme issue." in pr_body()
               and BEFORE[1] == "main" and clean() and cost() == 0.25, p.stderr)
         check("no-gate-no-status", not commit_statuses(), str(commit_statuses()))
+
+    for name, cargo, enabled in (("build-cache-off-by-default", True, False),
+                                 ("build-cache-on-cargo", True, True),
+                                 ("build-cache-on-no-cargo", False, True)):
+        with case(name):
+            setup(name)
+            if cargo:
+                git(REPO, "checkout", "-q", "next")
+                (REPO / "Cargo.toml").write_text("[workspace]\n")
+                git(REPO, "add", "Cargo.toml")
+                git(REPO, "commit", "-qm", "Add acme workspace")
+                git(REPO, "push", "-q", "origin", "next")
+                git(REPO, "checkout", "-q", "main")
+            cache = OUT / "build-cache" / "acme" / "lane-2"
+            extra = {}
+            if enabled:
+                cache.mkdir(parents=True)
+                extra["HARNESS_BUILD_CACHE_DIR"] = str(cache)
+            p = tick(gate="scripts/gate.sh", HARNESS_WORKER_LANE="2", **extra)
+            expected = str(cache) if enabled and cargo else None
+            check(name, p.returncode == 0 and pushed() and all(
+                [row["target_dir"] for row in rows(tool)] == [expected]
+                for tool in ("claude", "gate")), p.stderr)
 
     with case("gate-fails"):
         setup("gate-fails")

@@ -242,6 +242,15 @@ before they fetch. After 120 seconds they warn and fetch without the lock.
 On a ref lock race they wait two seconds and try again, up to three attempts
 in total. Other fetch errors fail on the first attempt.
 
+Set `org_watch.worker.shared_build_cache` to `true` to reuse Cargo build output.
+It defaults to `false` because a run can leave build output that a later run uses.
+When enabled, watch-tick creates `var/build-cache/<repo>/lane-<N>` under the
+harness root and passes its path in `HARNESS_BUILD_CACHE_DIR`. If the worktree
+has a top-level `Cargo.toml`, Claude and the gate use that path as
+`CARGO_TARGET_DIR`. To clear a lane's cache, delete its directory while the lane
+is idle. If watch-tick cannot create the directory, it skips the run and records
+the error.
+
 ### What the issue shows
 
 | Label | Colour | Meaning |

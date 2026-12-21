@@ -701,6 +701,15 @@ def main(argv: list[str]) -> int:
             timeout = min(settings.worker_timeout,
                           int(os.environ.get("HARNESS_WATCH_TICK_TIMEOUT", settings.worker_timeout)))
             env = worker_env(policy, cost_file, shim_dir, identity)
+            env.pop("HARNESS_BUILD_CACHE_DIR", None)
+            if settings.worker_shared_build_cache:
+                cache = h.harness_root() / "var" / "build-cache" / name / f"lane-{LANE}"
+                try:
+                    cache.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    slot.close()
+                    return skip(name, f"cannot create build cache ({exc})", 1)
+                env["HARNESS_BUILD_CACHE_DIR"] = str(cache)
             started = time.monotonic()
             env["HARNESS_WORKER_DEADLINE"] = str(time.time() + timeout)
             env["HARNESS_BASE_BRANCH"] = base
