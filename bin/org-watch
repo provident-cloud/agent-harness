@@ -86,7 +86,7 @@ examples
   bin/org-watch tick                        discover, then clone candidates into quarantine
   bin/org-watch verify --repo NAME          re-check key 1 for one repo now
   bin/org-watch trust --repo NAME           key 2: review and trust a pending repo (interactive)
-  bin/org-watch scaffold --repo PATH        enablement file and issue skill on a branch
+  bin/org-watch scaffold --repo PATH        enablement, plan-issues skill and Agent task template
   bin/org-watch install                     the LaunchAgent: a tick every org_watch.interval
   bin/org-watch uninstall                   remove it and every managed watch (state stays)
   bin/org-watch status                      state, slots, runs and spend today
@@ -1408,10 +1408,11 @@ def reconcile_watches(settings: h.OrgWatchSettings, state: dict[str, Any],
 
 # Breaks a large ask into single-goal issues the standard worker can take.
 ISSUE_SKILL = ".claude/skills/plan-issues/SKILL.md"
+ISSUE_TEMPLATE = ".github/ISSUE_TEMPLATE/agent-task.md"
 
 
 def cmd_scaffold(args: argparse.Namespace) -> int:
-    """Put enablement and an optional custom poll on a new branch. Never commits:
+    """Draft missing worker files on a new branch. Never commits:
     key 1 is an approver's OWN signed commit, so the commit is theirs to make."""
     settings = h.org_watch_settings()
     repo = Path(args.repo).expanduser().resolve()
@@ -1423,8 +1424,10 @@ def cmd_scaffold(args: argparse.Namespace) -> int:
     enable = repo / settings.enablement_file
     poll = repo / settings.worker_script
     skill = repo / ISSUE_SKILL
+    template = repo / ISSUE_TEMPLATE
     # Decide before switching: a repo with every file needs no branch at all.
-    if enable.exists() and skill.exists() and (poll.exists() or not args.custom_poll):
+    if (enable.exists() and skill.exists() and template.exists()
+            and (poll.exists() or not args.custom_poll)):
         h.info("requested files already exist; nothing written")
         return 0
     branch = args.branch
@@ -1455,6 +1458,10 @@ def cmd_scaffold(args: argparse.Namespace) -> int:
         text = (src / "plan-issues" / "SKILL.md").read_text()
         skill.write_text(text.replace(".agent/autonomy.yaml", settings.enablement_file))
         wrote.append(ISSUE_SKILL)
+    if not template.exists():
+        template.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src / "agent-task.md", template)
+        wrote.append(ISSUE_TEMPLATE)
     for f in wrote:
         h.ok(f"wrote {f}")
     h.info("")
@@ -1463,6 +1470,8 @@ def cmd_scaffold(args: argparse.Namespace) -> int:
         read = ("the enablement file and poll" if settings.worker_script in wrote
                 else "the enablement file")
         h.info(f"  1. Read {read}. Edit issue_authors, label, limits and worker.")
+        if ISSUE_TEMPLATE in wrote:
+            h.info(f"     Review {ISSUE_TEMPLATE} for issues filed by hand.")
         message = "Enable unattended work"
     else:
         h.info(f"  1. Read {', '.join(wrote)}. Tune it for this repo if needed.")
@@ -1470,7 +1479,8 @@ def cmd_scaffold(args: argparse.Namespace) -> int:
     h.info(f"  2. git -C {repo} add -A && git -C {repo} commit -S -m '{message}'")
     h.info("     (-S: key 1 needs a signed commit, with an email linked to your GitHub account)")
     h.info(f"  3. Push {branch}, open a pull request, merge it to the default branch.")
-    h.info(f"  4. bin/org-watch trust --repo {repo.name}   (at a terminal: key 2)")
+    if wrote != [ISSUE_TEMPLATE]:
+        h.info(f"  4. bin/org-watch trust --repo {repo.name}   (at a terminal: key 2)")
     if ISSUE_SKILL in wrote:
         h.info(f"     {ISSUE_SKILL} is agent config: on a trusted repo the next tick")
         h.info("     revokes trust when it reaches the default branch. Run trust again then.")
@@ -1838,8 +1848,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     tr = sub.add_parser("trust", help="key 2: a person at this terminal trusts a pending repo")
     tr.add_argument("--repo", required=True, metavar="NAME")
     tr.set_defaults(func=cmd_trust)
-    sc = sub.add_parser("scaffold", help="put standard worker enablement and the issue skill "
-                        "on a new branch of a checkout (never commits)")
+    sc = sub.add_parser("scaffold", help="put standard worker enablement, the plan-issues skill and "
+                        "the Agent task template on a new branch of a checkout (never commits)")
     sc.add_argument("--repo", required=True, metavar="PATH")
     sc.add_argument("--branch", default="agent/enable-autonomy")
     sc.add_argument("--custom-poll", action="store_true",
