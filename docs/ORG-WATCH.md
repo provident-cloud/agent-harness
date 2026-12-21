@@ -131,6 +131,21 @@ writes a line to `var/org-watch/runs.jsonl`.
 
 6. With `org_watch.app` set, a token for this repo can be minted. If not, the
    run is refused (exit 1, journaled). The run acts as the App or not at all.
+7. Just before launch, the tick checks the caps again while it holds
+   `var/org-watch/budget.lock`, and writes a `started` row. It releases the
+   lock before launch. So two ticks (two lanes, or two repos against the global
+   cap) cannot both pass on the same remaining budget.
+
+Each `started` row has a repo, a UTC timestamp (`ts`), and a unique `run_id`.
+The final `ran` row has the same ID. Until then, the start reserves one run
+and one typical run's cost against both dollar caps. An unmatched start expires
+at midnight UTC. Status counts completed runs.
+
+The estimate is the mean of the known costs in the repo's last ten non-idle
+runs, across all days. With no known cost in that window, use $1.00. A `ran`
+row with `terminated: true` and no cost uses the same estimate. Any other run
+with unknown cost spends the day's budget. An idle run (clean exit, zero cost,
+no timeout or direct push) uses no run allowance.
 
 Then the run gets an environment with no `*_TOKEN`, `*_API_KEY` or `*_SECRET`
 variables, a `gh` that refuses `merge`, and a time limit (`worker.timeout`).

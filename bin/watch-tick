@@ -23,6 +23,13 @@ Gates, in order (the first that fails ends the tick, exit 0 unless noted):
      An idle run (exit 0, cost 0, not killed, no direct push) does not count
      against the runs cap: a poll that found nothing to do must not use up the
      day before an issue arrives. Dollars are capped as before.
+     Checked twice: here without a lock (a spent day costs no slot, token or
+     fetch), and again just before launch under var/org-watch/budget.lock,
+     which also writes an `outcome: "started"` row with a run_id. Until the
+     `ran` row with that run_id exists, the start counts as one run and
+     reserves one typical run's cost (mean of the repo's last 10 non-idle
+     costs, else $1). So does a `ran` row with terminated: true and no cost.
+     An unmatched start (the tick died) reserves only for its own day.
   4. No free slot (limits.max_concurrent_ticks, process-wide): exit 75,
      journaled `deferred`; the next interval tries again.
   5. The enablement file, or for script workers the poll's folder, differs
@@ -79,9 +86,11 @@ import sys
 import tempfile
 import threading
 import time
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 from git_fetch import locked_fetch  # noqa: E402
@@ -369,19 +378,6 @@ def skip(repo: str, why: str, code: int = 0, **extra: Any) -> int:
     return code
 
 
-def today_rows() -> list[dict[str, Any]]:
-    path = runs_path()
-    if not path.exists():
-        return []
-    midnight = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    rows = []
-    for line in path.read_text().splitlines():  # unreadable or corrupt -> raises -> refuse
-        row = json.loads(line)
-        if str(row.get("ts", "")).startswith(midnight):
-            rows.append(row)
-    return rows
-
-
 def idle(row: dict[str, Any]) -> bool:
     """A run that found nothing to do: clean exit, zero cost, not killed, no direct push.
     Any doubt (a missing field, a non-zero exit) counts the run as work."""
@@ -389,19 +385,53 @@ def idle(row: dict[str, Any]) -> bool:
             and not row.get("timed_out") and not row.get("direct_push"))
 
 
-def budget_problem(name: str, policy: dict[str, Any], settings: h.OrgWatchSettings) -> str:
+def budget_rows(day: str) -> tuple[list[dict], dict[str, deque]]:
+    """Read today's work and each repo's last ten non-idle costs in journal order."""
+    recent = defaultdict(lambda: deque(maxlen=10))
+    starts = {}
+    finished = set()
+    rows = []
     try:
-        rows = [r for r in today_rows() if r.get("outcome") == "ran"]
-    except (OSError, ValueError) as exc:
+        journal = runs_path().open()
+    except FileNotFoundError:
+        return rows, recent
+    with journal:
+        for line in journal:
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError("expected a journal object")
+            outcome = row.get("outcome")
+            if outcome == "ran" and not idle(row):
+                recent[row["repo"]].append(row.get("cost_usd"))
+            if not str(row.get("ts", "")).startswith(day):
+                continue
+            if outcome == "started":
+                starts[row["run_id"]] = row
+            elif outcome == "ran":
+                rows.append(row)
+                finished.add(row.get("run_id"))
+    rows.extend(row for rid, row in starts.items() if rid not in finished)
+    return rows, recent
+
+
+def budget_problem(name: str, policy: dict[str, Any], settings: h.OrgWatchSettings, day: str) -> str:
+    try:
+        rows, recent = budget_rows(day)
+        worked = sum(1 for row in rows if row.get("repo") == name and not idle(row))
+        for row in rows:
+            needs_estimate = row["outcome"] == "started" or row.get("terminated") is True
+            if needs_estimate and row.get("cost_usd") is None:
+                costs = [float(c) for c in recent[row["repo"]] if c is not None]
+                row["cost_usd"] = sum(costs) / len(costs) if costs else 1.0
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         return f"cannot read {runs_path()} ({exc}): the budget is unknown, so it is spent"
     mine = [r for r in rows if r.get("repo") == name]
     if any(r.get("cost_usd") is None for r in mine):
         return "a run today reported no cost: unknown spend counts as the day's budget"
     runs_cap = min(int(policy.get("daily_runs", 0)), settings.limits.daily_runs_per_repo)
     usd_cap = min(float(policy.get("daily_usd", 0)), settings.limits.daily_usd_per_repo)
-    worked = [r for r in mine if not idle(r)]
-    if len(worked) >= runs_cap:
-        return f"daily runs spent ({len(worked)}/{runs_cap})"
+    if worked >= runs_cap:
+        return f"daily runs spent ({worked}/{runs_cap})"
     spent = sum(float(r["cost_usd"]) for r in mine)
     if spent >= usd_cap:
         return f"daily budget spent (${spent:.2f}/${usd_cap:.2f})"
@@ -635,8 +665,9 @@ def main(argv: list[str]) -> int:
         return skip(name, f"lane {LANE} is off: the repo has {lanes} worker lane(s) "
                           "(limits.max_parallel_workers_per_repo)", EXIT_DEFERRED)
 
-    # 3. budget
-    problem = budget_problem(name, policy, settings)
+    # 3. budget, first look (no lock): a spent day costs no slot, token or fetch.
+    problem = budget_problem(name, policy, settings,
+                             datetime.now(timezone.utc).date().isoformat())
     if problem:
         return skip(name, problem)
 
@@ -710,6 +741,20 @@ def main(argv: list[str]) -> int:
                     slot.close()
                     return skip(name, f"cannot create build cache ({exc})", 1)
                 env["HARNESS_BUILD_CACHE_DIR"] = str(cache)
+            # 7. budget again, under the lock, with the reservation: two ticks
+            # (lanes, or repos against the global cap) cannot both pass on the
+            # same remaining budget.
+            with (org_dir() / "budget.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                now = datetime.now(timezone.utc)
+                problem = budget_problem(name, policy, settings, now.date().isoformat())
+                if not problem:
+                    run_id = uuid4().hex
+                    record(repo=name, outcome="started", run_id=run_id,
+                           ts=now.isoformat(timespec="seconds"))
+            if problem:
+                slot.close()
+                return skip(name, problem)
             started = time.monotonic()
             env["HARNESS_WORKER_DEADLINE"] = str(time.time() + timeout)
             env["HARNESS_BASE_BRANCH"] = base
@@ -732,7 +777,8 @@ def main(argv: list[str]) -> int:
                 code = proc.returncode if proc.returncode is not None else -9
             except BaseException:  # SIGTERM (see main) or an error: the token dies, so does the run
                 kill_group(proc)
-                record(repo=name, outcome="ran", worker=worker["kind"], terminated=True,
+                record(repo=name, outcome="ran", run_id=run_id, worker=worker["kind"],
+                       terminated=True,
                        exit=proc.returncode if proc.returncode is not None else -signal.SIGTERM,
                        duration_s=round(time.monotonic() - started, 1),
                        cost_usd=run_cost(cost_file, name),
@@ -761,7 +807,7 @@ def main(argv: list[str]) -> int:
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
             revoke(name, f"could not confirm no direct push to {rec['branch']}: {exc}")
             pushed = ["unknown"]
-    record(repo=name, outcome="ran", exit=code, duration_s=duration, cost_usd=cost,
+    record(repo=name, outcome="ran", run_id=run_id, exit=code, duration_s=duration, cost_usd=cost,
            worker=worker["kind"],
            timed_out=timed_out, direct_push=pushed or None,
            identity=cred.name if cred else "machine-user",
