@@ -830,6 +830,7 @@ try:
 
     for name, mode, used, extra in (
         ("needs-human-gate-edit", "edit-gate", 0, {}),
+        ("needs-human-no-change", "nothing", 0, {}),
         ("needs-human-gate-last-try", "commit", 1, {"TEST_GATE_FAIL": "1"}),
         ("no-needs-human-first-try", "commit", 0, {"TEST_GATE_FAIL": "1"}),
     ):
