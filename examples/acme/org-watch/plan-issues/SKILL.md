@@ -1,6 +1,6 @@
 ---
 name: plan-issues
-description: Break a large ask into single-goal GitHub issues that the harness's standard worker can do, one PR each, in dependency order. Shows every issue in full before it posts anything. Labels only the issues whose dependencies are met.
+description: Break a large ask into single-goal GitHub issues that the harness's standard worker can do, one PR each, in dependency order. Shows every issue in full before it posts anything. Labels all of them; the worker waits for each `Depends on` issue.
 argument-hint: <a description of the ask, or an issue number>
 disable-model-invocation: true
 ---
@@ -8,8 +8,9 @@ disable-model-invocation: true
 # plan-issues: one ask → single-goal issues for the worker
 
 The standard worker takes one labeled issue, makes one branch, runs one agent,
-runs the gate and opens one PR. It cannot open several PRs, use other models,
-or wait for a merge. An issue that asks for more stops with `agent:needs-human`.
+runs the gate and opens one PR. It cannot open several PRs or use other models.
+An issue that asks for more stops with `agent:needs-human`. It does not take an
+issue until each issue on its `Depends on` line is done.
 This skill turns a large ask into issues the worker can do.
 
 Written by `bin/org-watch scaffold` from the harness template. This copy belongs
@@ -17,7 +18,7 @@ to this repo: tune it here.
 
 ## Hard limits
 
-- Never add the ready label to an issue whose dependencies are not merged.
+- Never leave out `Depends on #<n>` on an issue that needs another issue's code.
 - Never edit the enablement file (`.agent/autonomy.yaml`).
 - Never push code, open a PR, or merge.
 - This repo only. Pin every `gh` call with `--repo <owner/name>`.
@@ -88,7 +89,10 @@ Each issue must have:
   branches, or when to stop. The worker sets those.
 
 Order:
-- If part B needs code from part A, B depends on A.
+- If part B needs code from part A, B depends on A. Write `Depends on #<A>` in B.
+  Without it, the worker can take B first.
+- Only same-repo `#N` refs on that line. Another repo, a URL or words on the
+  line stop the issue.
 - If two parts edit the same file, put them in sequence: one depends on the other.
   Parallel PRs on one file make merge conflicts.
 - A part that changes the gate itself (`worker.gate` or what it runs) is for a
@@ -114,19 +118,20 @@ The body matches `.github/ISSUE_TEMPLATE/agent-task.md`.
 ## Out of scope
 - <what the next issue does, so the agent does not do it>
 
-Depends on #<n>      <- only if it depends on another issue
+Depends on #<n>, #<m>   <- only if it depends on other issues
 Part of #<source>    <- only if the ask was an issue
 ```
 
 Example (fictional): an ask "add rate limits and show them in the admin page"
 becomes (1) "Add a per-key rate limiter to the API", and (2) "Show rate-limit
-counters on the admin page", which depends on (1). Only (1) gets the label.
+counters on the admin page", with `Depends on #<(1)>`. Both get the label.
+The worker takes (2) only after the PR of (1) is merged into the base branch.
 
 ## 6. Approval
 
 Show the user:
 - every final title and body, in full, as it will be posted;
-- the dependency graph, and which issues get the label now;
+- the dependency graph (each `Depends on` line);
 - any part left out, and why.
 
 Wait for approval. If you change anything after approval, show the change and
@@ -152,19 +157,19 @@ b. **Create the children without the label**, in dependency order, so that each
    (`- [ ] #<child> <title>`). With no source issue, print the list. If this run
    stops, read that list first and do not create a child twice.
 
-c. **Label only the roots**: the issues with no `Depends on`.
+c. **Label all the children**, only after all of them exist:
    ```sh
    gh issue edit <child> --repo <owner/name> --add-label <label>
    ```
+   A part marked "for a person" gets no label.
 
 ## 8. Report
 
-Give the links. Say which issues have the label. Then give the rule for the next
-wave:
+Give the links. Say which issues have the label. Then say how the worker
+goes on:
 
-> Add the label to a dependent issue only after the PR of every issue it depends
-> on **is merged into `<base_branch>`** (`worker.base_branch`; if not set, the
-> default branch). A closed issue or `agent:complete` does
-> not prove that. `agent:complete` means only that a PR is open.
-
-The worker takes the oldest labeled issue first, one issue per run.
+> The worker takes the oldest labeled issue whose `Depends on` issues are done,
+> one issue per run. An issue is done when its `agent/issue-<n>` PR is merged
+> into `<base_branch>` (`worker.base_branch`; if not set, the default branch),
+> or a person closed it as completed. `agent:complete` means only that a PR is
+> open. After the merge, the worker closes the issue.

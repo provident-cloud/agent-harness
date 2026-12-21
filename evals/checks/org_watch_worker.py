@@ -71,6 +71,8 @@ if a[:2] == ["issue", "edit"] and "--remove-label" in a and "agent:running" in o
         os.kill(os.getppid(), signal.SIGTERM)
 if a[:2] in (["issue", "list"], ["pr", "list"]):
     limit = "1" if "--head" in a else "1000"
+    if "--state" in a and opt("--state") == "merged":
+        limit = "10" if "--head" in a else "100"
     if a[:2] == ["issue", "list"] and opt("--label") == "agent:running":
         limit = "100"
     if "--limit" not in a or opt("--limit") != limit:
@@ -98,6 +100,23 @@ elif a[:2] == ["issue", "list"] and opt("--label") == "agent:running":
 elif a[:2] == ["issue", "list"]:
     assert opt("--state") == "open" and opt("--label") == "agent-ready"
     print(json.dumps([i for i in fixture["issues"] if i["author"] == opt("--author")]))
+elif a[:2] == ["pr", "list"] and opt("--state") == "merged":
+    if os.environ.get("TEST_MERGED_FAIL"):
+        sys.exit(1)
+    found = [p for p in fixture.get("merged", [])
+             if ("--head" not in a or p["headRefName"] == opt("--head"))
+             and ("--base" not in a or p["baseRefName"] == opt("--base"))]
+    print(json.dumps(found))
+elif a[:2] == ["issue", "view"]:
+    assert opt("--json") == "state,stateReason"
+    state = fixture.get("states", {}).get(a[2])
+    if state is None:
+        sys.exit(1)
+    print(json.dumps(state))
+elif a[:2] == ["issue", "close"]:
+    assert opt("--reason") == "completed"
+    if os.environ.get("TEST_CLOSE_FAIL"):
+        sys.exit(1)
 elif a[:2] == ["pr", "list"] and "--head" in a:
     assert opt("--state") == "all"
     print(json.dumps([p for p in fixture["prs"] + fixture.get("closed", [])
@@ -226,15 +245,17 @@ def git(cwd: Path, *args: str) -> str:
                           capture_output=True, text=True, timeout=120).stdout.strip()
 
 
-def issue(n: int = 1, author: str = "acme-maintainer", labels: tuple = ()) -> dict:
+def issue(n: int = 1, author: str = "acme-maintainer", labels: tuple = (),
+          body: str = "") -> dict:
     return {"number": n, "title": f"Fix acme issue {n}", "author": author,
-            "createdAt": f"2026-01-{n:02d}T00:00:00Z",
+            "createdAt": f"2026-01-{n:02d}T00:00:00Z", "body": body,
             "labels": [{"name": label} for label in labels]}
 
 
 def setup(name: str, issues: list | None = None, prs: list | None = None,
           closed: list | None = None, labels: list | None = None,
-          running: list | None = None) -> None:
+          running: list | None = None, merged: list | None = None,
+          states: dict | None = None) -> None:
     global REPO, BARE, OUT, COST, TRIES, BEFORE, BASES, WORKTREES
     case = TMP / name
     case.mkdir()
@@ -250,7 +271,8 @@ def setup(name: str, issues: list | None = None, prs: list | None = None,
     BASES = git(BARE, "show-ref", "--heads", "main", "next")
     (OUT / "fixture.json").write_text(json.dumps({"issues": [issue()] if issues is None else issues,
                                                 "prs": prs or [], "closed": closed or [],
-                                                "labels": labels or [], "running": running or []}))
+                                                "labels": labels or [], "running": running or [],
+                                                "merged": merged or [], "states": states or {}}))
 
 
 def tick_env(mode: str = "commit", gate: str = "", **extra: str) -> dict:
@@ -959,6 +981,156 @@ try:
               and len(updates) >= 2 and "PR #1" in updates[-1]
               and bool(live_updates)
               and any("PR #1" not in body for body in updates[:-1]), p.stderr)
+
+    # Depends on: parse rules, read straight from the worker's own function.
+    with case("depends-parse"):
+        samples = {
+            "": [], "Depends on #": [], "Depends on #\n<!-- note -->": [],
+            "Depends on none": [], "depends on: -": [], "Depends on #12": [12],
+            "Depends on #12, #15": [12, 15], "- **Depends on:** #3 and #1.": [1, 3],
+            "Depends on #4\nDepends on #2": [2, 4],
+            "Depends on acme/app#5": None, "Depends on https://example.com/acme/app/issues/5": None,
+            "Depends on #5 (the API)": None, "Depends on the API work": None,
+            "The fix depends on #5 in text": [],
+        }
+        code = ("import importlib.machinery, json, sys; "
+                "m = importlib.machinery.SourceFileLoader('w', sys.argv[1]).load_module(); "
+                "print(json.dumps([m.parse_depends(b) for b in json.loads(sys.argv[2])]))")
+        got = json.loads(subprocess.run(
+            [WORKER_PYTHON, "-c", code, str(TARGET / "bin/agent-worker"), json.dumps(list(samples))],
+            env=GENV, check=True, capture_output=True, text=True, timeout=60).stdout)
+        bad = {body: g for (body, want), g in zip(samples.items(), got) if g != want}
+        check("depends-parse", not bad, str(bad))
+
+    def merged_pr(n: int, base: str = "next", number: int = 9) -> dict:
+        return {"headRefName": f"agent/issue-{n}", "baseRefName": base, "number": number}
+
+    def waits() -> list[str]:
+        return [b for b in posts() if b.startswith("**Agent worker** — waiting")]
+
+    def agent_branches() -> list[str]:
+        return [r["branch"] for r in rows("claude")]
+
+    for name, merged, states, picked in (
+        ("dep-merged-into-base", [merged_pr(5)], {}, True),
+        ("dep-merged-other-base", [merged_pr(5, base="main")], {"5": {"state": "OPEN"}}, False),
+        ("dep-closed-completed", [], {"5": {"state": "CLOSED", "stateReason": "COMPLETED"}}, True),
+        ("dep-closed-not-planned", [], {"5": {"state": "CLOSED", "stateReason": "NOT_PLANNED"}}, False),
+        ("dep-missing", [], {}, False),
+        ("dep-cross-repo", [merged_pr(5)], {}, False),
+    ):
+        with case(name):
+            body = "Depends on acme/app#5" if name == "dep-cross-repo" else "Depends on #5"
+            setup(name, issues=[issue(2, body=body)], merged=merged, states=states)
+            p = tick()
+            if picked:
+                check(name, p.returncode == 0 and agent_branches() == ["agent/issue-2"]
+                      and pushed(2) and not waits() and "2" not in tries().get("_waiting", {})
+                      and clean(), p.stderr)
+            else:
+                text = waits()[0] if waits() else ""
+                reason = ("not an issue in this repo" if name == "dep-cross-repo"
+                          else "not as completed" if name == "dep-closed-not-planned"
+                          else "#5 is not done yet (needs its `agent/issue-5` PR merged into `next`")
+                check(name, p.returncode == 0 and not rows("claude") and cost() == 0
+                      and len(waits()) == 1 and reason in text
+                      and "repos/{owner}/{repo}/issues/2/comments" in api_rows("POST")[0]["argv"]
+                      and not try_counts(tries()) and not edits() and not pushed(2)
+                      and not calls("issue", "close") and clean(), f"{text!r} {p.stderr}")
+
+    with case("dep-open-next-picked"):
+        setup("dep-open-next-picked", issues=[issue(1, body="Depends on #5"), issue(2)],
+              states={"5": {"state": "OPEN"}})
+        p = tick()
+        check("dep-open-next-picked", p.returncode == 0 and agent_branches() == ["agent/issue-2"]
+              and len(waits()) == 1 and try_counts(tries()) == {"2": 1}
+              and "1" in tries()["_waiting"] and clean(), p.stderr)
+
+    with case("dep-cycle"):
+        setup("dep-cycle", issues=[issue(1, body="Depends on #2"), issue(2, body="Depends on #1")],
+              states={"1": {"state": "OPEN"}, "2": {"state": "OPEN"}})
+        p = tick()
+        check("dep-cycle", p.returncode == 0 and not rows("claude") and len(waits()) == 2
+              and not try_counts(tries()) and clean(), p.stderr)
+
+    with case("dep-empty-line"):
+        setup("dep-empty-line", issues=[issue(1, body=(
+            "## Goal\nFix it.\n\nDepends on #\n<!-- Add the number. -->\n"))])
+        p = tick()
+        check("dep-empty-line", p.returncode == 0 and agent_branches() == ["agent/issue-1"]
+              and not waits() and clean(), p.stderr)
+
+    with case("dep-wait-once"):
+        setup("dep-wait-once", issues=[issue(1, body="Depends on #5")],
+              states={"5": {"state": "OPEN"}, "6": {"state": "OPEN"}})
+        first = tick()
+        second = tick()
+        once = len(waits()) == 1 and tries()["_waiting"] == {"1": ["#5 open"]}
+        fixture = json.loads((OUT / "fixture.json").read_text())
+        fixture["issues"][0]["body"] = "Depends on #5, #6"
+        (OUT / "fixture.json").write_text(json.dumps(fixture))
+        third = tick()
+        check("dep-wait-once", all(p.returncode == 0 for p in (first, second, third))
+              and once and len(waits()) == 2 and "#5, #6 are not done yet" in waits()[1]
+              and tries()["_waiting"] == {"1": ["#5 open", "#6 open"]}
+              and not rows("claude") and not try_counts(tries()) and clean(), third.stderr)
+        fixture["states"]["5"] = fixture["states"]["6"] = {"state": "CLOSED",
+                                                           "stateReason": "COMPLETED"}
+        (OUT / "fixture.json").write_text(json.dumps(fixture))
+        p = tick()
+        check("dep-wait-cleared-on-pick", p.returncode == 0
+              and agent_branches() == ["agent/issue-1"] and len(waits()) == 2
+              and tries()["_waiting"] == {} and clean(), p.stderr)
+
+    with case("dep-wait-comment-fails"):
+        setup("dep-wait-comment-fails", issues=[issue(1, body="Depends on #5"), issue(2)],
+              states={"5": {"state": "OPEN"}})
+        p = tick(TEST_API_FAIL="1")
+        check("dep-wait-comment-fails", p.returncode == 0 and agent_branches() == ["agent/issue-2"]
+              and "1" not in tries().get("_waiting", {}) and clean(), p.stderr)
+
+    # Auto-close: a merged worker PR closes its issue, and the issue is not picked again.
+    with case("close-merged"):
+        setup("close-merged", issues=[issue(1, labels=("agent:complete", "agent:needs-human")),
+                                      issue(2)], merged=[merged_pr(1, number=7)])
+        TRIES.write_text(json.dumps({"1": 1, "_waiting": {"1": ["#5 open"]}}))
+        p = tick()
+        closes = calls("issue", "close")
+        check("close-merged", p.returncode == 0 and closes == [["issue", "close", "1",
+                                                              "--reason", "completed"]]
+              and "Done: PR #7 merged into `next`." in posts()
+              and label_edit(1, remove=("agent:needs-human",))
+              and not any("agent:complete" in removes(a) for a in edits() if a[2] == "1")
+              and agent_branches() == ["agent/issue-2"] and tries()["_waiting"] == {}
+              and try_counts(tries()) == {"1": 1, "2": 1} and clean(), p.stderr)
+
+    with case("merged-other-base"):
+        setup("merged-other-base", issues=[issue(1)], merged=[merged_pr(1, base="main")])
+        TRIES.write_text(json.dumps({"1": 1}))
+        p = tick()
+        check("merged-other-base-not-closed-not-repicked", p.returncode == 0
+              and not calls("issue", "close") and not rows("claude") and cost() == 0
+              and try_counts(tries()) == {"1": 1} and clean(), p.stderr)
+
+    with case("close-fails"):
+        setup("close-fails", issues=[issue(1), issue(2)], merged=[merged_pr(1)])
+        TRIES.write_text(json.dumps({"1": 1}))
+        p = tick(TEST_CLOSE_FAIL="1")
+        check("close-fails-tick-goes-on", p.returncode == 0 and len(calls("issue", "close")) == 1
+              and agent_branches() == ["agent/issue-2"] and pushed(2) and clean(), p.stderr)
+
+    with case("close-cap"):
+        setup("close-cap", issues=[issue(n) for n in range(1, 13)],
+              merged=[merged_pr(n, number=100 + n) for n in range(1, 13)])
+        p = tick()
+        check("close-cap", p.returncode == 0 and len(calls("issue", "close")) == 10
+              and not rows("claude") and clean(), p.stderr)
+
+    with case("merged-list-fails"):
+        setup("merged-list-fails", issues=[issue(1)])
+        p = tick(TEST_MERGED_FAIL="1")
+        check("merged-list-fails-closed", p.returncode == 0 and not calls("issue", "close")
+              and not rows("claude") and cost() == 0 and clean(), p.stderr)
 except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as exc:
     check("fixture-or-worker", False, str(exc))
 finally:
