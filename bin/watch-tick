@@ -535,7 +535,8 @@ def process_start(pid: int) -> str:
 
 
 def kill_group(proc: subprocess.Popen) -> None:
-    for sig, wait in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+    """Allow 20 seconds after TERM for worker cleanup and status before KILL."""
+    for sig, wait in ((signal.SIGTERM, 20), (signal.SIGKILL, 5)):
         try:
             os.killpg(proc.pid, sig)
         except ProcessLookupError:
