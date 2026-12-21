@@ -13,7 +13,8 @@
 
 4. scaffold     default selects the standard worker; --custom-poll writes a script
                 policy and an executable example that idles without cost. It
-                writes the issue skill and template when missing and keeps tuned copies;
+                writes the issue skill, template and CONTRIBUTING.md when missing and keeps
+                tuned copies (and a CONTRIBUTING.md in .github/ or docs/);
                 with nothing to write it does not switch branches; an existing
                 branch is refused.
 
@@ -324,6 +325,10 @@ try:
     source = TARGET / "examples/acme/org-watch/agent-task.md"
     check("scaffold-writes-issue-template", issue_template.is_file()
           and issue_template.read_bytes() == source.read_bytes())
+    contrib = sc / "CONTRIBUTING.md"
+    check("scaffold-writes-contributing", contrib.is_file()
+          and "agent worker" in contrib.read_text().lower()
+          and ".agent/autonomy.yaml" in contrib.read_text())
     issue_template.write_text("custom issue body\n")
     g(sc, "add", "."); g(sc, "commit", "-qm", "enable")
     p = run(str(ROOT / "bin" / "org-watch"), "scaffold", "--repo", str(sc),
@@ -351,6 +356,16 @@ try:
           and "revokes trust" not in p.stderr, p.stderr[-300:])
     check("scaffold-keeps-tuned-skill", p.returncode == 0 and skill.read_text() == "tuned\n"
           and g(sc, "branch", "--show-current") == "agent/x", p.stderr[-300:])
+    sc2 = WS / "hascontrib"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(sc2)], check=True, env=GENV)
+    (sc2 / "docs").mkdir()
+    (sc2 / "docs" / "CONTRIBUTING.md").write_text("Our own rules.\n")
+    g(sc2, "add", "."); g(sc2, "commit", "-qm", "init")
+    p = run(str(ROOT / "bin" / "org-watch"), "scaffold", "--repo", str(sc2))
+    check("scaffold-keeps-own-contributing", p.returncode == 0
+          and not (sc2 / "CONTRIBUTING.md").exists()
+          and (sc2 / "docs" / "CONTRIBUTING.md").read_text() == "Our own rules.\n"
+          and "does not mention the agent worker" in p.stderr, p.stderr[-300:])
     cost = TMP / "cost.json"
     (FAKEBIN / "gh-empty").mkdir()
     (FAKEBIN / "gh-empty" / "gh").write_text("#!/bin/sh\necho '[]'\n")

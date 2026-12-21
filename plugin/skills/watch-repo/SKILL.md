@@ -68,7 +68,8 @@ guess.
 
 The scaffold writes what is missing: the enablement file, the poll script (with
 `--custom-poll`), the skill `.claude/skills/plan-issues/SKILL.md` and the template
-`.github/ISSUE_TEMPLATE/agent-task.md` for issues filed by hand. If all requested
+`.github/ISSUE_TEMPLATE/agent-task.md` for issues filed by hand, and `CONTRIBUTING.md`
+(the guide for engineers; an existing CONTRIBUTING file is kept). If all requested
 files are there already, it writes nothing and stays on the current
 branch: skip to step 5.
 
