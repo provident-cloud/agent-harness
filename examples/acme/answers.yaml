@@ -44,3 +44,14 @@ oss:
 frontier:
   enabled: false
   api_key_env: ANTHROPIC_API_KEY
+
+# Org watch: onboard NEW repos under these owners, after two keys (see
+# docs/USING.md). Off here; Acme runs its two repos by hand. The safety rules
+# are not settings: only who approves, and how much may run.
+org_watch:
+  enabled: false
+  owners: [acme]
+  # Or watch only named repos (owner/name), from any owner. A named repo is
+  # watched even if it existed at the baseline; its owner is never listed whole.
+  # repos: [acme/acme-api]
+  approvers: [alice, bob]

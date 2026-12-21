@@ -19,11 +19,14 @@ them by name.
 **2. Your session — the working directory decides your tools.** Claude Code
 resolves skills, commands and `.mcp.json` from the directory you open, and never
 from subdirectories. This is not configurable, and it is the single thing most
-likely to leave you wondering where a command went.
+likely to leave you wondering where a command went. The `agent-harness` plugin
+is the exception: its commands load in every folder, but `fix-issue`,
+`review-pr` and `delegate` need the MCP tools, so they stop and say so outside
+the workspace root.
 
 | Open Claude Code at | Slash commands | Offload / delegate MCP tools |
 |---|---|---|
-| the workspace root | `/fix-issue`, `/review-pr`, `/delegate`, `/harness-init` | yes |
+| the workspace root | the `agent-harness` plugin's: `/agent-harness:fix-issue`, `review-pr`, `delegate`, `harness-init`, `add-repo`, `watch-repo` | yes |
 | `acme-api/` | that repo's own skills, and only those | yes — it has its own `.mcp.json` |
 | `acme-web/` | its own skills, which may share names with the other repo's and still differ | **no** — none there yet |
 
@@ -116,13 +119,14 @@ watch running beside the new one). Install unloads the old job, waits until
 launchd confirms it is gone, then deletes its plist; if it will not unload,
 install stops and changes nothing.
 
-**The MCP servers run on mcp 2.x** (`mcp>=2.3,<3`). Nothing you call changed:
+**The MCP servers run on mcp 2.x** (`mcp>=2.4,<3`). Nothing you call changed:
 same tools, same schemas, same messages, checked by `mcp-replay`. The first
 session after you pull is a few seconds slower while `uv` resolves the new
 SDK. On the classic `initialize` handshake (what every client used with the
 old servers) the only differences are display-only: no empty `experimental`
 capability, and an empty `serverInfo.version` (mcp 1.x put its own package
-version there).
+version there). Since mcp 2.4 the tool schemas have no `title` keys; clients
+show the tool and argument names instead.
 
 One real difference for **clients on the 2026-07-28 protocol**: the spec makes
 log messages a per-request opt-in, so the index-progress lines
@@ -197,13 +201,13 @@ A decision list, not a feature tour.
 
 | You want to | Do this |
 |---|---|
-| Fix something that touches more than one repo | Workspace root → `/fix-issue <n>`. It searches for blast radius, compresses logs, states a per-repo plan, opens a PR per repo. |
+| Fix something that touches more than one repo | Workspace root → `/agent-harness:fix-issue <n>`. It searches for blast radius, compresses logs, states a per-repo plan, opens a PR per repo. |
 | Drive one repo's issue → PR pipeline, merge a round, cut a release | That repo's root → whichever of its own skills covers it. The harness deliberately knows nothing about those; a skill that merges should take its scope from a human who is present. |
 | Read something large before spending frontier tokens on it | `compress_context` (MCP), or `bin/local summarize <file>` from a shell. |
 | Ask "where is this handled?" across repos | `workspace_search` (MCP), or `bin/local search <query>`. Needs a fresh index. |
 | Write a commit message, PR body, or changelog | `draft` (MCP), or `bin/local draft commit`. Better: install the git hook once per repo and never think about it again — `ln -sf <harness>/claude/hooks/commit-msg-local.sh .git/hooks/prepare-commit-msg`. It prefills from the staged diff and can never fail a commit. |
-| Get a first pass over a PR without reading it yourself | Workspace root → `/review-pr <n>`. `local-big` reads; you read the findings. |
-| Work two repos at once, or get a second frontier opinion | Workspace root → `/delegate <repo> <task>`. Runs on Codex or Claude Code (`adapter:`; default from `config/harness.yaml` `delegate:`). **Metered** on that CLI's subscription, journaled as `route=frontier` with adapter, model alias and cost. A trivial delegated review measured ~36k input tokens. |
+| Get a first pass over a PR without reading it yourself | Workspace root → `/agent-harness:review-pr <n>`. `local-big` reads; you read the findings. |
+| Work two repos at once, or get a second frontier opinion | Workspace root → `/agent-harness:delegate <repo> <task>`. Runs on Codex or Claude Code (`adapter:`; default from `config/harness.yaml` `delegate:`). **Metered** on that CLI's subscription, journaled as `route=frontier` with adapter, model alias and cost. A trivial delegated review measured ~36k input tokens. |
 
 **One honest note.** In the journal's whole life, `compress_context` and `draft`
 have **zero MCP invocations** — the work went through `bin/local summarize` and
@@ -260,7 +264,7 @@ bin/issue-watch start|stop|restart --name <w>
 bin/issue-watch uninstall (--repo <path> | --name <w>)
 ```
 
-The watch name defaults to the repo directory name. Minimum interval is 300s.
+The watch name defaults to the repo directory name. Minimum interval is 60s.
 
 **Pause and resume** with a sentinel file, not launchd:
 
@@ -285,6 +289,93 @@ and `bin/local index` has never indexed it, so `workspace_search` cannot see the
 code the loop is working on. Check the `repo` line in `status --name <w>` against
 `config/harness.yaml` before assuming the two agree.
 
+## Watching the agents work
+
+The harness does not run a model loop of its own. It starts **agent CLIs**, and
+always headless:
+
+| What starts it | Command it runs | Where it works |
+|---|---|---|
+| A watch tick (`issue-watch`, `org-watch` → `watch-tick`) runs the repo's poll script, which runs | `claude -p "<task>"` | the repo checkout |
+| The `delegate` MCP tool, adapter `codex` | `codex exec --json …` | a `delegate/<task-id>` git worktree |
+| The `delegate` MCP tool, adapter `claude` | `claude -p --output-format json …` | a `delegate/<task-id>` git worktree |
+
+**A headless session shows nothing while it runs.** Its JSON result goes to a pipe
+that its parent holds, and arrives only when it exits. There is no terminal UI to
+attach to. But each CLI writes a transcript as it goes, and you can read that:
+
+```sh
+bin/local watch-sessions          # what runs now: who started it, task, cwd, transcript, last 5 steps
+bin/local watch-sessions -f       # stream every session's steps live; picks up new ones; Ctrl-C stops
+bin/local watch-sessions --all    # include interactive sessions too
+bin/local watch-sessions --pid N  # only one session
+bin/local watch-sessions --json   # the list, for a script
+```
+
+Each line starts with `[kind pid repo]`. The marks are: `▶` the task, `»` what
+the agent says, `⚙` a tool call, `✗` a failed tool call, `✓` Codex finished,
+`■` the process exited. It is read-only. It never stops or signals a process.
+
+**Where the transcripts are**, if you want to read them yourself:
+
+```text
+claude  ~/.claude/projects/<cwd, each non-alphanumeric char -> '-'>/<session-id>.jsonl
+codex   ~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<thread-id>.jsonl
+```
+
+(`$CLAUDE_CONFIG_DIR` and `$CODEX_HOME` move these roots.) The command matches a
+process to its transcript by working directory and start time. If two sessions
+start in the same directory in the same second, it can swap them. An explicit
+`--session-id`, `--resume` or Codex thread id in the command line wins over that
+guess.
+
+**After a session ends:**
+
+- Open it as a normal interactive session, with its full history:
+  `cd <its cwd> && claude --resume <session-id>`, or `codex resume <thread-id>`.
+  The session id is the transcript's file name.
+- A watch run: `bin/issue-watch logs --name <w>` shows the tick and its exit code.
+- A delegated task: its edits are on the `delegate/<task-id>` branch. The journal
+  (`var/usage.jsonl`, `route=frontier`) has its adapter, model alias and
+  `cost_usd`. `bin/usage-report` totals them.
+
+**Things that look like a hang and are not:**
+
+- *"last write 8m ago"* while the process is alive. The agent is often waiting
+  on a long build or test in the background. Its last `»` line usually says so.
+- *No transcript found* in the first seconds. The CLI creates the file on its
+  first write. Run the command again.
+- *A `codex` process with no rollout.* `codex mcp …` and other subcommands are
+  not sessions. Only `codex exec` (and, with `--all`, an interactive `codex`) is
+  listed.
+
+**To stop a run**, do not kill the process by hand. Stop what started it:
+`touch <repo>/.claude/dev-loop/pause` or `bin/issue-watch stop --name <w>` for a
+watch, `bin/org-watch off` for every org-watch run. A killed `claude -p` can leave
+a half-made branch in the repo.
+
+## Org watch
+
+Off unless `org_watch.enabled: true`. It gives a repo an unattended worker only
+after two keys: an approver's signed commit of `.agent/autonomy.yaml` (key 1),
+then `bin/org-watch trust` at a terminal (key 2). Both are checked again on
+every tick. It watches the new repos of an owner (`owners`), or only named
+repos (`repos`).
+
+```sh
+bin/org-watch discover --dry-run      # what it sees, and what would happen
+bin/org-watch install                 # LaunchAgent: a tick every org_watch.interval
+bin/org-watch status                  # state, slots, runs and spend today
+bin/org-watch scaffold --repo <path>  # policy, plan-issues skill, Agent task template, CONTRIBUTING.md; --custom-poll adds a poll
+bin/org-watch trust --repo <name>     # key 2 (an approver, at a terminal)
+bin/org-watch revoke --repo <name>    # take trust away now
+bin/org-watch off | on                # stop everything (survives reboot) | resume
+bin/org-watch uninstall               # remove the agent and every managed watch
+```
+
+The full guide, with diagrams, a setup walkthrough and fixes for common
+failures, is [`ORG-WATCH.md`](ORG-WATCH.md).
+
 ## Where to go next
 
 | Question | File |
@@ -293,4 +384,5 @@ code the loop is working on. Check the `repo` line in `status --name <w>` agains
 | Setting it up on a new machine; something is broken | [`AGENTS.md`](../AGENTS.md) — *Picking up on a new machine*, *If it breaks* |
 | What an unattended poll loop costs, and why concurrency is not the win | [`dev-loop-baseline.md`](dev-loop-baseline.md) |
 | What a clean two-repo instantiation looks like | [`examples/acme/`](../examples/acme/) |
+| Org watch: setup, the two keys, troubleshooting | [`ORG-WATCH.md`](ORG-WATCH.md) |
 | Exact flags for any script | `bin/<script> --help` |

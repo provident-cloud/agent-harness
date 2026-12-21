@@ -755,7 +755,7 @@ def print_proxies(data: dict[str, Any], weeks: dict[str, dict[str, Any]]) -> Non
     )
     print(
         _d(
-            "  Measurable once /fix-issue's retro step records a marker (a usage-journal row "
+            "  Measurable once /agent-harness:fix-issue's retro step records a marker (a usage-journal row "
             "with tool=retro and a corrected flag) when the human had to redirect it."
         )
     )

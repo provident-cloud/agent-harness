@@ -1,0 +1,1104 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Fix one eligible issue in a temporary worktree, then gate and open a PR.
+
+watch-tick supplies HARNESS_POLICY, HARNESS_COST_FILE, HARNESS_BASE_BRANCH and
+HARNESS_WORKER_DEADLINE (Unix epoch seconds).
+Tries stay in git's common directory; the user's checkout stays untouched.
+AGENT_WORKER_CLAUDE_TIMEOUT overrides the Claude limit in seconds (tests only).
+Gate timeouts stop the process group, comment on the issue and exit 0.
+Each tick first closes listed issues whose `agent/issue-N` PR merged into the
+base. An issue waits until every `Depends on #N` issue is done.
+Each newly listed issue that is not picked gets one "queued" comment.
+
+Parallel runs: HARNESS_WORKER_LANE (0-3) picks the worker lock, so one worker
+runs per lane. A run claims its issue (`agent-claims/issue-N.lock`, held until
+exit) and then checks again that it is free. Only one run at a time does the
+housekeeping (close, repair, waiting and queued comments).
+"""
+import fcntl
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+from git_fetch import locked_fetch  # noqa: E402
+
+# watch-tick's worker.timeout (default 1 h) is the real limit: it sends TERM to
+# the worker group, and _on_term stops the child group before cleanup below.
+CLAUDE_TIMEOUT = 45 * 60
+GATE_TIMEOUT = 45 * 60
+GATE_RESERVE = 15 * 60  # Hold this much back from the agent when a gate is set.
+MIN_AGENT_TIME = 5 * 60
+# Push allows 300s and gh allows 120s. Share one push window with the PR and report.
+TAIL = 5 * 60
+live_child: subprocess.Popen | None = None
+term_at: float | None = None
+finalizing = False
+SHUTDOWN_GRACE = 15  # Leave margin before watch-tick's 20-second KILL.
+RUNNING = "agent:running"
+COMPLETE = "agent:complete"
+NEEDS_HUMAN = "agent:needs-human"
+# The commit status a passed gate posts on the pushed head. A repo can merge on
+# approval when it is green (examples/acme/org-watch/merge-on-approval.yml).
+GATE_STATUS_CONTEXT = "gate"
+LABELS = {
+    RUNNING: ("fbca04", "A worker is on this issue now"),
+    COMPLETE: ("0e8a16", "The worker opened a PR"),
+    NEEDS_HUMAN: ("d93f0b", "The worker stopped; a person must act"),
+}
+status_failures = 0
+labels_ready: bool | None = None
+SECRET = re.compile(
+    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w+|sk-ant-[\w-]+|AKIA[0-9A-Z]{16}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END[A-Z ]*-----", re.DOTALL)
+
+
+def run(*args: str, cwd: Path | None = None, timeout: float = 120,
+        check: bool = True, input: str | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(args, cwd=cwd, capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL if input is None else None, input=input,
+                          timeout=timeout, check=check)
+
+
+def gh(*args: str) -> list:
+    return json.loads(run("gh", *args).stdout or "[]")
+
+
+def redact(text: str) -> str:
+    # Read on every write: watch-tick refreshes this credential during long runs.
+    try:
+        secret = Path(os.environ["HARNESS_WORKER_AUTH_FILE"]).read_text().strip()
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    except (KeyError, OSError, UnicodeError):
+        pass
+    return SECRET.sub("[redacted]", text)
+
+
+def fenced(text: str, limit: int) -> str:
+    text = redact(text)[:limit]
+    while True:
+        fence = "`" * max(3, 1 + max((len(s) for s in re.findall(r"`+", text)), default=0))
+        body = f"{fence}\n{text}\n{fence}"
+        if len(body.encode("utf-8")) <= 6500:
+            return body
+        text = text[:len(text) // 2]
+
+
+def body_text(text: str) -> str:
+    return redact(text).encode("utf-8")[:7900].decode("utf-8", errors="ignore")
+
+
+def status_failed() -> None:
+    global status_failures
+    status_failures += 1
+    print("agent-worker: status update failed" +
+          ("; disabling status writes" if status_failures >= 2 else ""), file=sys.stderr)
+
+
+def worker_deadline() -> float | None:
+    try:
+        deadline = float(os.environ["HARNESS_WORKER_DEADLINE"])
+        if math.isfinite(deadline) and deadline > time.time():
+            return deadline
+    except (KeyError, ValueError):
+        pass
+    print("agent-worker: missing, invalid or expired HARNESS_WORKER_DEADLINE; "
+          "using fixed time limits", file=sys.stderr)
+    return None
+
+
+class ShortAgentBudget(Exception):
+    pass
+
+
+def agent_limit(deadline: float | None, gate: str) -> float:
+    if "AGENT_WORKER_CLAUDE_TIMEOUT" in os.environ:
+        return float(os.environ["AGENT_WORKER_CLAUDE_TIMEOUT"])
+    if deadline is None:
+        return CLAUDE_TIMEOUT
+    remaining = deadline - time.time() - TAIL - (GATE_RESERVE if gate else 0)
+    if remaining < MIN_AGENT_TIME:
+        raise ShortAgentBudget
+    return min(CLAUDE_TIMEOUT, remaining)
+
+
+def time_left(timeout: float) -> float:
+    return timeout if term_at is None else min(timeout, max(
+        0.0, term_at + SHUTDOWN_GRACE - time.monotonic()))
+
+
+def _status_gh(*args: str, input: str | None = None, force: bool = False,
+               count: bool = True) -> subprocess.CompletedProcess | None:
+    """Run one status call. count=False: a failure does not trip the breaker."""
+    if status_failures >= 2 and not force:
+        return None
+    try:
+        timeout = time_left(float(os.environ.get("AGENT_WORKER_STATUS_TIMEOUT", "15")))
+        if term_at is not None and timeout < 1:
+            return None
+        p = run("gh", *args, input=input, check=False, timeout=timeout)
+        if p.returncode == 0:
+            return p
+    except Exception:
+        pass
+    if count:
+        status_failed()  # Never log argv, stderr, or bodies from a failed status call.
+    return None
+
+
+def ensure_labels() -> bool:
+    global labels_ready
+    if labels_ready is not None:
+        return labels_ready
+    labels_ready = False
+    p = _status_gh("label", "list", "--limit", "200", "--json", "name")
+    if p is None:
+        return False
+    try:
+        names = {label["name"] for label in json.loads(p.stdout)}
+    except Exception:
+        status_failed()
+        return False
+    for name, (color, description) in LABELS.items():
+        if name not in names and _status_gh(
+                "label", "create", name, "--color", color, "--description", description) is None:
+            return False
+    labels_ready = True
+    return True
+
+
+def labels(n: str, add: tuple = (), remove: tuple = (), force: bool = False) -> bool:
+    if labels_ready:
+        args = ["issue", "edit", n]
+        if add:
+            args += ["--add-label", ",".join(add)]
+        if remove:
+            args += ["--remove-label", ",".join(remove)]
+        return _status_gh(*args, force=force) is not None
+    return False
+
+
+def comment(n: str, body: str, count: bool = True) -> int | None:
+    p = _status_gh("api", "--method", "POST", f"repos/{{owner}}/{{repo}}/issues/{n}/comments",
+                   "--input", "-", input=json.dumps({"body": body_text(body)}), count=count)
+    if p is not None:
+        try:
+            return int(json.loads(p.stdout)["id"])
+        except Exception:
+            if count:
+                status_failed()
+    return None
+
+
+def post_gate_status(sha: str, gate: str, seconds: float, cwd: Path) -> str | None:
+    """Post a success status on sha. Return None, or why it was not posted."""
+    description = f"{gate} passed in {seconds:.0f}s on the worker"[:140]
+    try:
+        timeout = time_left(float(os.environ.get("AGENT_WORKER_STATUS_TIMEOUT", "15")))
+        p = run("gh", "api", "-X", "POST", f"repos/{{owner}}/{{repo}}/statuses/{sha}",
+                "-f", "state=success", "-f", f"context={GATE_STATUS_CONTEXT}",
+                "-f", f"description={description}", cwd=cwd, check=False, timeout=timeout)
+        if p.returncode == 0:
+            return None
+        # Name only the HTTP code: never log argv, stderr or bodies.
+        code = re.search(r"HTTP (\d{3})", p.stderr or "")
+        reason = f"HTTP {code[1]}" if code else f"gh exit {p.returncode}"
+    except Exception as exc:
+        reason = type(exc).__name__
+    print(f"agent-worker: gate passed, but its commit status was not posted ({reason})",
+          file=sys.stderr)
+    return reason
+
+
+class Tries:
+    """agent-tries.json, shared by every worker of the repo.
+
+    `data` is this run's view. Each write takes `agent-tries.lock`, re-reads the
+    file, applies the change and replaces the file atomically, so two workers
+    never lose each other's writes.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.data = self._read()
+
+    def _read(self) -> dict:
+        return json.loads(self.path.read_text()) if self.path.exists() else {}
+
+    def reload(self) -> None:
+        self.data = self._read()  # os.replace makes every read see one whole file
+
+    def get(self, key: str, default=None):
+        return self.data.get(key, default)
+
+    def update(self, change) -> None:
+        with self.path.with_name("agent-tries.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = self._read()
+            change(data)
+            tmp = self.path.with_name(f".agent-tries.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(data))
+            os.replace(tmp, self.path)
+            self.data = data
+
+
+def park(n: str, tries: Tries) -> None:
+    def change(t: dict) -> None:
+        parked = t.setdefault("_parked", [])
+        if n not in parked:
+            parked.append(n)
+    tries.update(change)
+
+
+def try_lock(path: Path):
+    """An open, exclusively locked file, or None when another process holds it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = path.open("a")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh
+    except BlockingIOError:
+        fh.close()
+        return None
+
+
+def worker_lane() -> int:
+    """HARNESS_WORKER_LANE: 0 (default) to MAX_LANE. Each lane runs one worker at a time."""
+    lane = os.environ.get("HARNESS_WORKER_LANE", "0")
+    if not re.fullmatch(r"\d", lane) or int(lane) > MAX_LANE:
+        raise ValueError(f"HARNESS_WORKER_LANE must be 0 to {MAX_LANE}")
+    return int(lane)
+
+
+def take_lock(common: Path, lane: int = 0):
+    # Lane 0 keeps the old name, so one lane behaves as before.
+    return try_lock(common / ("agent-worker.lock" if lane == 0
+                              else f"agent-worker-lane{lane}.lock"))
+
+
+def claim_path(common: Path, n: str) -> Path:
+    return common / "agent-claims" / f"issue-{n}.lock"
+
+
+def claim_held(common: Path, n: str) -> bool:
+    """True while a live run holds the claim on issue n."""
+    fh = try_lock(claim_path(common, n))
+    if fh is None:
+        return True
+    fh.close()
+    return False
+
+
+def recheck(n: str, branch: str, recover: bool, tries: Tries, maximum: int) -> str | None:
+    """Why a just-claimed issue is no longer free, or None.
+
+    The walk used snapshots; another lane may have run the issue since then.
+    """
+    tries.reload()
+    if gh("pr", "list", "--state", "open", "--head", branch, "--limit", "1", "--json", "number"):
+        return "it has an open PR"
+    if recover:
+        return None
+    if tries.get(n, 0) >= maximum:
+        return "its tries are used"
+    if run("git", "ls-remote", "--heads", "origin", f"refs/heads/{branch}", timeout=300).stdout.strip():
+        return "its branch was pushed"
+    return None
+
+
+def repair_stale(tries: Tries, maximum: int, common: Path) -> None:
+    p = _status_gh("issue", "list", "--label", RUNNING, "--state", "all", "--limit", "100",
+                   "--json", "number")
+    if p is None:
+        return
+    try:
+        for issue in json.loads(p.stdout):
+            n = str(issue["number"])
+            if claim_held(common, n):
+                continue  # A live run in another lane: not stale.
+            k = tries.get(n, 0)
+            ensure_labels()  # A stale issue is picked for repair, even with no new work.
+            changed = labels(n, (NEEDS_HUMAN,) if k >= maximum else (), (RUNNING,), force=True)
+            if k >= maximum and changed:
+                park(n, tries)
+            comment(n, "The previous worker run on this issue stopped without a report "
+                    f"(killed, crashed or timed out). {k} of {maximum} tries used.")
+    except Exception:
+        status_failed()
+
+
+# A `Depends on` line: optional list dash and markdown emphasis, then the refs.
+DEPENDS_LINE = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*\s*depends\s+on\b\s*[*_:]*\s*(.*)$", re.I)
+NO_DEPS = {"", "#", "none", "-"}
+CLOSE_CAP = 10  # Most issues closed in one tick.
+QUEUED_CAP = 10  # Most "queued" comments in one tick.
+MAX_LANE = 3  # Lanes 0-3: at most four workers in one repo.
+
+
+def parse_depends(body: str | None) -> list[int] | None:
+    """Return the `#N` refs on `Depends on` lines, or None if a line has anything else."""
+    deps: set[int] = set()
+    for line in re.sub(r"<!--.*?-->", "", body or "", flags=re.S).splitlines():
+        m = DEPENDS_LINE.match(line)
+        if m is None:
+            continue
+        rest = m[1].strip().strip("*_").strip().rstrip(".").strip()
+        if rest.lower() in NO_DEPS:
+            continue
+        for token in re.split(r"[,\s]+", rest):
+            if token in ("", "#") or token.lower() in ("and", "&"):
+                continue
+            ref = re.fullmatch(r"#(\d+)", token)
+            if ref is None:
+                return None  # Another repo, a URL or free text: fail closed.
+            deps.add(int(ref[1]))
+    return sorted(deps)
+
+
+def merged_prs(head: str, base: str | None, cache: dict) -> list | None:
+    """Merged same-repo PRs from `head` (into `base`, if given). None if gh failed."""
+    key = (head, base)
+    if key not in cache:
+        args = ["pr", "list", "--state", "merged", "--head", head]
+        if base is not None:
+            args += ["--base", base]
+        try:
+            cache[key] = [pr for pr in gh(*args, "--limit", "10", "--json",
+                                          "number,isCrossRepository")
+                          if not pr.get("isCrossRepository")]
+        except Exception:
+            print(f"agent-worker: could not list merged PRs for {head}", file=sys.stderr)
+            cache[key] = None
+    return cache[key]
+
+
+def dep_state(d: int, base: str, merged: dict, states: dict) -> str:
+    """'done', 'open' or 'closed' (closed, but not as completed). Errors count as open."""
+    if d not in states:
+        if merged_prs(f"agent/issue-{d}", base, merged):
+            states[d] = "done"
+        else:
+            try:
+                info = gh("issue", "view", str(d), "--json", "state,stateReason")
+                closed = str(info.get("state", "")).upper() == "CLOSED"
+                completed = str(info.get("stateReason") or "").upper() == "COMPLETED"
+                states[d] = ("done" if completed else "closed") if closed else "open"
+            except Exception:
+                print(f"agent-worker: could not read issue #{d}; it counts as not done",
+                      file=sys.stderr)
+                states[d] = "open"
+    return states[d]
+
+
+def wait_reason(unmet: list | None, base: str) -> tuple[list[str], list[str]]:
+    """The `_waiting` key and the reason parts for a set of unmet dependencies."""
+    if unmet is None:
+        key = ["invalid"]
+        parts = ["the `Depends on` line names something that is not an issue in this repo. "
+                 "Use only `#N` refs, separated by commas"]
+    else:
+        key = [f"#{d} {state}" for d, state in unmet]
+        waiting_on = [f"#{d}" for d, state in unmet if state == "open"]
+        closed = [f"#{d}" for d, state in unmet if state == "closed"]
+        parts = []
+        if len(waiting_on) == 1:
+            d = waiting_on[0][1:]
+            parts.append(f"{waiting_on[0]} is not done yet (needs its `agent/issue-{d}` PR "
+                         f"merged into `{base}`, or the issue closed as completed)")
+        elif waiting_on:
+            parts.append(f"{', '.join(waiting_on)} are not done yet (each needs its "
+                         f"`agent/issue-N` PR merged into `{base}`, or the issue closed "
+                         "as completed)")
+        if closed:
+            parts.append(f"{', '.join(closed)} {'was' if len(closed) == 1 else 'were'} "
+                         "closed, but not as completed")
+    return key, parts
+
+
+def announce_wait(n: str, unmet: list | None, base: str, tries: Tries) -> None:
+    """Comment once per set of unmet dependencies; say it again only when the set changes."""
+    key, parts = wait_reason(unmet, base)
+    print(f"issue #{n}: waiting: {', '.join(key)}")
+    if tries.get("_waiting", {}).get(n) == key:
+        return
+    if comment(n, f"**Agent worker** — waiting: {'; '.join(parts)}.") is not None:
+        tries.update(lambda t: t.setdefault("_waiting", {}).__setitem__(n, key))
+
+
+def announce_queued(later: list, ahead: int, base: str, maximum: int, tries: Tries,
+                    busy: set, pushed: set, merged: dict,
+                    dep_states: dict) -> None:
+    """Comment once on each new issue that the walk did not reach. Never fails the tick.
+
+    later: the issues after the pick, oldest first. ahead: the pending issues
+    before them (the pick and the waiting ones). A failed comment is not
+    recorded, so the next tick tries it again; it also stops this pass.
+    """
+    posted = 0
+    for issue in later:
+        n = str(issue["number"])
+        branch = f"agent/issue-{n}"
+        if (NEEDS_HUMAN in {label["name"] for label in issue.get("labels", [])}
+                or branch in busy or branch in pushed or merged.get((branch, base))
+                or (tries.get(n, 0) >= maximum and n not in tries.get("_parked", []))):
+            continue
+        if n in tries.get("_queued", {}) or n in tries.get("_waiting", {}) or posted >= QUEUED_CAP:
+            ahead += 1  # Counted without new API calls.
+            continue
+        if merged_prs(branch, None, merged) != []:
+            continue  # Merged (into any base), or gh failed: not pending.
+        deps = parse_depends(issue.get("body"))
+        unmet = None if deps is None else [
+            (d, state) for d in deps
+            if (state := dep_state(d, base, merged, dep_states)) != "done"]
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+        text = ("**Agent worker** — queued. The worker takes labeled issues one at a time, "
+                f"oldest first. At {now} UTC, "
+                + ("no issues are" if ahead == 0 else "1 issue is" if ahead == 1
+                   else f"{ahead} issues are") + " ahead of this one.")
+        key: list[str] = []
+        if unmet != []:
+            key, parts = wait_reason(unmet, base)
+            text += f"\n\nIt cannot start yet: {'; '.join(parts)}."
+        ahead += 1
+        # count=False: an optional comment must not disable the status comments.
+        if comment(n, text, count=False) is None:
+            print(f"agent-worker: could not post the queued comment on issue #{n}",
+                  file=sys.stderr)
+            return
+        posted += 1
+        print(f"issue #{n}: queued" + (f"; waiting: {', '.join(key)}" if key else ""))
+        def change(t: dict, n: str = n, key: list = key) -> None:
+            t.setdefault("_queued", {})[n] = key
+            if key:
+                t.setdefault("_waiting", {})[n] = key  # announce_wait stays quiet on this set.
+        tries.update(change)
+
+
+def close_merged(issues: list, base: str, merged: dict) -> set[str]:
+    """Close listed issues whose worker PR merged into base. Never fails the tick."""
+    try:
+        prs = gh("pr", "list", "--state", "merged", "--base", base, "--limit", "100",
+                 "--json", "number,headRefName,baseRefName,isCrossRepository")
+    except Exception:
+        print("agent-worker: could not list merged PRs; no issue closed", file=sys.stderr)
+        return set()
+    done: dict[str, int] = {}
+    for pr in prs:
+        m = re.fullmatch(r"agent/issue-(\d+)", str(pr.get("headRefName", "")))
+        if m and not pr.get("isCrossRepository") and pr.get("baseRefName", base) == base:
+            done.setdefault(m[1], pr["number"])
+            merged.setdefault((m[0], base), []).append(pr)  # Positives only: the list is capped.
+    closed, attempts = set(), 0
+    for issue in sorted(issues, key=lambda i: i["createdAt"]):
+        n = str(issue["number"])
+        if n not in done:
+            continue
+        if attempts >= CLOSE_CAP:
+            break
+        attempts += 1
+        if _status_gh("issue", "close", n, "--reason", "completed") is None:
+            print(f"agent-worker: could not close issue #{n}", file=sys.stderr)
+            continue
+        closed.add(n)
+        print(f"issue #{n}: closed as completed; PR #{done[n]} merged into {base}")
+        comment(n, f"Done: PR #{done[n]} merged into `{base}`.")
+        names = {label["name"] for label in issue.get("labels", [])}
+        stale = tuple(name for name in (RUNNING, NEEDS_HUMAN) if name in names)
+        if stale and ensure_labels():
+            labels(n, remove=stale)
+    return closed
+
+
+class Status:
+    def __init__(self, n: str, tries: Tries, maximum: int):
+        self.n, self.tries, self.maximum = n, tries, maximum
+        self.k = tries.get(n, 0)
+        self.id = None
+        self.phases: dict[str, str] = {}
+        self.lock = threading.Condition()
+        self.write_lock = threading.Lock()
+        self.closed = self.working = False
+        self.thread = None
+        self.non_retryable = self.succeeded = self.recover = False
+
+    def phase(self, name: str, text: str, done: bool = True) -> None:
+        now = datetime.now(timezone.utc).strftime("%H:%M")
+        self.phases[name] = f"- [{'x' if done else ' '}] {now} UTC — {text}"
+
+    def body(self) -> str:
+        return body_text(f"**Agent worker** — try {self.k} of {self.maximum}\n\n" +
+                         "\n".join(self.phases.values()))
+
+    def edit(self) -> None:
+        if self.id is not None:
+            _status_gh("api", "--method", "PATCH",
+                       f"repos/{{owner}}/{{repo}}/issues/comments/{self.id}", "--input", "-",
+                       input=json.dumps({"body": self.body()}))
+
+    def start_phase(self, base: str, timeout: float) -> None:
+        identity = os.environ.get("HARNESS_WORKER_IDENTITY") or "this machine"
+        self.phase("started", f"started: base `{base}`, branch `agent/issue-{self.n}`, "
+                   f"run by {identity}; agent time limit {timeout / 60:g} minutes")
+
+    def start(self, base: str, timeout: float) -> None:
+        labels(self.n, (RUNNING,), (COMPLETE, NEEDS_HUMAN))
+        self.start_phase(base, timeout)
+        self.id = comment(self.n, self.body())
+
+    def counts(self) -> tuple[int, int, int, int]:
+        env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+        def git(*args: str) -> str:
+            return subprocess.run(["git", *args], cwd=self.wt, env=env,
+                                  stdin=subprocess.DEVNULL, capture_output=True,
+                                  text=True, check=True, timeout=10).stdout
+        commits = int(git("rev-list", "--count", f"origin/{self.base}..HEAD"))
+        stat = git("diff", "--shortstat", f"origin/{self.base}")
+        counts = [re.search(pattern, stat) for pattern in
+                  (r"(\d+) files? changed", r"(\d+) insertions?", r"(\d+) deletions?")]
+        return (commits, *(int(m[1]) if m else 0 for m in counts))
+
+    def progress(self, finished: bool = False, cost: float | None = None) -> None:
+        commits, files, added, removed = self.last_counts
+        elapsed = (self.agent_ended or time.monotonic()) - self.agent_at
+        text = (f"agent {'finished' if finished else 'working'}: "
+                f"{elapsed:.0f}s {'duration' if finished else 'elapsed'}, "
+                f"{commits} commits, {files} files, +{added}/-{removed}")
+        if finished:
+            text += f", cost ${cost:.2f}" if cost is not None else ", cost unknown"
+            self.phases["working"] = self.phases["working"].replace("- [ ]", "- [x]", 1)
+        self.phase("finished" if finished else "working", text, finished)
+
+    def heartbeat(self) -> None:
+        while True:
+            with self.lock:
+                if self.lock.wait_for(lambda: self.closed or not self.working, self.period):
+                    return
+            try:
+                counts = self.counts()
+                with self.lock:
+                    if self.closed or not self.working:
+                        return
+                    if counts == self.last_counts and time.monotonic() - self.last_edit < 900:
+                        continue
+                    self.last_counts = counts
+                    self.progress()
+                with self.write_lock:
+                    if self.closed:
+                        return
+                    self.edit()
+                self.last_edit = time.monotonic()
+            except Exception:
+                continue  # Progress probes are optional: try again next period.
+
+    def agent_start(self, wt: Path, base: str) -> None:
+        self.wt, self.base = wt, base
+        self.agent_at = self.last_edit = time.monotonic()
+        self.agent_ended = None
+        self.last_counts = (0, 0, 0, 0)
+        try:
+            self.period = max(0.01, float(os.environ.get("AGENT_WORKER_HEARTBEAT", "300")))
+        except ValueError:
+            self.period = 300
+        self.working = True
+        self.progress()
+        self.edit()
+        self.agent_at = self.last_edit = time.monotonic()
+        self.thread = threading.Thread(target=self.heartbeat, daemon=True)
+        self.thread.start()
+
+    def agent_end(self, cost: float | None) -> None:
+        self.agent_ended = time.monotonic()
+        with self.lock:
+            self.working = False
+            self.lock.notify_all()
+        if self.thread is not None:
+            self.thread.join()
+        try:
+            self.last_counts = self.counts()
+        except Exception:
+            pass
+        self.progress(finished=True, cost=cost)
+        self.edit()
+
+    def gate(self, path: str, state: str, duration: float = 0, timeout: float | None = None) -> None:
+        self.phase("gate", f"gate `{path}`: {state}" +
+                   (f" (time limit {timeout / 60:g} minutes)" if timeout is not None else
+                    f" ({duration:.0f}s)"), state != "running")
+        self.edit()
+
+    def finish(self, outcome: str) -> None:
+        with self.lock:
+            self.closed = True
+            self.lock.notify_all()
+        if self.recover and not self.succeeded:
+            return  # A failed recovery changes nothing on the issue.
+        human = not self.succeeded and (self.non_retryable or self.k >= self.maximum)
+        # Removal gets one attempt even if optional comments tripped the breaker.
+        changed = labels(self.n, (COMPLETE,) if self.succeeded else (NEEDS_HUMAN,) if human else (),
+                         (RUNNING, NEEDS_HUMAN) if self.succeeded else (RUNNING,), force=True)
+        # A failed label write is not a person's removal granting another try.
+        if human and changed:
+            park(self.n, self.tries)
+        if term_at is not None:
+            outcome = "worker terminated"
+        if not self.succeeded:
+            outcome += (f"; needs a person (label {NEEDS_HUMAN})" if human else
+                        f"; will try again on a later tick ({self.k} of {self.maximum} used)")
+        # Wait without a limit normally, but recheck in case TERM arrives while
+        # waiting. An in-flight heartbeat must finish before the final PATCH.
+        while time_left(1) > 0:
+            if self.write_lock.acquire(timeout=time_left(1)):
+                try:
+                    self.phase("end", outcome)
+                    self.edit()
+                finally:
+                    self.write_lock.release()
+                break
+
+
+def stop_child(grace: float = 10) -> None:
+    """TERM the child's whole group, wait up to grace seconds, then KILL it."""
+    if live_child is None:
+        return
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(live_child.pid, sig)  # the group outlives its leader
+        except ProcessLookupError:
+            pass
+        try:
+            live_child.communicate(timeout=time_left(wait))
+            if sig == signal.SIGTERM:
+                os.killpg(live_child.pid, signal.SIGKILL)  # leader gone, kids may not be
+                break
+        except subprocess.TimeoutExpired:
+            pass
+        except ProcessLookupError:
+            break
+
+
+def run_child(*args: str, cwd: Path, timeout: float, env: dict | None = None,
+              combine_output: bool = False) -> subprocess.CompletedProcess:
+    global live_child
+    live_child = subprocess.Popen(args, cwd=cwd, env=env, start_new_session=True,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT if combine_output else subprocess.PIPE,
+                                  text=True)
+    try:
+        try:
+            stdout, stderr = live_child.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            stop_child()
+            raise
+        return subprocess.CompletedProcess(args, live_child.returncode, stdout, stderr)
+    finally:
+        live_child = None
+
+
+def build_env(wt: Path) -> dict:
+    env = os.environ.copy()
+    cache = env.get("HARNESS_BUILD_CACHE_DIR")
+    if cache and (wt / "Cargo.toml").is_file():
+        env["CARGO_TARGET_DIR"] = cache
+    return env
+
+
+def gate_env(wt: Path) -> dict:
+    # The gate runs PR code outside the agent's tool rules. Remove the App token
+    # and rebuild watch-tick's git config pairs without any credential helper,
+    # so `git config --get-all credential.helper` shows no harness-worker at all
+    # (an appended empty value would only hide it). Every other pair stays.
+    env = build_env(wt)
+    for key in ("HARNESS_WORKER_AUTH_FILE", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"):
+        env.pop(key, None)
+    try:
+        count = int(env.get("GIT_CONFIG_COUNT", "0"))
+    except ValueError:
+        count = 0
+    pairs = [(env.get(f"GIT_CONFIG_KEY_{i}", ""), env.get(f"GIT_CONFIG_VALUE_{i}", ""))
+             for i in range(count)]
+    for k in list(env):
+        if k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            env.pop(k)
+    pairs = [(k, v) for k, v in pairs
+             if not (k.lower().startswith("credential.") and k.lower().endswith(".helper"))]
+    pairs.append(("credential.helper", ""))  # the repo's own helpers too
+    for i, (k, v) in enumerate(pairs):
+        env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = k, v
+    env.update(GIT_CONFIG_COUNT=str(len(pairs)), GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_PARAMETERS="")
+    return env
+
+
+def _on_term(signum: int, frame: object) -> None:
+    global term_at
+    if term_at is not None:
+        return  # Repeated TERM must not interrupt reporting or wait on the child again.
+    term_at = time.monotonic()
+    stop_child(grace=3)  # watch-tick KILLs us 20 s after its TERM: leave time to clean up
+    if not finalizing:
+        raise SystemExit(1)
+
+
+def cleanup_worktree(tmp: Path) -> None:
+    # Isolate rmtree too: filesystem removal has no native timeout. Poll so a
+    # first TERM arriving during cleanup also applies the shared deadline.
+    for args in (("git", "worktree", "remove", "--force", str(tmp / "wt")),
+                 (sys.executable, "-c", "import shutil, sys; shutil.rmtree(sys.argv[1])", str(tmp)),
+                 ("git", "worktree", "prune")):
+        if time_left(120) <= 0:
+            break
+        try:
+            with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as child:
+                deadline = time.monotonic() + 120
+                while True:
+                    left = min(deadline - time.monotonic(), time_left(120))
+                    if left <= 0:
+                        child.kill()
+                        child.communicate()
+                        raise subprocess.TimeoutExpired(args, 120 if term_at is None else SHUTDOWN_GRACE)
+                    try:
+                        stdout, stderr = child.communicate(timeout=min(0.2, left))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                if child.returncode:
+                    raise subprocess.CalledProcessError(child.returncode, args, stdout, stderr)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(redact(f"agent-worker: cleanup failed: {exc}"), file=sys.stderr)
+
+
+def main() -> int:
+    global finalizing
+    signal.signal(signal.SIGTERM, _on_term)
+    tmp = None
+    cost = None
+    status = None
+    outcome = "worker stopped before the agent ran"
+    try:
+        deadline = worker_deadline()
+        base = os.environ.get("HARNESS_BASE_BRANCH", "")
+        if not base.strip():
+            raise ValueError("HARNESS_BASE_BRANCH is required")
+        policy = json.loads(os.environ["HARNESS_POLICY"])
+        cost_file = Path(os.environ["HARNESS_COST_FILE"])
+        gate = policy.get("worker", {}).get("gate", "")
+        if (not isinstance(gate, str) or len(gate) > 200 or ".." in gate
+                or Path(gate).is_absolute() or gate.startswith("-")
+                or any(c.isspace() for c in gate)):
+            raise ValueError("worker gate must be a relative path without '..', leading '-' or whitespace")
+        common = Path(run("git", "rev-parse", "--git-common-dir").stdout.strip()).resolve()
+        lane = worker_lane()
+        worker_lock = take_lock(common, lane)  # Keep the file open (and locked) for this whole run.
+        if worker_lock is None:
+            print("another worker is running")
+            cost = 0
+            return 0
+        tries = Tries(common / "agent-tries.json")
+        maximum = policy["max_tries_per_issue"]
+        # One worker at a time closes, repairs and comments; the others only pick.
+        house = try_lock(common / "agent-housekeeping.lock")
+        if house is None:
+            print("housekeeping: another worker is doing it")
+        else:
+            repair_stale(tries, maximum, common)
+        issues = []
+        for author in policy["issue_authors"]:
+            issues += gh("issue", "list", "--state", "open", "--label", policy["label"],
+                         "--author", author, "--limit", "1000",
+                         "--json", "number,title,createdAt,labels,body")
+        merged: dict = {}  # (head, base or None) -> merged PRs, for this tick only
+        closed = close_merged(issues, base, merged) if house else set()
+        issues = [i for i in issues if str(i["number"]) not in closed]
+        listed = {str(i["number"]) for i in issues}
+        for record in ("_waiting", "_queued"):
+            if house and any(n not in listed for n in tries.get(record, {})):
+                tries.update(lambda t, record=record: t.__setitem__(
+                    record, {n: v for n, v in t.get(record, {}).items() if n in listed}))
+        dep_states: dict[int, str] = {}
+        busy = {pr["headRefName"] for pr in gh("pr", "list", "--state", "open",
+                                             "--limit", "1000", "--json", "body,headRefName")}
+        # A pushed branch with no PR: an earlier run pushed, then PR creation failed.
+        pushed = {line.split("refs/heads/", 1)[1] for line in run(
+            "git", "ls-remote", "--heads", "origin", "refs/heads/agent/issue-*",
+            timeout=300).stdout.splitlines() if "refs/heads/" in line}
+        pick, recover = None, False
+        order = sorted(issues, key=lambda i: i["createdAt"])
+        waited = 0  # Waiting issues before the pick: they count as ahead in the queue.
+        for issue in order:
+            n = str(issue["number"])
+            branch = f"agent/issue-{n}"
+            if NEEDS_HUMAN in {label["name"] for label in issue.get("labels", [])}:
+                continue
+            if n in tries.get("_parked", []):
+                def unpark(t: dict, n: str = n) -> None:
+                    if n in t.get("_parked", []):
+                        t[n] = maximum - 1
+                        t["_parked"].remove(n)
+                tries.update(unpark)
+            if branch in busy:
+                continue
+            if branch in pushed:
+                # A closed or merged PR is a person's decision: never reopen it.
+                if gh("pr", "list", "--state", "all", "--head", branch,
+                      "--limit", "1", "--json", "number"):
+                    continue
+            elif tries.get(n, 0) >= maximum:
+                continue
+            else:
+                # A merged PR (into any base) means the work is done. Its branch is
+                # often deleted, so the pushed-branch check above cannot see it.
+                if merged.get((branch, base)) or merged_prs(branch, None, merged) != []:
+                    print(f"issue #{n}: skipped; its {branch} PR is merged (or gh failed)")
+                    continue
+                deps = parse_depends(issue.get("body"))
+                unmet = None if deps is None else [
+                    (d, state) for d in deps
+                    if (state := dep_state(d, base, merged, dep_states)) != "done"]
+                if unmet != []:
+                    waited += 1
+                    if house:
+                        announce_wait(n, unmet, base, tries)
+                    else:
+                        print(f"issue #{n}: waiting")
+                    continue
+            # The claim is held until this process exits; another lane skips the issue.
+            claim = try_lock(claim_path(common, n))
+            if claim is None:
+                print(f"issue #{n}: skipped; another worker has it")
+                continue
+            why = recheck(n, branch, branch in pushed, tries, maximum)
+            if why is not None:
+                claim.close()
+                print(f"issue #{n}: skipped after the claim; {why}")
+                continue
+            pick, recover = issue, branch in pushed
+            break
+        if pick is not None and house:
+            try:
+                announce_queued(order[order.index(pick) + 1:], waited + 1, base, maximum,
+                                tries, busy, pushed, merged, dep_states)
+            except Exception as exc:
+                print(f"agent-worker: queued comments stopped ({type(exc).__name__})",
+                      file=sys.stderr)
+        if house is not None:
+            house.close()
+        if pick is None:
+            print("nothing to do")
+            cost = 0
+            return 0
+
+        n = str(pick["number"])
+        branch = f"agent/issue-{n}"
+        if n in tries.get("_waiting", {}):
+            tries.update(lambda t: t.get("_waiting", {}).pop(n, None))
+        if recover:
+            status = Status(n, tries, maximum)
+            status.recover = True
+            ensure_labels()
+            cost = 0  # no agent run, no try counted
+            outcome = "PR creation failed"
+            run("gh", "pr", "create", "--base", base, "--head", branch,
+                "--title", redact(pick["title"]), "--body", f"Fixes #{n}")
+            status.succeeded = True
+            print(f"issue #{n}: opened the missing PR for {branch}")
+            return 0
+        status = Status(n, tries, maximum)
+        ensure_labels()
+        previous_tries = tries.get(n, 0)
+        claude_timeout = agent_limit(deadline, gate)
+        def count_try(t: dict) -> None:
+            nonlocal previous_tries
+            previous_tries = t.get(n, 0)
+            t[n] = previous_tries + 1
+        tries.update(count_try)
+        status.k = tries.get(n)
+        status.start(base, claude_timeout)
+        locked_fetch(common, lambda: run("git", "fetch", "origin", base, timeout=300,
+                                         check=False)).check_returncode()
+        # A caller's TMPDIR may point inside its checkout. Keep our work outside it.
+        tmp = Path(tempfile.mkdtemp(prefix="agent-worker-", dir="/tmp"))
+        wt = tmp / "wt"
+        run("git", "worktree", "prune")  # a killed run's stale entry would block -B
+        # A deadline can leave a live registration that prune alone cannot remove.
+        registered = run("git", "worktree", "list", "--porcelain", "-z").stdout
+        for record in registered.split("\0\0"):
+            fields = record.split("\0")
+            if f"branch refs/heads/{branch}" in fields:
+                path = next(field.removeprefix("worktree ") for field in fields
+                            if field.startswith("worktree "))
+                run("git", "worktree", "remove", "--force", path)
+        run("git", "worktree", "prune")
+        run("git", "worktree", "add", "-B", branch, str(wt), f"origin/{base}")
+        prompt = (f"Fix GitHub issue #{n} ({pick['title']}). Read it with `gh issue view {n}`. "
+                  f"You are already on branch {branch} in the current directory. "
+                  "Do not create worktrees or switch branches. Commit your change. "
+                  "Do NOT push and do NOT open a PR; the worker does that. Never merge. "
+                  "If you cannot fix it, say why in your final message.")
+        allowed = ("Read Edit Write Glob Grep Bash(git add:*) Bash(git commit:*) "
+                   "Bash(git status:*) Bash(git diff:*) Bash(git log:*) Bash(gh issue view:*)")
+        if gate:
+            prompt += f" Run the gate as exactly `{gate}` from the current directory (never cd, never pipe)."
+            allowed += f" Bash({gate}:*)"
+        # Fetch and worktree setup also spent time against the same deadline.
+        launch_limit = agent_limit(deadline, gate)
+        if launch_limit != claude_timeout:
+            status.start_phase(base, launch_limit)
+        outcome = "agent failed"
+        status.agent_start(wt, base)
+        try:
+            # Base-branch project settings and MCP config have not had key-2 review.
+            p = run_child("claude", "-p", prompt, "--output-format", "json", "--permission-mode",
+                          "acceptEdits", "--allowedTools", allowed,
+                          "--setting-sources", "user", "--strict-mcp-config", cwd=wt,
+                          timeout=launch_limit, env=build_env(wt))
+            try:
+                result = json.loads(p.stdout)
+                reported_cost = float(result["total_cost_usd"])
+                if not math.isfinite(reported_cost) or reported_cost < 0:
+                    raise ValueError("invalid cost")
+            except (ValueError, TypeError, KeyError):
+                outcome = "unreadable Claude result or cost"
+                print(f"agent-worker: {outcome}", file=sys.stderr)
+                print(redact(p.stderr)[-1500:], file=sys.stderr)
+                return 1  # unknown cost: watch-tick counts the day as spent
+            cost = reported_cost
+        except subprocess.TimeoutExpired:
+            outcome = "agent timed out"
+            raise
+        finally:
+            # TERM goes straight to the final report; its deadline is already running.
+            if term_at is None:
+                status.agent_end(cost)
+        print(redact(f"issue #{n}: try {status.k}, error={result.get('is_error')}"))
+        if p.returncode or result.get("is_error"):
+            print(redact(p.stderr)[-1500:], file=sys.stderr)
+            return 1
+
+        message = str(result.get("result") or "")
+        commits = int(run("git", "rev-list", "--count", f"origin/{base}..{branch}", cwd=wt).stdout)
+        if not commits:
+            # The issue text is the same on the next try, so a retry rarely helps:
+            # an agent that stopped by choice stops again (measured: twice, same reason).
+            outcome = "agent made no change"
+            status.non_retryable = True
+            comment(n, "The worker made no change for this issue.\n\n" + fenced(message, 1500))
+            return 0
+        # Gate only the committed tree that will be pushed, including ignored files.
+        run("git", "reset", "--hard", "HEAD", cwd=wt)
+        run("git", "clean", "-ffdx", cwd=wt)
+        head = run("git", "rev-parse", "HEAD", cwd=wt).stdout.strip()
+        if gate:
+            # The gate runs outside the agent's tool rules, so it must be the base
+            # branch's gate: refuse one the agent added or changed in a commit.
+            same = subprocess.run(["git", "diff", "--quiet", f"origin/{base}", "--", gate],
+                                  cwd=wt, stdin=subprocess.DEVNULL, timeout=120)
+            known = subprocess.run(["git", "cat-file", "-e", f"origin/{base}:{gate}"],
+                                   cwd=wt, stdin=subprocess.DEVNULL, timeout=120)
+            if same.returncode or known.returncode:
+                outcome = "gate edited or missing on base"
+                status.non_retryable = True
+                comment(n,
+                    f"The worker did not push: the change edits the gate `{gate}`, or "
+                    f"origin/{base} has no such gate. A person must make that change.")
+                return 0
+            # Run the executable directly; no shell, cd prefix or pipeline.
+            outcome = "gate failed"
+            gate_timeout = GATE_TIMEOUT if deadline is None else min(
+                GATE_TIMEOUT, deadline - time.time() - TAIL)
+            if gate_timeout <= 0:
+                outcome = "gate timed out"
+                comment(n, "The worker had no time left to run the gate.")
+                return 0
+            status.gate(gate, "running", timeout=gate_timeout)
+            gate_at = time.monotonic()
+            try:
+                p = run_child(str(wt / gate), cwd=wt, env=gate_env(wt),
+                              timeout=gate_timeout, combine_output=True)
+            except subprocess.TimeoutExpired:
+                outcome = "gate timed out"
+                status.gate(gate, "failed", time.monotonic() - gate_at)
+                comment(n, "The worker's gate timed out.")
+                return 0
+            gate_seconds = time.monotonic() - gate_at
+            status.gate(gate, "failed" if p.returncode else "passed", gate_seconds)
+            if p.returncode:
+                tail = "\n".join(redact(p.stdout).splitlines()[-40:])
+                comment(n, "The worker's gate failed.\n\n" + fenced(tail, 6000))
+                return 0
+            if (run("git", "rev-parse", "HEAD", cwd=wt).stdout.strip() != head
+                    or run("git", "status", "--porcelain", cwd=wt).stdout.strip()):
+                outcome = "gate changed the worktree or HEAD"
+                status.non_retryable = True
+                comment(n,
+                    "The worker did not push: the gate changed the worktree or HEAD.")
+                return 0
+        outcome = "push failed"
+        run("git", "push", "-u", "origin", f"{head}:refs/heads/{branch}", cwd=wt, timeout=300)
+        if gate:
+            # Before the PR exists, so an approval always comes after the status.
+            reason = post_gate_status(head, gate, gate_seconds, wt)
+            if reason is not None:
+                status.phase("gate-status", f"gate passed, but its commit status "
+                             f"`{GATE_STATUS_CONTEXT}` was not posted ({reason}): approve to "
+                             "merge will not fire. The App needs the Commit statuses permission.",
+                             done=False)
+                status.edit()
+        outcome = "PR creation failed"
+        p = run("gh", "pr", "create", "--base", base, "--head", branch,
+                "--title", redact(pick["title"]),
+                "--body", body_text(f"Fixes #{n}\n\n" + fenced(message, 1500)), cwd=wt)
+        status.succeeded = True
+        pr = re.search(r"/pull/(\d+)", p.stdout)
+        outcome = f"PR #{pr[1]} opened" if pr else "PR opened"
+        return 0
+    except ShortAgentBudget:
+        if status.k != previous_tries:  # Setup spent the remaining agent budget.
+            status.k = previous_tries
+            tries.update(lambda t: t.__setitem__(n, previous_tries))
+        cost = 0
+        status.non_retryable = True
+        outcome = "worker.timeout is too short for the agent" + (
+            " plus the gate" if gate else "") + " and final reporting"
+        if status.id is None:
+            comment(n, outcome + ".")
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        print(redact(f"agent-worker: {exc}"), file=sys.stderr)
+        if isinstance(exc, subprocess.CalledProcessError):
+            print(redact(exc.stderr or "")[-1500:], file=sys.stderr)
+        return 1
+    finally:
+        finalizing = True
+        try:
+            if cost is not None:
+                cost_file.write_text(json.dumps({"cost_usd": cost}))
+        finally:
+            try:
+                if status is not None:
+                    try:
+                        status.finish(outcome)
+                    except Exception:
+                        print("agent-worker: final status update failed", file=sys.stderr)
+            finally:
+                if tmp is not None:
+                    cleanup_worktree(tmp)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

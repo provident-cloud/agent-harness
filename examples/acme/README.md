@@ -32,7 +32,7 @@ Everything here is invented. No real team, repo, or endpoint.
 | [`config/repos.yaml`](config/repos.yaml) | What `bin/sync-workspace` clones. |
 | [`config/tier-overrides.yaml`](config/tier-overrides.yaml) | Empty, correctly. The comments explain when it should not be. |
 | [`config/workspace-context.md`](config/workspace-context.md) | **The one to steal.** Ecosystem map, the contract between the repos and its symmetry rule, per-repo build/test commands, conventions that span repos. |
-| [`walkthrough.md`](walkthrough.md) | Setup through one `/fix-issue` run on a cross-repo schema change, ending in an illustrative `bin/usage-report`. |
+| [`walkthrough.md`](walkthrough.md) | Setup through one `/agent-harness:fix-issue` run on a cross-repo schema change, ending in an illustrative `bin/usage-report`. |
 
 Suggested order: `walkthrough.md` first for the story, then `config/workspace-context.md`
 when you sit down to write your own.

@@ -48,6 +48,11 @@ answers file schema (--answers FILE, and what --print-answers emits)
   frontier:
     enabled: false
     api_key_env: ANTHROPIC_API_KEY
+  org_watch:                       # optional; copied to harness.yaml as written
+    enabled: false                 #   off unless true; absent = off
+    owners: [acme]                 #   GitHub orgs to watch whole (new repos only)
+    repos: [acme/acme-api]         #   or named repos, owner/name (baseline does not apply)
+    approvers: [alice, bob]        #   GitHub logins that may enable a repo
 
 Only `team` is really required; everything else falls back to the defaults above.
 `--workspace PATH` overrides `workspace_root` from the file.
@@ -166,6 +171,13 @@ def normalize_answers(raw: dict[str, Any]) -> dict[str, Any]:
 
     oss_raw = raw.get("oss") or {}
     frontier_raw = raw.get("frontier") or {}
+    out_extra: dict[str, Any] = {}
+    if raw.get("org_watch") is not None:
+        # Validated here so a bad answers file fails at init, not at the first tick.
+        # Kept as written (not re-rendered from defaults): the answers file is the
+        # team's record of what they chose, including what they left out.
+        h.parse_org_watch(raw["org_watch"])
+        out_extra["org_watch"] = raw["org_watch"]
     return {
         "version": 1,
         "team": team,
@@ -181,6 +193,7 @@ def normalize_answers(raw: dict[str, Any]) -> dict[str, Any]:
             "enabled": bool(frontier_raw.get("enabled", False)),
             "api_key_env": str(frontier_raw.get("api_key_env") or DEFAULT_FRONTIER_KEY_ENV),
         },
+        **out_extra,
     }
 
 
@@ -380,6 +393,8 @@ def build_harness_yaml(ans: dict[str, Any], path: Path) -> Planned:
     # The shape comes from Config.to_dict(); only the key name is an answer.
     data["oss"]["api_key_env"] = ans["oss"]["api_key_env"]
     data["frontier"]["api_key_env"] = ans["frontier"]["api_key_env"]
+    if "org_watch" in ans:
+        data["org_watch"] = ans["org_watch"]
     header = (
         f"{MARKER}. Safe to hand-edit; re-running init needs --force to replace it.\n"
         "tier: auto re-detects RAM on every run, which is what makes this directory\n"
@@ -447,7 +462,7 @@ Loaded into every agent session started in `{ws}` (`CLAUDE.md` and `AGENTS.md` t
 are symlinks to this file). Every line costs tokens in every session -- keep it short,
 and delete anything an agent can read from the code just as easily.
 
-`/harness-init` inside Claude Code writes a far better version of this file: it reads
+`/agent-harness:harness-init` inside Claude Code writes a far better version of this file: it reads
 the actual repos and describes what is really there. Treat what follows as scaffolding.
 
 ## Layout
@@ -543,6 +558,21 @@ def render_template(src: Path, dest: Path, root: Path, force: bool, wiring: Wiri
     h.ok(f"render {dest}")
 
 
+def unlink_old_commands(root: Path, ws: Path, wiring: Wiring) -> None:
+    """The slash commands moved to the agent-harness plugin. An older init linked
+    them into the workspace; remove those links, and only those: a link that points
+    into this checkout's old claude/commands/. Anything else there is the user's."""
+    folder = ws / ".claude" / "commands"
+    if not folder.is_dir():
+        return
+    old = root / "claude" / "commands"
+    for f in sorted(folder.iterdir()):
+        if f.is_symlink() and Path(os.readlink(f)).parent == old:
+            f.unlink()
+            wiring.links.append(f"{f} (removed: now /agent-harness:{f.stem})")
+            h.ok(f"removed {f}: the command is /agent-harness:{f.stem} in the plugin")
+
+
 def wire_workspace(root: Path, ws: Path, context: Path, force: bool) -> Wiring:
     wiring = Wiring()
     h.step(f"Wiring {ws}")
@@ -550,11 +580,7 @@ def wire_workspace(root: Path, ws: Path, context: Path, force: bool) -> Wiring:
     for name in ("CLAUDE.md", "AGENTS.md"):
         link(context, ws / name, force, wiring)
 
-    commands = sorted((root / "claude" / "commands").glob("*.md"))
-    if not commands:
-        h.warn("no slash commands in claude/commands -- skipping command links")
-    for cmd in commands:
-        link(cmd, ws / ".claude" / "commands" / cmd.name, force, wiring)
+    unlink_old_commands(root, ws, wiring)
 
     render_template(root / "claude" / "mcp.json.template", ws / ".mcp.json", root, force, wiring)
     render_template(
@@ -632,7 +658,9 @@ def summarize(
     h.info("    ./setup.sh            install and start the LiteLLM proxy")
     h.info("    bin/local health      check the aliases answer")
     h.info("    bin/sync-workspace    clone or pull every repo in config/repos.yaml")
-    h.info(f"    cd {cfg.workspace_root} && claude   then /fix-issue to drive a first task")
+    h.info(f"    claude plugin marketplace add {root}")
+    h.info("    claude plugin install agent-harness@agent-harness-local   the slash commands")
+    h.info(f"    cd {cfg.workspace_root} && claude   then /agent-harness:fix-issue for a first task")
     if not h.litellm_up(cfg):
         h.info("")
         h.warn(f"LiteLLM is not answering on {cfg.base_url} -- run ./setup.sh first")

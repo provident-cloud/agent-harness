@@ -37,7 +37,7 @@ is the changelog. Beyond the original design:
 - **Response caching**: LiteLLM disk cache (24h TTL, `var/litellm-cache`) plus
   cache-hit labeling in `bin/usage-report`.
 - **Upstream version pins**: `fastapi<0.140` in `setup.sh` (a ceiling, not a
-  fix), and `mcp>=2.3,<3` in both `mcp/*/server.py` PEP-723 headers. The servers
+  fix), and `mcp>=2.4,<3` in both `mcp/*/server.py` PEP-723 headers. The servers
   use `mcp.server.mcpserver.MCPServer`. The `mcp-replay` self-check pins their
   observable behaviour to a recording first made on mcp 1.x; run it after any
   SDK bump.
@@ -130,6 +130,11 @@ bin/local health            # local-big must answer
 
 ## If it breaks
 
+- **"What is the harness doing right now?"** — it runs headless `claude -p`
+  (watch ticks, `delegate` adapter `claude`) and `codex exec --json` (`delegate`
+  adapter `codex`). They print nothing until they exit. `bin/local
+  watch-sessions -f` follows their transcripts live. The full guide is in
+  `docs/USING.md`, *Watching the agents work*.
 - **`No module named 'proxy_server'`** — not a missing module. litellm swallows the
   real `ImportError` and retries a bare import, so the traceback names the wrong
   thing. It is the fastapi pin. Get the true cause with
@@ -188,6 +193,13 @@ silently: a job environment with no `USER` makes `claude -p` answer
 indistinguishable from "nothing to do" — and `command -v claude` can resolve to a
 `$TMPDIR` shim that will not exist when launchd runs. `install` probes for both and
 refuses rather than writing a job that fails every tick.
+
+Org watch (`bin/org-watch`, off by default) does not widen this seam. It
+decides only *whether* a repo gets a watch, from two keys held by people, and
+puts `bin/watch-tick` in front of the repo's script. The script, and every
+judgement in it, still belongs to the repo. Its safety rules (baseline,
+quarantine, fail closed, two keys) are code, not settings: do not add a
+setting that relaxes one without the owner asking.
 
 Poll loops are CPU-bound, not RAM-bound. Measured in **`docs/dev-loop-baseline.md`**;
 read it before adding concurrency there or wiring local compute in.

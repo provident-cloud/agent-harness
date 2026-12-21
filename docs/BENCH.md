@@ -41,7 +41,7 @@ server) or `hosted`. For an alias it reads the proxy address and every rung's
 upstream (`api_base`, after `config/tier-overrides.yaml`) and reports the
 farthest. A proxy on a non-loopback address counts as `other machine`, since
 the bench cannot prove it is this one. A direct `openai` entry whose
-`base_url` is the harness proxy is labeled as the alias it names. A rung whose
+`base_url` is the harness proxy uses the same authentication, cache controls and fallback checks as an alias. A rung whose
 `api_base` is `os.environ/VAR` is never `local`: the proxy reads `VAR` from its
 own environment, which the bench cannot see, so the label says `unverified`. A
 run also warns for each endpoint that is not `local`.
@@ -77,8 +77,7 @@ fallback answer belongs to another model, so it is left out of that
 candidate's ranking.
 
 Every case needs at least one live answer of the candidate's own (not cached,
-not a fallback), or the candidate cannot route. Direct (`openai`, `anthropic`) candidates have no ladder, so this rule
-does not apply to them.
+not a fallback), or the candidate cannot route. Endpoints outside the harness proxy have no fallback ladder.
 
 ## Cases
 
@@ -186,13 +185,13 @@ Empty answers are almost always a reasoning model that spent its budget thinking
 
 A results file starts with the run's plan (cases, candidates, repeats, bar,
 grading-rules version) and ends with an end marker. `--report` routes only
-when the file has both, every planned case has a run for the candidate, and
+when the file has both, every planned repeat is present once, and
 each run was graded under today's rules and says it was fully graded. It uses
 the run's own bar unless you pass `--bar`. Anything else is reported, not
 routed, with the reason: run the bench again.
 
-Every run is journaled (`tool=bench`) and its full results, outputs included,
-go to `var/bench/<UTC time>.jsonl`.
+The journal records each candidate call as `bench` and each judge call as
+`bench:judge`. Full results and candidate outputs go to `var/bench/<UTC time>.jsonl`.
 
 ## Ideas for more cases
 

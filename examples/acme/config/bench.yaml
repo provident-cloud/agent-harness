@@ -32,13 +32,10 @@ candidates:
   # Opt-in, sends case text to another machine: any OpenAI-compatible
   # endpoint, called directly -- here a shared Ollama server on the tailnet.
   # Concrete model tags belong in this file only.
-  # - name: oss-120b-low
-  #   base_url: http://<server-ip>:11434/v1
-  #   model: gpt-oss:120b
-  #   params: {reasoning_effort: low, max_tokens: 4000}
-  # - name: moe-35b
+  # - name: shared-server
   #   base_url: http://<server-ip>:11434/v1
   #   model: <tag-on-server>
+  #   params: {reasoning_effort: low, max_tokens: 4000}
 
   # Opt-in, hosted: a frontier model as the ceiling to compare against.
   # metered: true keeps it last in the routing order.

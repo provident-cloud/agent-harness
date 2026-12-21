@@ -46,7 +46,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEMPLATE="$ROOT/launchd/local.agent-harness.watch.plist.template"
 LABEL_PREFIX="local.agent-harness.watch"
-AGENTS_DIR="$HOME/Library/LaunchAgents"
+AGENTS_DIR="${HARNESS_LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
+# Overridable so the self-checks drive a fake; never set either in real use.
+launchctl() { command "${HARNESS_LAUNCHCTL:-launchctl}" "$@"; }
 DOMAIN="gui/$(id -u)"
 
 C_OK=$'\033[32m'; C_WARN=$'\033[33m'; C_ERR=$'\033[31m'; C_DIM=$'\033[2m'; C_OFF=$'\033[0m'
@@ -60,12 +62,18 @@ usage() {
 usage: bin/issue-watch <command> [options]
 
   install --repo <path> [--script .claude/dev-loop/poll] [--interval 1800]
+          [--managed-by org-watch]   run the script through bin/watch-tick (org watch's
+                                     gates: STOP, trust, budget, slots, scrubbed env)
+          --script @standard        standard worker; requires --managed-by org-watch
+          --lane N                  an extra lane (1-3) of a standard worker: watch
+                                    <name>+laneN, HARNESS_WORKER_LANE=N, log launchd.laneN.log
   uninstall (--repo <path> | --name <watch>)
   start|stop|restart --name <watch>
   status [--name <watch>]     launchd state, last exit, recent ticks, staleness
   list                        every installed watch
-  logs --name <watch> [-n 40] tail that watch's tick log
+  logs --name <watch> [-n 40] tail that watch's logs and recent ticks
   run --repo <path>           run the poll script once, in the foreground, now
+                             standard worker: bin/watch-tick <repo>
 
 The watch name defaults to the repo directory name. Install refuses rather than
 writing a job that would fail every tick: it probes gh auth and claude auth in a
@@ -165,24 +173,44 @@ probe_env() {
 }
 
 cmd_install() {
-  local repo="" script=".claude/dev-loop/poll" interval=1800 name=""
+  local repo="" script=".claude/dev-loop/poll" interval=1800 name="" managed="" lane=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --repo) repo="$2"; shift 2 ;;
+      --lane) lane="$2"; shift 2 ;;
       --script) script="$2"; shift 2 ;;
       --interval) interval="$2"; shift 2 ;;
       --name) name="$2"; shift 2 ;;
+      --managed-by) managed="$2"; shift 2 ;;
       *) die "unknown option: $1" ;;
     esac
   done
   [ -n "$repo" ] || die "--repo is required"
+  case "$managed" in ''|org-watch) ;; *) die "--managed-by takes only: org-watch" ;; esac
+  if [ "$script" = @standard ] && [ "$managed" != org-watch ]; then
+    die "--script @standard requires --managed-by org-watch"
+  fi
+  case "$lane" in
+    '') ;;
+    1|2|3) [ "$script" = @standard ] || die "--lane requires --script @standard" ;;
+    *) die "--lane takes 1, 2 or 3 (lane 0 is the watch without --lane)" ;;
+  esac
   repo="$(cd "$repo" 2>/dev/null && pwd)" || die "no such directory: $repo"
   [ -n "$name" ] || name="$(basename "$repo")"
-  [ -x "$repo/$script" ] || die "not executable: $repo/$script
+  case "$name" in *+*) die "a watch name cannot hold '+': it marks a lane" ;; esac
+  # A lane is its own launchd job beside the repo's watch. GitHub repo names
+  # cannot hold '+', so the suffix never clashes with a repo.
+  local extra_env="" log_file="launchd.log"
+  if [ -n "$lane" ]; then
+    name="$name+lane$lane"
+    extra_env="<key>HARNESS_WORKER_LANE</key><string>$lane</string>"
+    log_file="launchd.lane$lane.log"
+  fi
+  [ "$script" = @standard ] || [ -x "$repo/$script" ] || die "not executable: $repo/$script
      That file is the whole contract. Create it and chmod +x, then retry."
   [ -f "$TEMPLATE" ] || die "missing template: $TEMPLATE"
   case "$interval" in ''|*[!0-9]*) die "--interval must be seconds" ;; esac
-  [ "$interval" -ge 300 ] || die "--interval below 300s; ThrottleInterval would drop fires anyway"
+  [ "$interval" -ge 60 ] || die "--interval below 60s; ThrottleInterval would drop fires anyway"
 
   local path_value; path_value="$(build_path)"
 
@@ -218,7 +246,15 @@ except Exception: print("ERR:unparseable output")' 2>/dev/null || echo "ERR:prob
     wait_unloaded "$name" || die "could not unload $(label_for "$name")"
   fi
 
-  sed -e "s|__WATCH_NAME__|$name|g" \
+  # A managed watch runs the poll script THROUGH bin/watch-tick, never directly:
+  # that is where STOP, trust, budget and slots are checked on every tick.
+  local program="<string>$repo/$script</string>"
+  [ "$managed" = org-watch ] && \
+    program="<string>$ROOT/bin/watch-tick</string><string>$repo</string><string>$script</string>"
+  [ "$script" = @standard ] && \
+    program="<string>$ROOT/bin/watch-tick</string><string>$repo</string>"
+  sed -e "s|__PROGRAM_ARGS__|$program|g" \
+      -e "s|__WATCH_NAME__|$name|g" \
       -e "s|__REPO_ROOT__|$repo|g" \
       -e "s|__POLL_SCRIPT__|$script|g" \
       -e "s|__PATH__|$path_value|g" \
@@ -226,14 +262,20 @@ except Exception: print("ERR:unparseable output")' 2>/dev/null || echo "ERR:prob
       -e "s|__HOME__|$HOME|g" \
       -e "s|__TMPDIR__|${TMPDIR:-/tmp}|g" \
       -e "s|__INTERVAL__|$interval|g" \
+      -e "s|__EXTRA_ENV__|$extra_env|g" \
+      -e "s|__LOG_FILE__|$log_file|g" \
       "$TEMPLATE" > "$target"
   plutil -lint "$target" >/dev/null || die "generated plist is invalid: $target"
   ok "wrote $target"
-  dim "interval ${interval}s  script $script"
+  if [ "$script" = @standard ]; then
+    dim "interval ${interval}s  script @standard (bin/agent-worker)"
+  else
+    dim "interval ${interval}s  script $script"
+  fi
 
   # launchd holds the log fd and never rotates it, so truncate once now, while
   # nothing has it open. The script's own watch.log is the one it can prune.
-  : > "$repo/.claude/dev-loop/log/launchd.log" 2>/dev/null || true
+  : > "$repo/.claude/dev-loop/log/$log_file" 2>/dev/null || true
 
   launchctl bootstrap "$DOMAIN" "$target" || die "launchctl bootstrap failed"
   ok "loaded $(label_for "$name")"
@@ -285,7 +327,8 @@ cmd_list() {
 repo_of() {
   local n="$1" f; f="$(plist_for "$n")"
   [ -f "$f" ] || return 1
-  /usr/bin/plutil -extract WorkingDirectory raw -o - "$f" 2>/dev/null
+  # plutil from PATH, as the lint above: a Linux self-check puts a stand-in there.
+  plutil -extract WorkingDirectory raw -o - "$f" 2>/dev/null
 }
 
 cmd_status() {
@@ -296,7 +339,7 @@ cmd_status() {
   printf 'plist      %s\n' "$([ -f "$target" ] && echo "$target" || echo '(not installed)')"
   [ -f "$target" ] || return 0
   repo="$(repo_of "$name" || true)"
-  interval="$(/usr/bin/plutil -extract StartInterval raw -o - "$target" 2>/dev/null || echo '?')"
+  interval="$(plutil -extract StartInterval raw -o - "$target" 2>/dev/null || echo '?')"
   if loaded "$name"; then
     local pid last
     pid="$(launchctl print "$DOMAIN/$(label_for "$name")" 2>/dev/null | sed -n 's/^	pid = //p' | head -1)"
@@ -326,15 +369,65 @@ cmd_status() {
 }
 
 cmd_logs() {
-  local name="$1" n="${2:-40}" repo
+  local name="$1" n="${2:-40}" repo d shown=0
   repo="$(repo_of "$name")" || die "not installed: $name"
-  tail -n "$n" "$repo/.claude/dev-loop/log/watch.log" 2>/dev/null || dim "no log yet"
+  d="$repo/.claude/dev-loop/log"
+  # A repo's own poll script writes watch.log.
+  if [ -s "$d/watch.log" ]; then
+    tail -n "$n" "$d/watch.log"; shown=1
+  fi
+  # The standard worker (an org watch) writes no watch.log. Its output goes to
+  # launchd.log (launchd.laneN.log for lane N), and watch-tick writes one
+  # journal row per tick.
+  local log_file="launchd.log" lane=""
+  case "$name" in *+lane[1-9]) lane="${name##*+lane}"; log_file="launchd.lane$lane.log" ;; esac
+  if [ -s "$d/$log_file" ]; then
+    [ "$shown" = 1 ] && echo
+    printf '==> %s (worker output)\n' "$d/$log_file"
+    tail -n "$n" "$d/$log_file"; shown=1
+  fi
+  local ticks
+  ticks="$(python3 - "$ROOT/var/usage.jsonl" "$(basename "$repo")" "$n" <<'PY' 2>/dev/null
+import json, sys
+path, repo, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
+rows = []
+with open(path) as f:
+    for line in f:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get("tool") == "watch-tick" and r.get("repo") == repo:
+            rows.append(r)
+for r in rows[-n:]:
+    out = [r.get("ts", "?")[:16].replace("T", " "), r.get("outcome", "?")]
+    if r.get("lane"):
+        out.insert(1, f"lane{r['lane']}")
+    if r.get("reason"):
+        out.append(r["reason"])
+    if r.get("exit") is not None:
+        out.append(f"exit={r['exit']}")
+    if r.get("duration_s") is not None:
+        out.append(f"{r['duration_s']:.0f}s")
+    if r.get("cost_usd"):
+        out.append(f"${r['cost_usd']:.2f}")
+    if r.get("timed_out"):
+        out.append("TIMED OUT")
+    print("  ".join(out))
+PY
+)" || ticks=""
+  if [ -n "$ticks" ]; then
+    [ "$shown" = 1 ] && echo
+    printf '==> ticks (UTC, from %s)\n%s\n' "$ROOT/var/usage.jsonl" "$ticks"; shown=1
+  fi
+  [ "$shown" = 1 ] || dim "no log yet"
 }
 
 cmd_run() {
   local repo="$1" script="${2:-.claude/dev-loop/poll}"
   repo="$(cd "$repo" && pwd)" || die "no such directory"
-  [ -x "$repo/$script" ] || die "not executable: $repo/$script"
+  [ -x "$repo/$script" ] || die "not executable: $repo/$script
+     A repo on the standard worker runs with bin/watch-tick <repo>."
   dim "running $script in the foreground with a launchd-shaped environment"
   # cd first: the plist sets WorkingDirectory, and a foreground run has to match
   # it or the two paths differ in the one way that matters. Measured: without

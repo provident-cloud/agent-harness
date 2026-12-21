@@ -260,7 +260,10 @@ def main() -> int:
         # 4. handoff failure: the branch cannot be written (here: a signing
         #    requirement that cannot be met). The edits must survive as a patch,
         #    the call must fail, and the journal must not say ok.
+        # gpg.format pinned here: a user's global `gpg.format ssh` would sign with
+        # ssh-keygen and never call gpg.program, so the commit would succeed.
         git(repo, "config", "commit.gpgsign", "true")
+        git(repo, "config", "gpg.format", "openpgp")
         git(repo, "config", "gpg.program", "false")
         srv = Server(target, root, tmp, {})
         srv.start_call(401, "delegate", {"task": "edit that cannot be committed", "repo": "demo",
@@ -269,6 +272,7 @@ def main() -> int:
         srv.s.close()
         git(repo, "config", "--unset", "commit.gpgsign")
         git(repo, "config", "--unset", "gpg.program")
+        git(repo, "config", "--unset", "gpg.format")
         text = text_of(resp)
         patches = list((root / "var" / "delegate-patches").glob("*.patch"))
         check((resp.get("result") or {}).get("isError") is True and "could not be committed" in text,

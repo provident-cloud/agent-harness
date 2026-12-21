@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -50,7 +51,18 @@ __all__ = [
     "runtime_profile",
     "load_config",
     "load_repos",
+    "managed_repos_path",
+    "OrgWatchSettings",
+    "OrgWatchLimits",
+    "parse_org_watch",
+    "org_watch_settings",
+    "EnablementPolicy",
+    "parse_enablement",
+    "worker_of",
     "save_yaml",
+    "yaml_indent",
+    "yaml_quiet",
+    "yaml_value_end",
     "load_yaml",
     "chat",
     "embed",
@@ -380,6 +392,46 @@ def save_yaml(path: Path, data: Any, header: str | None = None) -> None:
 
 
 # --------------------------------------------------------------------------
+# Comment-safe YAML edits
+# --------------------------------------------------------------------------
+#
+# config/*.yaml hold comments people wrote, and save_yaml drops them. A command
+# that changes one key edits the text instead, using these to find a value's
+# lines, then parses the result again to prove nothing else changed.
+
+_YAML_ITEM = re.compile(r"-(\s|$)")
+
+
+def yaml_indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def yaml_quiet(line: str) -> bool:
+    s = line.strip()
+    return not s or s.startswith("#")
+
+
+def yaml_value_end(lines: list[str], start: int, key_indent: int) -> int:
+    """End (exclusive) of the value of the key on lines[start]: deeper lines, and
+    `- ` items at the key's own indent (PyYAML writes them there). Blank and
+    comment lines after the last of them stay with what follows."""
+    end = start + 1
+    i = start + 1
+    while i < len(lines):
+        line = lines[i]
+        if yaml_quiet(line):
+            i += 1
+            continue
+        ind = yaml_indent(line)
+        if ind > key_indent or (ind == key_indent and _YAML_ITEM.match(line.lstrip(" "))):
+            i += 1
+            end = i
+            continue
+        break
+    return end
+
+
+# --------------------------------------------------------------------------
 # Hardware tier
 # --------------------------------------------------------------------------
 
@@ -593,18 +645,433 @@ def load_config(required: bool = True) -> Config:
     )
 
 
-def load_repos() -> list[dict[str, Any]]:
-    """Entries from ``config/repos.yaml``; empty list if not configured yet."""
-    data = load_yaml(config_dir() / "repos.yaml", default={}) or {}
-    repos = data.get("repos") or []
+def _repo_entries(data: Any) -> list[dict[str, Any]]:
+    repos = (data.get("repos") or []) if isinstance(data, dict) else []
     out: list[dict[str, Any]] = []
     for r in repos:
         if isinstance(r, str):
             r = {"remote": r, "name": r.rstrip("/").split("/")[-1].removesuffix(".git")}
+        if not isinstance(r, dict):
+            continue
         if not r.get("name") and r.get("remote"):
             r["name"] = str(r["remote"]).rstrip("/").split("/")[-1].removesuffix(".git")
         out.append(r)
     return out
+
+
+def managed_repos_path() -> Path:
+    """Repos org watch registered. Machine-owned: never hand-edit, never in config/.
+
+    Kept apart from ``config/repos.yaml`` because ``save_yaml`` drops comments,
+    and that file is hand-commented. Not under ``var_dir()``: reading must not
+    create the directory.
+    """
+    return harness_root() / "var" / "org-watch" / "repos.yaml"
+
+
+def load_repos() -> list[dict[str, Any]]:
+    """Entries from ``config/repos.yaml``, then those org watch registered.
+
+    A hand-written entry wins on a name collision. A managed entry carries
+    ``managed_by: org-watch``. A broken managed file is reported and skipped:
+    it must never take the hand-written repos down with it.
+    """
+    out = _repo_entries(load_yaml(config_dir() / "repos.yaml", default={}))
+    path = managed_repos_path()
+    if not path.exists():
+        return out
+    try:
+        managed = _repo_entries(load_yaml(path, default={}))
+    except Exception as exc:  # noqa: BLE001 -- a corrupt machine file, any parse error
+        warn(f"org watch: ignoring unreadable {path}: {exc}")
+        return out
+    by_name = {str(r.get("name")): r for r in out}
+    for r in managed:
+        name = str(r.get("name") or "")
+        if not name:
+            continue
+        hand = by_name.get(name)
+        if hand is not None:
+            if hand.get("remote") and r.get("remote") and hand["remote"] != r["remote"]:
+                warn(f"org watch: repo {name!r} is in config/repos.yaml with another remote; "
+                     "the hand-written entry wins")
+            continue
+        r["managed_by"] = "org-watch"
+        out.append(r)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Org watch settings
+# --------------------------------------------------------------------------
+
+# A GitHub user or org login: alphanumerics and single inner hyphens, at most 39.
+_GH_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$")
+_GH_REPO = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
+ORG_WATCH_CREDENTIALS = ("github_app",)
+ORG_WATCH_MIN_INTERVAL = 60
+
+
+MAX_WORKER_LANES = 4  # bin/agent-worker takes HARNESS_WORKER_LANE 0-3.
+
+
+@dataclass(frozen=True)
+class OrgWatchLimits:
+    max_new_repos_per_tick: int = 2
+    max_managed_watches: int = 1
+    max_concurrent_ticks: int = 1
+    max_tries_per_issue: int = 3
+    daily_usd_per_repo: float = 10.0
+    daily_usd_global: float = 40.0
+    daily_runs_per_repo: int = 12
+    # Workers at once in one repo, one launchd job (lane) each. 1 = one worker.
+    max_parallel_workers_per_repo: int = 1
+
+
+@dataclass(frozen=True)
+class OrgWatchSettings:
+    """``org_watch:`` in config/harness.yaml. Off unless the block says otherwise.
+
+    Deliberately NOT settings: signed enablement by an approver, branch
+    protection, and no unattended merge. They are fixed in code so that no
+    config edit can turn them off.
+    """
+
+    enabled: bool = False
+    owners: tuple[str, ...] = ()
+    # Named repos, "owner/name". Each is watched whether or not it existed at
+    # the baseline: naming it is the opt-in. An owner that appears only here is
+    # never listed in full -- only the named repos are looked at.
+    repos: tuple[str, ...] = ()
+    approvers: tuple[str, ...] = ()
+    credential: str = "github_app"
+    remote_template: str = "git@github.com:{owner}/{repo}.git"
+    interval: int = 900
+    allow: tuple[str, ...] = ("*",)
+    deny: tuple[str, ...] = (".github",)
+    skip_archived: bool = True
+    skip_forks: bool = True
+    enablement_file: str = ".agent/autonomy.yaml"
+    # Where repos wait for approval. Must be outside workspace_root, so an
+    # unapproved repo's CLAUDE.md and files never reach an agent working there.
+    quarantine_dir: str = "~/.local/state/agent-harness/org-watch/quarantine"
+    # For orgs whose plan offers no branch rules on private repos. Off: `trust`
+    # refuses a default branch that does not require a reviewed pull request.
+    # On: it accepts one, records it as unprotected, and every unattended run
+    # on it is checked for direct pushes to the default branch (trust revoked).
+    allow_unprotected_branches: bool = False
+    worker_script: str = ".claude/dev-loop/poll"
+    worker_interval: int = 1800
+    worker_timeout: int = 3600
+    worker_shared_build_cache: bool = False
+    post_register: tuple[str, ...] = ()
+    limits: OrgWatchLimits = field(default_factory=OrgWatchLimits)
+    # The worker's GitHub App (`bin/org-watch app setup`). Not secrets: the
+    # private key is in the macOS keychain, never in config/. 0 means not set.
+    app_id: int = 0
+    app_installation_id: int = 0
+
+    def is_approver(self, login: str) -> bool:
+        return login.lower() in {a.lower() for a in self.approvers}
+
+
+_ORG_WATCH_KEYS = {"enabled", "owners", "repos", "approvers", "credential", "remote_template", "interval",
+                   "allow", "deny", "skip_archived", "skip_forks", "enablement_file", "worker",
+                   "quarantine_dir", "allow_unprotected_branches",
+                   "post_register", "limits", "app"}
+
+
+def _ow_fail(key: str, msg: str) -> HarnessError:
+    return HarnessError(f"config/harness.yaml: org_watch.{key} {msg}")
+
+
+def _ow_bool(section: dict, key: str, default: bool, where: str | None = None) -> bool:
+    v = section.get(key, default)
+    if not isinstance(v, bool):
+        raise _ow_fail(where or key, f"must be true or false, not {v!r}")
+    return v
+
+
+def _ow_int(section: dict, key: str, default: int, minimum: int, where: str | None = None) -> int:
+    v = section.get(key, default)
+    if isinstance(v, bool) or not isinstance(v, int) or v < minimum:
+        raise _ow_fail(where or key, f"must be an integer >= {minimum}, not {v!r}")
+    return v
+
+
+def _ow_usd(section: dict, key: str, default: float, where: str) -> float:
+    v = section.get(key, default)
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+        raise _ow_fail(where, f"must be a number >= 0, not {v!r}")
+    return float(v)
+
+
+def _ow_strs(section: dict, key: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    v = section.get(key, list(default))
+    if not isinstance(v, list) or not all(isinstance(s, str) and s.strip() for s in v):
+        raise _ow_fail(key, f"must be a list of non-empty strings, not {v!r}")
+    return tuple(s.strip() for s in v)
+
+
+def _ow_relpath(value: Any, key: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise _ow_fail(key, f"must be a non-empty path, not {value!r}")
+    p = Path(value.strip())
+    if p.is_absolute() or ".." in p.parts:
+        raise _ow_fail(key, f"must be a path inside the repo, not {value!r}")
+    return value.strip()
+
+
+def parse_org_watch(section: Any) -> OrgWatchSettings:
+    """Validate an ``org_watch:`` block. ``None`` (absent) means off.
+
+    Strict on purpose: an unknown key is refused, so a typo such as
+    ``enabeld: false`` cannot leave the watch on while looking off.
+    """
+    if section is None:
+        return OrgWatchSettings()
+    if not isinstance(section, dict):
+        raise HarnessError("config/harness.yaml: `org_watch:` must be a mapping")
+    unknown = sorted(set(section) - _ORG_WATCH_KEYS)
+    if unknown:
+        raise HarnessError(f"config/harness.yaml: unknown org_watch key(s): {', '.join(unknown)} "
+                           f"(known: {', '.join(sorted(_ORG_WATCH_KEYS))})")
+
+    enabled = _ow_bool(section, "enabled", False)
+    owners = _ow_strs(section, "owners", ())
+    approvers = _ow_strs(section, "approvers", ())
+    for key, logins in (("owners", owners), ("approvers", approvers)):
+        bad = [s for s in logins if not _GH_LOGIN.match(s)]
+        if bad:
+            raise _ow_fail(key, f"has entries that are not GitHub logins: {', '.join(bad)}")
+    repos = _ow_strs(section, "repos", ())
+    bad = [r for r in repos if not _GH_REPO.match(r) or r.split("/")[1] in (".", "..")]
+    if bad:
+        raise _ow_fail("repos", f"entries must be owner/name: {', '.join(bad)}")
+    if len({r.lower() for r in repos}) != len(repos):
+        raise _ow_fail("repos", "lists a repo twice")
+    if enabled and not owners and not repos:
+        raise _ow_fail("owners", "and org_watch.repos are both empty: name the org(s) or "
+                       "the repos to watch before enabling")
+    if enabled and not approvers:
+        raise _ow_fail("approvers", "is empty: with no approver no repo could ever be "
+                       "trusted, so enabling would do nothing")
+
+    credential = section.get("credential", "github_app")
+    if credential not in ORG_WATCH_CREDENTIALS:
+        raise _ow_fail("credential", f"must be one of {', '.join(ORG_WATCH_CREDENTIALS)}, "
+                       f"not {credential!r}")
+
+    template = section.get("remote_template", OrgWatchSettings.remote_template)
+    if not isinstance(template, str) or "{owner}" not in template or "{repo}" not in template:
+        raise _ow_fail("remote_template", f"must contain {{owner}} and {{repo}}, not {template!r}")
+
+    quarantine = section.get("quarantine_dir", OrgWatchSettings.quarantine_dir)
+    if not isinstance(quarantine, str) or not quarantine.strip():
+        raise _ow_fail("quarantine_dir", f"must be a non-empty path, not {quarantine!r}")
+
+    worker = section.get("worker") or {}
+    if not isinstance(worker, dict):
+        raise _ow_fail("worker", "must be a mapping")
+    unknown = sorted(set(worker) - {"script", "interval", "timeout", "shared_build_cache"})
+    if unknown:
+        raise _ow_fail("worker", f"has unknown key(s): {', '.join(unknown)}")
+
+    limits = section.get("limits") or {}
+    if not isinstance(limits, dict):
+        raise _ow_fail("limits", "must be a mapping")
+    d = OrgWatchLimits()
+    unknown = sorted(set(limits) - set(d.__dataclass_fields__))
+    if unknown:
+        raise _ow_fail("limits", f"has unknown key(s): {', '.join(unknown)}")
+    lanes = _ow_int(limits, "max_parallel_workers_per_repo", d.max_parallel_workers_per_repo, 1,
+                    "limits.max_parallel_workers_per_repo")
+    if lanes > MAX_WORKER_LANES:
+        raise _ow_fail("limits.max_parallel_workers_per_repo",
+                       f"must be at most {MAX_WORKER_LANES}, not {lanes}")
+    lim = OrgWatchLimits(
+        max_parallel_workers_per_repo=lanes,
+        **{k: _ow_int(limits, k, getattr(d, k), 1, f"limits.{k}")
+           for k in ("max_new_repos_per_tick", "max_managed_watches", "max_concurrent_ticks",
+                     "max_tries_per_issue", "daily_runs_per_repo")},
+        **{k: _ow_usd(limits, k, getattr(d, k), f"limits.{k}")
+           for k in ("daily_usd_per_repo", "daily_usd_global")},
+    )
+
+    app = section.get("app") or {}
+    if not isinstance(app, dict):
+        raise _ow_fail("app", "must be a mapping")
+    unknown = sorted(set(app) - {"id", "installation_id"})
+    if unknown:
+        raise _ow_fail("app", f"has unknown key(s): {', '.join(unknown)}")
+    app_ids = {k: _ow_int(app, k, 0, 1, f"app.{k}") if k in app else 0
+               for k in ("id", "installation_id")}
+
+    return OrgWatchSettings(
+        enabled=enabled,
+        owners=owners,
+        repos=repos,
+        approvers=approvers,
+        credential=credential,
+        remote_template=template,
+        interval=_ow_int(section, "interval", 900, ORG_WATCH_MIN_INTERVAL),
+        allow=_ow_strs(section, "allow", ("*",)),
+        deny=_ow_strs(section, "deny", (".github",)),
+        skip_archived=_ow_bool(section, "skip_archived", True),
+        skip_forks=_ow_bool(section, "skip_forks", True),
+        quarantine_dir=quarantine.strip(),
+        allow_unprotected_branches=_ow_bool(section, "allow_unprotected_branches", False),
+        enablement_file=_ow_relpath(section.get("enablement_file", ".agent/autonomy.yaml"),
+                                    "enablement_file"),
+        worker_script=_ow_relpath(worker.get("script", ".claude/dev-loop/poll"), "worker.script"),
+        worker_interval=_ow_int(worker, "interval", 1800, ORG_WATCH_MIN_INTERVAL,
+                                "worker.interval"),
+        worker_timeout=_ow_int(worker, "timeout", 3600, 60, "worker.timeout"),
+        worker_shared_build_cache=_ow_bool(worker, "shared_build_cache", False,
+                                          "worker.shared_build_cache"),
+        post_register=_ow_strs(section, "post_register", ()),
+        limits=lim,
+        app_id=app_ids["id"],
+        app_installation_id=app_ids["installation_id"],
+    )
+
+
+def org_watch_settings(cfg: "Config | None" = None) -> OrgWatchSettings:
+    """Org watch settings from config/harness.yaml; off when the block is absent."""
+    cfg = cfg or load_config(required=False)
+    return parse_org_watch(cfg.raw.get("org_watch"))
+
+
+@dataclass(frozen=True)
+class EnablementPolicy:
+    """A repo's enablement file (org_watch.enablement_file), as the repo states it.
+
+    The repo can only narrow what the harness allows: whose issues, which
+    label, and limits at or below the harness caps. It can never add an
+    approver or raise a cap.
+    """
+
+    issue_authors: tuple[str, ...]
+    label: str
+    max_tries_per_issue: int
+    daily_usd: float
+    daily_runs: int
+    worker_kind: str = "script"
+    base_branch: str = ""
+    gate: str = ""
+    # Only what the repo states: absent follows the harness cap, even a raised one.
+    max_parallel_workers: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"issue_authors": list(self.issue_authors), "label": self.label,
+                "max_tries_per_issue": self.max_tries_per_issue, "daily_usd": self.daily_usd,
+                "daily_runs": self.daily_runs,
+                **({} if self.max_parallel_workers is None
+                   else {"max_parallel_workers": self.max_parallel_workers}),
+                "worker": {"kind": self.worker_kind, "base_branch": self.base_branch,
+                           "gate": self.gate}}
+
+
+_ENABLEMENT_KEYS = {"version", "enabled", "issue_authors", "label", "limits", "worker"}
+_ENABLEMENT_LIMITS = {  # repo key -> (harness cap attribute, integer?)
+    "max_tries_per_issue": ("max_tries_per_issue", True),
+    "daily_usd": ("daily_usd_per_repo", False),
+    "daily_runs": ("daily_runs_per_repo", True),
+    "max_parallel_workers": ("max_parallel_workers_per_repo", True),
+}
+_LABEL = re.compile(r"^[^\s,][^,]{0,49}$")
+
+
+def worker_lanes(settings: OrgWatchSettings, policy: dict) -> int:
+    """Workers at once in one repo: the harness cap, lowered by the repo's
+    limits.max_parallel_workers. A policy stored before that key existed gets
+    the cap. Never less than 1."""
+    cap = settings.limits.max_parallel_workers_per_repo
+    v = policy.get("max_parallel_workers", cap)
+    if isinstance(v, bool) or not isinstance(v, int):
+        return 1
+    return max(1, min(cap, v))
+
+
+def worker_of(policy: dict) -> dict:
+    """Read a stored policy. Old records use the repo script; malformed ones refuse."""
+    worker = policy.get("worker", {"kind": "script"})
+    if not isinstance(worker, dict) or worker.get("kind") not in ("standard", "script"):
+        raise HarnessError("worker must be a mapping with kind standard or script")
+    out = {"kind": worker["kind"], "base_branch": worker.get("base_branch", ""),
+           "gate": worker.get("gate", "")}
+    if not all(isinstance(out[k], str) for k in ("base_branch", "gate")):
+        raise HarnessError("worker.base_branch and worker.gate must be strings")
+    return out
+
+
+def parse_enablement(data: Any, settings: OrgWatchSettings) -> EnablementPolicy:
+    """Validate an enablement file's content. Raises HarnessError naming the problem."""
+    def fail(msg: str) -> HarnessError:
+        return HarnessError(f"{settings.enablement_file}: {msg}")
+
+    if not isinstance(data, dict):
+        raise fail("must be a YAML mapping")
+    unknown = sorted(set(data) - _ENABLEMENT_KEYS)
+    if unknown:
+        raise fail(f"unknown key(s): {', '.join(map(str, unknown))}")
+    if data.get("version", 1) != 1:
+        raise fail(f"version {data.get('version')!r} is not supported (expected 1)")
+    if data.get("enabled") is not True:
+        raise fail("`enabled: true` is required; anything else means not enabled")
+
+    authors = data.get("issue_authors")
+    if (not isinstance(authors, list) or not authors
+            or not all(isinstance(a, str) and _GH_LOGIN.match(a) for a in authors)):
+        raise fail("issue_authors must be a non-empty list of GitHub logins: only their "
+                   "issues are worked on")
+    label = data.get("label")
+    if not isinstance(label, str) or not _LABEL.match(label):
+        raise fail("label must name the GitHub label that marks an issue as ready "
+                   "(only people with triage access can set labels)")
+
+    limits = data.get("limits") or {}
+    if not isinstance(limits, dict):
+        raise fail("limits must be a mapping")
+    unknown = sorted(set(limits) - set(_ENABLEMENT_LIMITS))
+    if unknown:
+        raise fail(f"limits has unknown key(s): {', '.join(map(str, unknown))}")
+    out: dict[str, Any] = {}
+    for key, (cap_attr, integer) in _ENABLEMENT_LIMITS.items():
+        cap = getattr(settings.limits, cap_attr)
+        v = limits.get(key, cap)
+        if isinstance(v, bool) or not isinstance(v, int if integer else (int, float)) or v < 0:
+            raise fail(f"limits.{key} must be a {'whole ' if integer else ''}number >= 0, "
+                       f"not {v!r}")
+        if v > cap:
+            raise fail(f"limits.{key} is {v}, above the harness cap of {cap}: a repo can "
+                       "only lower a limit")
+        if key == "max_parallel_workers" and key not in limits:
+            continue  # stays None: see EnablementPolicy.max_parallel_workers
+        out[key] = v if integer else float(v)
+    try:
+        worker = worker_of(data)
+    except HarnessError as exc:
+        raise fail(str(exc)) from exc
+    if "worker" in data:
+        unknown = set(data["worker"]) - {"kind", "base_branch", "gate"}
+        if unknown:
+            raise fail(f"worker has unknown key(s): {', '.join(sorted(map(str, unknown)))}")
+        if worker["kind"] == "script" and {"base_branch", "gate"} & data["worker"].keys():
+            raise fail("worker.base_branch and worker.gate require kind standard")
+    base, gate = worker["base_branch"], worker["gate"]
+    if base and (len(base) > 100 or base.startswith(("-", "/")) or base.endswith(("/", "."))
+                 or base in ("@", "HEAD") or ".." in base or "@{" in base
+                 or re.search(r"[\s\x00-\x1f\x7f:~^?*\[\\]", base)
+                 or any(not p or p.startswith(".") or p.endswith(".lock")
+                        for p in base.split("/"))):
+        raise fail("worker.base_branch must be a valid git branch name, at most 100 characters")
+    if gate and (len(gate) > 200 or gate.startswith(("-", "/")) or ".." in gate
+                 or re.search(r"[\s\x00]", gate)):
+        raise fail("worker.gate must be a relative path without '..' or whitespace, "
+                   "not starting with '-', at most 200 characters")
+    return EnablementPolicy(issue_authors=tuple(authors), label=label, **out,
+                            worker_kind=worker["kind"], base_branch=base, gate=gate)
 
 
 # --------------------------------------------------------------------------

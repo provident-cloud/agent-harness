@@ -1,11 +1,19 @@
 ---
 description: Hand a scoped task to a frontier agent session (Codex or Claude Code) in one repo
 argument-hint: <repo> <task description>
+disable-model-invocation: true
 ---
 
 Delegate a task via the harness delegate MCP server. The configured adapter
 (`config/harness.yaml` `delegate.adapter`, default `codex`) runs it; pass
 `adapter: claude` or `adapter: codex` to pick one per call.
+
+The local tools (`compress_context`, `workspace_search`, `draft`) and `delegate`
+come from the harness MCP servers. The workspace's `.mcp.json` starts them, so
+they exist only in a session opened at the workspace root (`workspace_root` in
+the harness's `config/harness.yaml`). If they are not in this session, stop and
+say so: tell the user to open Claude Code at the workspace root. Do not do the
+work without them.
 
 This is metered frontier capacity on the user's own subscription -- the
 opposite trade from the local offload tools. Use it when it genuinely buys

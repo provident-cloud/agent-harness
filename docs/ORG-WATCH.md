@@ -1,0 +1,551 @@
+# Org watch
+
+Org watch gives a GitHub repo an unattended worker that fixes issues and opens
+pull requests. It does this only after two people-held keys. It is off unless
+`org_watch.enabled: true` is set in `config/harness.yaml`.
+
+This guide has the parts, the lifecycle of a repo, a setup walkthrough, and
+fixes for common failures. Exact flags: `bin/org-watch --help`.
+
+## What it watches
+
+| Setting | Watches | Baseline |
+|---|---|---|
+| `owners: [acme]` | Every repo the owner **creates after** the first real tick. | Repos that exist at the first tick are recorded and never onboarded. |
+| `repos: [acme/api]` | Only the named repos, from any owner. The owner is never listed in full. | Does not apply: naming a repo is the opt-in. |
+
+Use `owners` for an org you run. Use `repos` for an org you work in but do not
+run: org watch then reads only the repos you name. You can use both.
+
+Change the `repos` list with `bin/org-watch watch add|remove|list owner/name`.
+It checks that gh can see the repo first, and edits `config/harness.yaml` and
+`config/answers.yaml` without losing their comments. From any Claude Code
+session, `/agent-harness:watch-repo owner/name` does that and also drafts the
+repo's files (see the README for the plugin install).
+
+## The parts
+
+Org watch is a few small jobs on one Mac, started by launchd. No part stays in
+memory between ticks.
+
+```mermaid
+flowchart LR
+    LD([launchd]) -- every interval --> TICK["bin/org-watch tick"]
+    TICK -- list / view repos,<br/>check both keys --> GH[(GitHub)]
+    TICK -- clone new repos --> Q[quarantine dir<br/>not indexed]
+    TICK -- trusted: install<br/>untrusted: remove --> W([managed watch<br/>one per trusted repo])
+    W -- every worker.interval --> WT["bin/watch-tick"]
+    WT -- every gate passes --> POLL["standard worker<br/>or custom repo poll"]
+    POLL -- branch + pull request --> GH
+    WT -. STOP, untrusted, suspended,<br/>over budget, no slot .-> SKIP[skip + journal]
+```
+
+- **`bin/org-watch tick`** decides which repos get a worker. It never runs a
+  model.
+- **`bin/watch-tick`** is the gate in front of every unattended run. It checks
+  the gates, scrubs the environment, starts the selected worker, and records the cost.
+- **The standard worker** ships in the harness. The repo selects it in its
+  signed enablement file. That file sets which issues it can work on.
+- **A custom poll script** belongs to the repo. Use it when the repo needs a
+  different work loop.
+
+## The lifecycle of a repo
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> baseline: existed at first tick (owners)
+    baseline --> [*]: never onboarded
+    [*] --> quarantine: new, or named in repos
+    quarantine --> pending: cloned outside the workspace
+    pending --> trusted: key 1 + key 2
+    trusted --> pending: key lost, surface changed, direct push, revoke
+    trusted --> suspended: API error in a check
+    suspended --> trusted: next good check
+    quarantine --> blocked: clone failed 3x, or path conflict
+    blocked --> quarantine: unblock
+```
+
+| State | Worker runs? | In `repos.yaml` and the index? |
+|---|---|---|
+| quarantine, pending | No | No |
+| trusted | Yes, through `watch-tick` | Yes |
+| suspended | No (its watch stays; `watch-tick` refuses) | Yes |
+| blocked, conflict | No | No |
+
+Both keys are checked again on **every** tick. Losing either one sends the repo
+back to pending, and its watch is removed on the same tick.
+
+## The two keys
+
+```mermaid
+sequenceDiagram
+    actor A as Approver
+    participant R as Repo (GitHub)
+    participant T as org-watch tick
+    participant K as bin/org-watch trust
+    A->>R: signed commit of .agent/autonomy.yaml<br/>on the default branch
+    T->>R: read the newest commit of that file
+    R-->>T: author, committer, signature, contents
+    Note over T: key 1 holds: author is an approver,<br/>committer = author, signature verified
+    A->>K: trust --repo NAME (at a terminal)
+    K->>R: re-check key 1 and the branch rules
+    K-->>A: trust surface: files + fingerprint
+    A->>K: types the repo name
+    Note over K: key 2 held: fingerprint stored,<br/>repo moved into the workspace
+    T->>T: next tick installs the managed watch
+```
+
+**Key 1** is in the repo, so it is reviewable and leaves a trace. The enablement
+file says whose issues, which label, and limits. Those limits can only be lower
+than the harness caps. See [`examples/acme/org-watch/autonomy.yaml`](../examples/acme/org-watch/autonomy.yaml).
+
+**Key 2** is on the machine, and it needs a person at a terminal. It
+fingerprints the **trust surface**: the files that tell an agent what to do, or
+that run code when a tool runs. A later change to any of them revokes trust.
+
+| Kind | Files |
+|---|---|
+| Agent instructions | `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` (any folder), `.claude/`, `.codex/`, `.agent/`, `.mcp.json` |
+| Hooks and environment | `.envrc`, `.githooks/`, `.husky/`, `.gitattributes`, `.gitmodules`, `.devcontainer/`, `.vscode/` |
+| Build scripts | `Makefile`, `*.mk`, `justfile`, `Taskfile.yml`, `package.json`, `Package.swift`, `project.yml`, `Cargo.toml`, `build.rs`, `pyproject.toml`, `setup.py`, `Brewfile`, `scripts/` |
+
+CI workflow files are **not** in the surface. A worker cannot merge, so a CI
+change reaches the default branch only through a reviewed pull request.
+
+## The gates on every run
+
+`bin/watch-tick` checks these in order. The first that fails stops the run and
+writes a line to `var/org-watch/runs.jsonl`.
+
+1. No STOP file (`bin/org-watch off`), and org watch is on.
+2. The repo is trusted, not suspended, and key 1 still holds.
+3. The daily caps are not spent: runs per repo, dollars per repo, dollars for
+   all repos together. A run that reports no cost spends the day. An idle run
+   (exit 0, cost 0) does not count against the runs cap.
+4. A slot is free (`limits.max_concurrent_ticks`). If not, the run is deferred.
+5. The enablement file on disk matches the trusted commit. For a custom
+   script, the poll's folder must match too. Edited, new, and ignored files
+   count. The job's own `log/` folder does not count. A difference refuses the
+   run. Check out the integration branch, or remove the change.
+
+6. With `org_watch.app` set, a token for this repo can be minted. If not, the
+   run is refused (exit 1, journaled). The run acts as the App or not at all.
+7. Just before launch, the tick checks the caps again while it holds
+   `var/org-watch/budget.lock`, and writes a `started` row. It releases the
+   lock before launch. So two ticks (two lanes, or two repos against the global
+   cap) cannot both pass on the same remaining budget.
+
+Each `started` row has a repo, a UTC timestamp (`ts`), and a unique `run_id`.
+The final `ran` row has the same ID. Until then, the start reserves one run
+and one typical run's cost against both dollar caps. An unmatched start expires
+at midnight UTC. Status counts completed runs.
+
+The estimate is the mean of the known costs in the repo's last ten non-idle
+runs, across all days. With no known cost in that window, use $1.00. A `ran`
+row with `terminated: true` and no cost uses the same estimate. Any other run
+with unknown cost spends the day's budget. An idle run (clean exit, zero cost,
+no timeout or direct push) uses no run allowance.
+
+Then the run gets an environment with no `*_TOKEN`, `*_API_KEY` or `*_SECRET`
+variables, a `gh` that refuses `merge`, and a time limit (`worker.timeout`).
+
+### The worker's identity
+
+With `org_watch.app` set, every run acts as the App's bot account
+(`<app>[bot]`), for one repo:
+
+| Part | What the run gets |
+|---|---|
+| Token | Minted for this repo only, with the worker permissions. It is kept in a 0600 file, never in the environment or on a command line. It is refreshed every 40 minutes, and every token is revoked when the run ends. |
+| `gh` | The shim reads the token on each call. `GH_CONFIG_DIR` is empty, so `gh` has no login to fall back on. |
+| `git` push and fetch | Over HTTPS, with the token from a credential helper that answers for `github.com` only. SSH remotes are rewritten to HTTPS. SSH itself is refused. Your credential helpers (and the system's `osxkeychain`) are switched off. |
+| Commits | Authored and committed by the bot. Not signed, because the signing key is yours. An explicit `-S` fails. |
+| Pushes | Refused to `main`, `master`, `next`, the trusted branch, the worker base branch and the default branch. Then the repo's own hooks run. |
+
+The run row in `var/org-watch/runs.jsonl` has `identity`: the bot's name, or
+`machine-user` when no App is set. Without an App, the run acts as you, and
+watch-tick warns on every run. If watch-tick receives SIGTERM during the run,
+it stops the worker group and writes a run row with `terminated: true`.
+The row includes the duration, the worker exit code (or -15 if unknown),
+and the reported cost (or `null` if unknown).
+
+To see the bot's work live, use `bin/local watch-sessions -f`.
+
+The standard worker creates its labels on its first run with an issue to do.
+It uses the Issues write permission that it already has.
+
+## The standard worker
+
+The standard worker is `bin/agent-worker` in the harness. Each tick picks the
+oldest ready issue from an allowed author. It skips an issue with an open work
+PR, a merged work PR, the `agent:needs-human` label, no tries left, or a
+`Depends on` issue that is not done. With no issue to work on, it exits with
+cost 0.
+
+### Dependencies and auto-close
+
+**Auto-close.** At the start of each tick, the worker looks at the ready issues
+it lists. If the `agent/issue-N` PR of an issue is merged into the base branch,
+the worker closes the issue as completed. It comments `Done: PR #P merged into
+<base>.` and removes `agent:running` and `agent:needs-human`. It keeps
+`agent:complete`. GitHub closes `Fixes #N` only on a merge into the default
+branch, so this is necessary when the base is another branch. The worker closes
+at most 10 issues in one tick. A failed close does not stop the tick. The worker
+never takes an issue whose work PR is merged into any branch, even if the close
+failed.
+
+**Depends on.** The worker reads the `Depends on` lines in the issue body.
+It takes the issue only when each issue on those lines is done:
+
+| `Depends on #D` is... | Done? |
+|---|---|
+| `agent/issue-D` PR merged into the base branch | Yes |
+| #D closed as completed | Yes |
+| #D open, or its PR merged into another branch | No: the issue waits |
+| #D closed as not planned or as a duplicate | No: a person must edit the line |
+| #D missing, or `gh` fails | No (fail closed) |
+
+The line takes `#N` refs, separated by commas, spaces or "and". Markdown and a
+list dash are allowed (`- **Depends on:** #12, #15`). An empty line, `Depends on
+#`, `none` or `-` means no dependencies. Any other text on the line, such as
+`owner/repo#N`, a URL or words, stops the issue (fail closed).
+
+A waiting issue uses no try and gets no label. The worker goes on to the next
+oldest issue. It comments once on the waiting issue with the reason. It
+comments again only when the reason changes. It keeps that record in
+`agent-tries.json` under `_waiting`.
+
+**Queued.** Each tick, the worker comments once on each new ready issue that it
+did not pick and that has no comment yet. The comment starts with `**Agent
+worker** — queued.` It gives the number of issues ahead and the time in UTC. If
+the issue waits for a dependency, it names it, and the waiting comment does not
+repeat that reason. The worker posts at most 10 of these comments in one tick
+and keeps the record under `_queued`. When `watch-tick` skips the worker (daily
+limit, busy slot), no comment comes until the next tick that runs.
+
+**More than one worker in a repo.** Each worker runs in a lane
+(`HARNESS_WORKER_LANE`, 0 to 3; 0 by default). A lane runs one worker at a
+time: lane 0 holds `agent-worker.lock`, lane N holds `agent-worker-laneN.lock`,
+in git's common directory. A worker claims its issue with
+`agent-claims/issue-N.lock` and holds the claim until it exits. Another lane
+skips a claimed issue. After the claim, the worker checks the issue again (open
+PR, pushed branch, tries), because another lane may have taken it since the
+first look. Only one worker at a time closes issues, repairs labels and posts
+the waiting and queued comments (`agent-housekeeping.lock`); the others only
+pick. A repair skips an issue whose claim is held. Every write to
+`agent-tries.json` re-reads the file under `agent-tries.lock` and replaces it
+whole, so two workers never lose each other's counts.
+
+**Lanes.** `limits.max_parallel_workers_per_repo` (1 to 4, default 1) sets the
+number of lanes for each repo on the standard worker. A repo can lower it with
+`limits.max_parallel_workers` in its enablement file; it cannot raise it. When
+the repo does not set the key, the harness value applies, also after you raise
+it. Each tick of `bin/org-watch` installs one launchd job per extra lane,
+`local.agent-harness.watch.<name>+laneN` (N = 1 to 3), and removes the lanes
+above the limit. A lane job is `bin/issue-watch install ... --lane N`: the same
+`bin/watch-tick`, with `HARNESS_WORKER_LANE=N` and the log
+`.claude/dev-loop/log/launchd.laneN.log`. Each lane tick is a normal tick: it
+takes its own slot (`limits.max_concurrent_ticks` stays the ceiling for all
+repos), passes the same budget check, and writes its own journal row with
+`lane`. A lane above the limit defers and runs nothing. Lanes do not count
+against `max_managed_watches`. `bin/org-watch status` shows `lanes 0,1` and one
+`RUNNING` entry for each lane that runs.
+
+The worker and watch-tick take `agent-fetch.lock` in git's common directory
+before they fetch. After 120 seconds they warn and fetch without the lock.
+On a ref lock race they wait two seconds and try again, up to three attempts
+in total. Other fetch errors fail on the first attempt.
+
+Set `org_watch.worker.shared_build_cache` to `true` to reuse Cargo build output.
+It defaults to `false` because a run can leave build output that a later run uses.
+When enabled, watch-tick creates `var/build-cache/<repo>/lane-<N>` under the
+harness root and passes its path in `HARNESS_BUILD_CACHE_DIR`. If the worktree
+has a top-level `Cargo.toml`, Claude and the gate use that path as
+`CARGO_TARGET_DIR`. To clear a lane's cache, delete its directory while the lane
+is idle. If watch-tick cannot create the directory, it skips the run and records
+the error.
+
+### What the issue shows
+
+| Label | Colour | Meaning |
+|---|---|---|
+| `agent:running` | Yellow (`fbca04`) | A worker is on this issue now. |
+| `agent:complete` | Green (`0e8a16`) | The worker opened a PR. |
+| `agent:needs-human` | Red (`d93f0b`) | The worker stopped. A person must act. |
+
+Each try has one status comment. The worker edits that comment in place.
+It shows these phases: started, agent working, agent finished, gate, and end.
+The gate phase appears only when a gate is set. The end shows the PR or the
+reason for the stop.
+
+While the agent works, a heartbeat checks progress every 5 minutes.
+It updates the comment when the counts change. With no change, it updates the
+elapsed time every 15 minutes. The status comment never quotes file paths or
+agent text.
+
+A person can add `agent:needs-human` to hold an issue. The worker skips it.
+Remove that label to release the issue. After the last try, removing the label
+gives the issue one more try.
+
+Some stops do not use up the tries first: they add `agent:needs-human` at once,
+because a retry with the same issue text gives the same result. These are: no
+new commit (the agent could not or would not do the issue), a change to the
+gate, and a gate that changes the tree. An agent error, a failed gate or a
+timeout gets another try.
+
+### How the worker runs
+
+The worker creates its own worktree in a temporary folder outside the checkout.
+Claude edits and commits there. It does not switch the user's checkout. The
+base branch's project config has not had key-2 review. The worker does not load
+it: Claude gets `--setting-sources user --strict-mcp-config`. The worker never
+loads the `delegate` tool or any other MCP server. Work that needs another model
+runs in an interactive session.
+
+The agent and gate share the tick's deadline. The worker keeps five minutes for
+the push, PR, and final report. If a gate is set, it also holds back 15 minutes
+from the agent. The gate can use time the agent leaves over. Each phase runs for
+at most 45 minutes. If fewer than five minutes remain for the agent, the worker
+does not start it: it comments and adds `agent:needs-human`, with no try used.
+
+The worker resets the worktree to HEAD and removes all uncommitted files before
+the gate runs. The gate runs PR code, like CI. Its environment has no App token
+or token file path, and git has no credential helper. It still runs as the same macOS
+user, so the token file is still readable. This is a known limit.
+
+If the gate passes, the worker pushes the checked commit to `agent/issue-N`
+and opens a PR against the base branch. A gate that changes the tree or HEAD
+stops the push. With no gate, the worker pushes after Claude commits. With no
+new commit, a failed gate, or a gate timeout, it comments on the issue and stops.
+It never merges. It removes its worktree when the run ends.
+
+When the gate passes, the worker also posts the commit status `gate` (state
+`success`) on the commit it pushed. It posts it before it opens the PR. For this,
+the App needs Commit statuses read and write (see [Set it up](#set-it-up)).
+Without that permission, the worker still opens the PR. It writes the reason to
+stderr and to the status comment. With no gate, it posts no status.
+
+A repo can use that status to merge a worker PR when a person approves it.
+[`examples/acme/org-watch/merge-on-approval.yml`](../examples/acme/org-watch/merge-on-approval.yml)
+is an example workflow. It merges only when the latest `gate` status on the head
+commit is green and the worker bot posted it. It runs no tests, so it uses
+almost no CI time. A person's later push has no worker status, so it does not merge.
+
+If a push succeeds but PR creation fails, the next tick creates the PR for that
+branch. It does not run the agent or count a new try. It reports cost 0.
+If that branch already had a PR that a person closed, the worker skips the
+issue. A person deletes the branch to let the worker try again.
+
+Set these keys in the signed enablement file:
+
+| Key under `worker` | Meaning | Default |
+|---|---|---|
+| `kind` | `standard` uses the harness worker. `script` uses the repo poll. | No `worker` block means `script`. A block must name its kind. |
+| `base_branch` | Branch to start from and target with the PR. Standard only. | The trusted branch. |
+| `gate` | Repo-relative executable that must exit 0 before push. Standard only. | No gate. |
+
+For example:
+
+```yaml
+worker:
+  kind: standard
+  base_branch: next
+  gate: scripts/gate.sh
+```
+
+To move from a custom poll, set `worker.kind: standard` in the enablement file.
+Set the base and gate if needed. Delete the poll. An approver must commit the
+change with a verified signature. Merge it to the default branch, then run
+`bin/org-watch trust --repo NAME` again at a terminal. Both keys still apply.
+
+A harness change now changes what every standard repo runs. Review harness PRs
+with that in mind. The repo's trust fingerprint does not cover harness code.
+
+### Writing issues for the worker
+
+One issue gives one goal, one branch and one PR. The agent reads only its own
+issue. It has file tools, git commit and the gate. It has no MCP servers, no
+other models and no network tools. One `worker.timeout` (default 1 h) covers the
+agent and the gate together. An issue that asks for several PRs, a plan, or
+another tool stops with `agent:needs-human`.
+
+`bin/org-watch scaffold` also writes `CONTRIBUTING.md`, the guide for
+engineers: one goal per issue, `/plan-issues`, who may post, and the labels.
+GitHub links it from the new-issue page. If the repo already has a
+CONTRIBUTING file (root, `.github/` or `docs/`), scaffold keeps it and warns
+when it does not mention the worker. It and the issue template are not trust surface.
+
+For a single goal, choose **Agent task** when opening a GitHub issue. The
+template uses the same body as `/plan-issues` and leaves the issue unlabeled.
+
+To break a large ask into issues that fit, run `/plan-issues <ask or issue
+number>` in the repo. `bin/org-watch scaffold` writes that skill to
+`.claude/skills/plan-issues/SKILL.md`; each repo can tune its copy. The skill:
+
+- rewrites the ask as outcomes that can be checked. It does not copy the source
+  text, because a posted issue is an instruction to an agent;
+- shows every title and body in full, and posts nothing before approval;
+- posts as the user, and only drafts if that login is not in `issue_authors`
+  or the repo does not use the standard worker with a gate;
+- removes the label from the source issue first, creates all children without
+  the label, then labels all of them.
+
+You can label a whole plan at once. Put `Depends on #N` in each issue that needs
+the code of another issue. The worker waits until each of those issues is done:
+its `agent/issue-N` PR is merged into the base branch, or a person closed it as
+completed. `agent:complete` means only that a PR is open. After a merge into the
+base branch, the worker closes the issue. See
+[Dependencies and auto-close](#dependencies-and-auto-close) for the rules and
+the fail-closed cases.
+
+The skill file is in the trust surface (`.claude/*`). Adding it to a trusted
+repo revokes trust at the next tick after the merge. Run `trust` again then.
+
+## Set it up
+
+1. **Configure** `config/harness.yaml`:
+
+   ```yaml
+   org_watch:
+     enabled: true
+     owners: [acme]                 # or [] and use repos
+     repos: []                      # e.g. [acme/api]
+     approvers: [alice, bob]        # GitHub logins
+     credential: github_app
+   ```
+
+   On a plan with no branch rules for private repos, also set
+   `allow_unprotected_branches: true` (see [Limits](#limits)).
+
+2. **The workers' GitHub App.** Workers get their own identity, never yours.
+   On GitHub, an org owner creates an App in the org:
+
+   - No webhook. Repository permissions: Contents, Pull requests and Issues
+     **read and write**. Commit statuses **read and write** is optional: the
+     worker posts its `gate` result with it. Nothing else (Metadata read comes
+     with them).
+   - Install it on **selected repositories**: the ones org watch runs.
+   - Generate a private key and download it.
+
+   Then, on each Mac that runs workers:
+
+   ```sh
+   bin/org-watch app setup --app-id <id> --key ~/Downloads/<app>.private-key.pem
+   ```
+
+   This stores the key in the macOS keychain, finds the installation, writes
+   `org_watch.app` to `config/harness.yaml` and `config/answers.yaml`, and runs
+   `bin/org-watch app check`. Delete the downloaded key after. `check` refuses
+   an App with any other permission, one installed on all repositories or on an
+   owner org watch does not watch, and a worker repo the App is not installed
+   on. For each worker repo it mints a token for that repo only, then revokes it.
+
+3. **Preview.** This writes nothing:
+
+   ```sh
+   bin/org-watch discover --dry-run
+   ```
+
+   With `owners`, every repo that exists now shows `baseline`. Named repos
+   show `candidate`.
+
+4. **Install** the LaunchAgent. Its first tick records the baseline:
+
+   ```sh
+   bin/org-watch install
+   bin/org-watch status
+   ```
+
+5. **Prepare a repo** (key 1). On a clean checkout:
+
+   ```sh
+   bin/org-watch scaffold --repo ~/src/acme/new-repo
+   ```
+
+   This writes `.agent/autonomy.yaml`, the skill `.claude/skills/plan-issues/SKILL.md`,
+   and `.github/ISSUE_TEMPLATE/agent-task.md` on the branch `agent/enable-autonomy`.
+   It selects the standard worker. It never commits. Read the files and edit them.
+   It writes only what is missing; with nothing missing it does not make a branch.
+   Use `--custom-poll` to also write an example poll and select the script worker.
+   Review the poll if you use one. Then, as an approver:
+
+   ```sh
+   git commit -S -m "Enable unattended work"   # -S: a signed commit
+   ```
+
+   Push, open a pull request, and merge it to the default branch.
+
+6. **Trust it** (key 2), as an approver, at a terminal:
+
+   ```sh
+   bin/org-watch trust --repo new-repo
+   ```
+
+   Read the files it lists. Type the repo name to confirm.
+
+7. **Check.** On the next tick the repo gets its watch:
+
+   ```sh
+   bin/org-watch status
+   ```
+
+## Stop it
+
+| To | Run |
+|---|---|
+| Stop everything now; stays stopped after a reboot | `bin/org-watch off` |
+| Start again | `bin/org-watch on` |
+| Take trust from one repo | `bin/org-watch revoke --repo NAME` |
+| Remove the agent and every managed watch | `bin/org-watch uninstall` |
+
+`off` unloads every job and kills each running worker's process group.
+Checkouts and worktrees stay for review.
+
+## When it does not work
+
+| You see | Cause | Do this |
+|---|---|---|
+| `signature not verified (unsigned)` | The enablement commit is not signed. | Sign it: `git commit -S`. Set up a GPG or SSH signing key that GitHub knows. |
+| `author is not a GitHub account` | The commit email is not linked to a GitHub account. | Add that email to the approver's GitHub account, or commit with a linked email. |
+| `committed by X, not by its author Y` | Someone else committed or rebased the approver's commit. | The approver commits it again. A web merge by `web-flow` is accepted. |
+| `X is not an approver` | The author is not in `org_watch.approvers`. | An approver makes the commit, or add the login to the list. |
+| `trust needs a person at a terminal` | `trust` ran from a script or agent. | Run it yourself in a terminal. |
+| `refused: ... Require a reviewed pull request` | The default branch has no review rule. | Add a branch rule, or set `allow_unprotected_branches: true`. |
+| `cannot see (a typo, or no access)` | A name in `repos` is wrong, or `gh` has no access. | Fix the name, or `gh auth status` for the account in use. |
+| `registered by hand as 'X'` | A named repo is in `repos.yaml` under another folder name. | Rename the entry and folder to the repo name, or remove the repo from `repos`. |
+| Status: `blocked` | The clone failed 3 times, or the path is taken. | Fix the cause, then `bin/org-watch unblock --repo NAME`. |
+| Runs skip with `daily ... spent` | A cap is reached, or a run reported no cost. | Wait for the next day (UTC), or fix the poll script so it writes its cost. |
+| Runs skip with `STOP file present` | `off` was run. | `bin/org-watch on`. |
+| `last tick is older than 2x the interval` | launchd is not running the job. | `bin/org-watch install` again; see `var/org-watch/launchd.log`. |
+| `agent:running` stays after a worker stops | The worker stopped before it could report. | The next tick repairs the label and adds a comment. If no tries remain, it adds `agent:needs-human`. |
+| The status comment says the commit status `gate` was not posted (HTTP 403). | The App has no Commit statuses permission, so approve to merge does not fire. | Give the App Commit statuses read and write. Accept the change on the installation. |
+| `another worker is running` | Another run of the same lane holds its lock (`agent-worker.lock`, or `agent-worker-laneN.lock`) in git's common directory. | Wait for that run to end. |
+| Ticks defer with `lane N is off` | The lane's job exists, but the repo has fewer lanes now. | Nothing: the next `bin/org-watch` tick removes the job. |
+| `issue #N: skipped; another worker has it` | A run in another lane holds the claim on that issue. | Nothing: this run takes the next issue. |
+
+## Limits
+
+- **Unprotected branches.** Without a branch rule, a worker could push to the
+  default branch. With `allow_unprotected_branches: true`, every run on such a
+  repo is checked: a new commit on the default branch that no pull request
+  carries revokes trust. This **detects** a direct push. It does **not
+  prevent** one.
+- **The push guard is a hook.** Private repos on the Free plan have no branch
+  rules, and the App token can write to any branch of its repo. The pre-push
+  hook refuses the long-lived branches, but `git push --no-verify` skips it.
+  On an unprotected branch, the direct-push check after the run is the record.
+- **Tick rate.** `worker.interval` (default 1800 s) can be as low as 60 s, and
+  launchd starts a watch at most once a minute. A tick with nothing to do runs
+  no agent, but it still mints a token and calls the GitHub API, so many watches
+  at 60 s use a large share of the App's hourly API limit. Billed runs are capped
+  by the daily runs and USD caps, not by the tick rate.
+- **Bot PRs.** A PR the bot opens can be approved by any of you, including the
+  person who filed the issue. The App cannot approve or merge.
+- **Workflow files.** The token has no `workflows` permission. A push that
+  changes `.github/workflows/` is rejected by GitHub. This is deliberate.
+- **Same macOS user.** A worker that runs as your user can still reach your
+  keychain logins through git and gh. For real isolation, run workers as a
+  separate macOS user that holds only the worker credential.
+- **One approver list.** An approver can enable a repo in any watched owner,
+  if they can push signed commits to it.

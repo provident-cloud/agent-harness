@@ -1,0 +1,29 @@
+# .agent/autonomy.yaml -- key 1 of org watch. Fictional example (Acme).
+#
+# This file turns unattended work ON for this repo. It counts only when an
+# approver listed in org_watch.approvers commits it in a SIGNED, VERIFIED
+# commit on the default branch (`git commit -S`, with an email linked to
+# their GitHub account). Delete it, or set enabled: false, to turn work off:
+# the next org-watch tick revokes trust.
+#
+# Every number here can only LOWER the harness caps in config/harness.yaml.
+version: 1
+enabled: true
+
+# Only issues opened by these GitHub logins are ever worked on. An issue from
+# anyone else is ignored, whatever its label: issue text is an instruction to
+# an agent, so who may write it is the main control.
+issue_authors: [alice, bob]
+
+# And only issues carrying this label.
+label: agent-ready
+
+worker:
+  kind: standard          # Use the harness worker. No worker block means script.
+  # base_branch: next     # Start here and target PRs here. Default: trusted branch.
+  # gate: scripts/gate.sh # Must pass before push. Default: no gate.
+
+limits:
+  max_tries_per_issue: 2
+  daily_usd: 5
+  daily_runs: 6    # runs that did work; an idle poll (exit 0, cost 0) is free

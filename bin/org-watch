@@ -1,0 +1,1989 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyyaml"]
+# ///
+"""Org watch: find new repos in the watched GitHub org(s).
+
+Configured by `org_watch:` in config/harness.yaml (off when absent). This file
+is the capability half only: it lists, filters and records. It never decides
+what a repo's worker does -- that policy lives in the repo, behind approval.
+
+THE BASELINE. The first real `discover` for an owner records every repo that
+exists at that moment, by its immutable GitHub id. Those repos are never
+onboarded: turning org watch on must not sweep a whole org into the pipeline.
+Only repos created after the baseline become candidates. Keying by id (not
+name) means a repo deleted and created again under the same name is a new
+repo, and nothing it had carries over.
+
+FAIL CLOSED. If the list could be incomplete (gh failed, or it came back at the
+page limit), nothing is recorded: a partial baseline would turn the missing
+repos into candidates later.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import fcntl
+import fnmatch
+import hashlib
+import json
+import os
+import plistlib
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import harness_lib as h  # noqa: E402
+import github_app as ga  # noqa: E402
+
+# gh repo list pages internally up to --limit. A list that comes back AT the
+# limit may be cut short, and is treated as a failure.
+LIST_LIMIT = 4000
+GH_FIELDS = "id,name,nameWithOwner,isArchived,isFork,isMirror,isEmpty,createdAt,defaultBranchRef"
+
+# Statuses, in the order the summary prints them.
+STATUSES = ("candidate", "deferred", "waiting", "pending", "blocked", "registered",
+            "baseline", "ignored")
+
+# A repo whose clone fails this many ticks in a row is blocked until a human acts.
+MAX_ATTEMPTS = 3
+# Repo states that stop onboarding until a human clears them (`bin/org-watch unblock`).
+HELD = ("blocked", "conflict")
+
+EPILOG = """\
+statuses
+--------
+  candidate   new since the baseline; the next tick clones it into quarantine
+  deferred    a candidate over limits.max_new_repos_per_tick; next tick
+  waiting     new but empty (no commits yet)
+  pending     cloned into quarantine (or trust revoked); waits for an approver: no
+              worker, not in the repos list, not indexed
+  blocked     clone failed 3 times, or the folder holds something else; needs a human
+  registered  already in config/repos.yaml or registered by org watch
+  baseline    existed when org watch was first run for this owner; never onboarded
+  ignored     archived, fork, mirror, or filtered by allow/deny
+
+examples
+--------
+  bin/org-watch discover --dry-run          what the next tick would see; writes nothing
+  bin/org-watch discover                    the same, and records the baseline on first run
+  bin/org-watch discover --dry-run --json   machine-readable, on stdout
+  bin/org-watch tick --dry-run              what a tick would clone and register
+  bin/org-watch tick                        discover, then clone candidates into quarantine
+  bin/org-watch verify --repo NAME          re-check key 1 for one repo now
+  bin/org-watch trust --repo NAME           key 2: review and trust a pending repo (interactive)
+  bin/org-watch scaffold --repo PATH        enablement, plan-issues skill and Agent task template
+  bin/org-watch install                     the LaunchAgent: a tick every org_watch.interval
+  bin/org-watch uninstall                   remove it and every managed watch (state stays)
+  bin/org-watch status                      state, slots, runs and spend today
+  bin/org-watch off                         stop every job and run now; survives reboots
+  bin/org-watch on                          remove STOP and load the jobs again
+  bin/org-watch revoke --repo NAME          take trust away now (safe; no terminal needed)
+  bin/org-watch watch add OWNER/NAME        watch a named repo (checks gh can see it first)
+  bin/org-watch watch remove OWNER/NAME     stop discovering it (trust is unchanged)
+  bin/org-watch watch list                  the owners and named repos watched
+  bin/org-watch unblock --repo NAME         clear a blocked repo so the next tick retries it
+  bin/org-watch app setup --app-id N --key F  keychain the workers' App key, write its ids
+  bin/org-watch app check                   refuse an App that may do too much
+"""
+
+
+@dataclass
+class Seen:
+    owner: str
+    id: str
+    name: str
+    full_name: str
+    created_at: str
+    default_branch: str = ""
+    status: str = ""
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"owner": self.owner, "id": self.id, "name": self.name,
+                "full_name": self.full_name, "created_at": self.created_at,
+                "status": self.status, "reason": self.reason}
+
+
+# --------------------------------------------------------------------------
+# State
+# --------------------------------------------------------------------------
+
+
+def state_dir() -> Path:
+    return h.harness_root() / "var" / "org-watch"
+
+
+def baseline_path() -> Path:
+    return state_dir() / "baseline.json"
+
+
+def load_baseline() -> dict[str, Any]:
+    path = baseline_path()
+    if not path.exists():
+        return {"version": 1, "owners": {}}
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        # Never guess: an unreadable baseline could re-admit the whole org.
+        raise h.HarnessError(f"cannot read {path}: {exc}. Fix or remove it by hand; "
+                             "removing it re-baselines on the next real run.") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("owners"), dict):
+        raise h.HarnessError(f"{path} is not a baseline file; fix or remove it by hand")
+    return data
+
+
+def save_baseline(data: dict[str, Any]) -> None:
+    write_atomic(baseline_path(), json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """A reader never sees half a file, and a crash never leaves one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as fh:
+        tmp = Path(fh.name)
+        try:
+            fh.write(text)
+            fh.flush()
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def state_path() -> Path:
+    return state_dir() / "state.json"
+
+
+def load_state() -> dict[str, Any]:
+    """Per-repo lifecycle, keyed by GitHub id. Unreadable state stops the tick."""
+    path = state_path()
+    if not path.exists():
+        return {"version": 1, "repos": {}}
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise h.HarnessError(f"cannot read {path}: {exc}. Fix it by hand.") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("repos"), dict):
+        raise h.HarnessError(f"{path} is not an org-watch state file; fix it by hand")
+    return data
+
+
+def save_state(data: dict[str, Any]) -> None:
+    write_atomic(state_path(), json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# --------------------------------------------------------------------------
+# GitHub
+# --------------------------------------------------------------------------
+
+
+def list_repos(owner: str) -> list[dict[str, Any]]:
+    cmd = ["gh", "repo", "list", owner, "--limit", str(LIST_LIMIT), "--json", GH_FIELDS]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    except FileNotFoundError as exc:
+        raise h.HarnessError("gh is not on PATH (brew install gh, then gh auth login)") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise h.HarnessError(f"gh repo list {owner} timed out") from exc
+    if p.returncode != 0:
+        tail = (p.stderr or p.stdout).strip().splitlines()[-3:]
+        raise h.HarnessError(f"gh repo list {owner} failed (exit {p.returncode}): "
+                             + " / ".join(tail))
+    try:
+        rows = json.loads(p.stdout or "[]")
+    except ValueError as exc:
+        raise h.HarnessError(f"gh repo list {owner} returned non-JSON output") from exc
+    if not isinstance(rows, list):
+        raise h.HarnessError(f"gh repo list {owner} returned {type(rows).__name__}, not a list")
+    if len(rows) >= LIST_LIMIT:
+        raise h.HarnessError(f"gh repo list {owner} returned {len(rows)} repos, the page limit: "
+                             "the list may be incomplete, so nothing was recorded")
+    for r in rows:
+        if not isinstance(r, dict) or not r.get("id") or not r.get("name"):
+            raise h.HarnessError(f"gh repo list {owner} returned a row with no id or name")
+    return rows
+
+
+def view_repo(full_name: str) -> dict[str, Any]:
+    """One named repo. Used for owners that are not watched whole."""
+    cmd = ["gh", "repo", "view", full_name, "--json", GH_FIELDS]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except FileNotFoundError as exc:
+        raise h.HarnessError("gh is not on PATH (brew install gh, then gh auth login)") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise h.HarnessError(f"gh repo view {full_name} timed out") from exc
+    if p.returncode != 0:
+        tail = (p.stderr or p.stdout).strip().splitlines()[-1:]
+        raise h.HarnessError(f"org_watch.repos names {full_name}, which gh cannot see "
+                             f"(a typo, or no access): {' / '.join(tail)}")
+    try:
+        row = json.loads(p.stdout)
+    except ValueError as exc:
+        raise h.HarnessError(f"gh repo view {full_name} returned non-JSON output") from exc
+    if not isinstance(row, dict) or not row.get("id") or not row.get("name"):
+        raise h.HarnessError(f"gh repo view {full_name} returned no id or name")
+    return row
+
+
+# --------------------------------------------------------------------------
+# Classification
+# --------------------------------------------------------------------------
+
+
+def _match(name: str, patterns: tuple[str, ...]) -> str:
+    low = name.lower()
+    return next((p for p in patterns if fnmatch.fnmatchcase(low, p.lower())), "")
+
+
+def registered_keys() -> tuple[set[str], dict[str, str]]:
+    """Names of every registered repo, and each owner/name slug -> its registered name."""
+    names: set[str] = set()
+    slugs: dict[str, str] = {}
+    for r in h.load_repos():
+        name = str(r.get("name") or "")
+        names.add(name.lower())
+        remote = str(r.get("remote") or "").lower().removesuffix(".git").rstrip("/")
+        parts = remote.replace(":", "/").split("/")
+        if len(parts) >= 2:
+            slugs[f"{parts[-2]}/{parts[-1]}"] = name
+    return names, slugs
+
+
+def classify(owner: str, rows: list[dict[str, Any]], settings: h.OrgWatchSettings,
+             baseline_ids: set[str] | None, held: dict[str, Any] | None = None) -> list[Seen]:
+    """Status per repo. ``baseline_ids`` None means no baseline yet for this owner."""
+    names, slugs = registered_keys()
+    listed = {r.lower() for r in settings.repos}
+    out: list[Seen] = []
+    for r in rows:
+        s = Seen(owner=owner, id=str(r["id"]), name=str(r["name"]),
+                 full_name=str(r.get("nameWithOwner") or f"{owner}/{r['name']}"),
+                 created_at=str(r.get("createdAt") or ""),
+                 default_branch=str((r.get("defaultBranchRef") or {}).get("name") or ""))
+        rec = (held or {}).get(s.id) or {}
+        denied = _match(s.name, settings.deny)
+        named = s.full_name.lower() in listed  # org_watch.repos: the opt-in beats baseline
+        hand = slugs.get(s.full_name.lower())
+        if settings.skip_archived and r.get("isArchived"):
+            s.status, s.reason = "ignored", "archived"
+        elif settings.skip_forks and r.get("isFork"):
+            s.status, s.reason = "ignored", "fork"
+        elif r.get("isMirror"):
+            s.status, s.reason = "ignored", "mirror"
+        elif denied:
+            s.status, s.reason = "ignored", f"deny {denied}"
+        elif not named and not _match(s.name, settings.allow):
+            s.status, s.reason = "ignored", "not in allow"
+        elif not named and baseline_ids is None:
+            s.status, s.reason = "baseline", "no baseline yet: recorded on the first real run"
+        elif not named and s.id in baseline_ids:
+            s.status, s.reason = "baseline", "existed at baseline"
+        elif rec.get("state") == "pending-approval":
+            s.status, s.reason = "pending", "waiting for an approver: " + str(rec.get("path", ""))
+        elif rec.get("state") in HELD:
+            s.status, s.reason = "blocked", f"{rec['state']}: {rec.get('last_error', '')}"[:120]
+        elif rec.get("state") == "trusted":
+            # State is the authority: never re-onboard a trusted repo, even if
+            # repos.yaml was lost or edited by hand.
+            s.status, s.reason = "registered", "trusted"
+        elif named and hand is not None and hand.lower() != s.name.lower():
+            # Never clone a second copy, and never move a checkout a human made.
+            s.status, s.reason = "blocked", (f"named in org_watch.repos, but registered by hand "
+                                             f"as {hand!r}: rename that entry and its folder "
+                                             f"to {s.name!r}, or drop it from org_watch.repos")
+        elif not named and (s.name.lower() in names or hand is not None):
+            s.status, s.reason = "registered", "already in the repos list"
+        elif r.get("isEmpty"):
+            s.status, s.reason = "waiting", "empty: no commits yet"
+        else:
+            s.status, s.reason = "candidate", ("named in org_watch.repos" if named
+                                               else "new since baseline")
+        out.append(s)
+
+    # Oldest first, so a burst of new repos is taken in the order it arrived.
+    cands = sorted((s for s in out if s.status == "candidate"), key=lambda s: s.created_at)
+    for s in cands[settings.limits.max_new_repos_per_tick:]:
+        s.status = "deferred"
+        s.reason = f"over max_new_repos_per_tick ({settings.limits.max_new_repos_per_tick})"
+    return out
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+
+
+def require(args: argparse.Namespace) -> h.OrgWatchSettings:
+    settings = h.org_watch_settings()
+    if not settings.owners and not settings.repos:
+        raise h.HarnessError("org_watch.owners and org_watch.repos are both empty in "
+                             "config/harness.yaml: nothing to watch")
+    if not args.dry_run and not settings.enabled:
+        raise h.HarnessError("org watch is off (org_watch.enabled is not true). "
+                             "Use --dry-run to preview without enabling it.")
+    return settings
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    settings = require(args)
+    seen, recorded, failed = discover(settings, args.dry_run)
+    report(seen, args.dry_run)
+    if args.json:
+        json.dump({"dry_run": args.dry_run, "enabled": settings.enabled,
+                   "baseline_recorded": recorded, "failed": failed,
+                   "repos": [s.to_dict() for s in seen]}, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    return 1 if failed else 0
+
+
+def discover(settings: h.OrgWatchSettings, dry_run: bool) -> tuple[list[Seen], list[str], bool]:
+    """List and classify every watched owner and named repo. Records the baseline
+    (whole owners only) on a first real run."""
+    baseline = load_baseline()
+    held = load_state()["repos"]
+    seen: list[Seen] = []
+    recorded: list[str] = []
+    failed = False
+    for owner in settings.owners:
+        try:
+            rows = list_repos(owner)
+        except h.HarnessError as exc:
+            failed = True
+            h.error(str(exc))
+            if not dry_run:
+                h.log_usage(tool="org-watch", event="discover", owner=owner, ok=False,
+                            detail=str(exc)[:300])
+            continue
+        entry = baseline["owners"].get(owner.lower())
+        ids = set(entry.get("ids") or []) if isinstance(entry, dict) else None
+        found = classify(owner, rows, settings, ids, held)
+        if ids is None and not dry_run:
+            # Every repo that exists now, whatever its status: a repo ignored today
+            # (say, archived) must not become a candidate when it is unarchived.
+            baseline["owners"][owner.lower()] = {
+                "taken_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "ids": sorted(str(r["id"]) for r in rows),
+            }
+            recorded.append(owner)
+            for s in found:
+                if s.status == "baseline":
+                    s.reason = "existed at baseline"
+        seen.extend(found)
+        present = {str(r.get("nameWithOwner") or "").lower() for r in rows}
+        for full in settings.repos:
+            if full.split("/")[0].lower() == owner.lower() and full.lower() not in present:
+                failed = True
+                h.error(f"org_watch.repos names {full}, which is not among {owner}'s repos "
+                        "(a typo, or no access)")
+        if not dry_run:
+            counts = {k: sum(1 for s in found if s.status == k) for k in STATUSES}
+            h.log_usage(tool="org-watch", event="discover", owner=owner, ok=True,
+                        baseline_recorded=owner in recorded, **counts)
+
+    # Repos named in org_watch.repos whose owner is not watched whole: only these
+    # are fetched, one by one. The rest of that owner's repos are never listed.
+    whole = {o.lower() for o in settings.owners}
+    for full in settings.repos:
+        owner = full.split("/")[0]
+        if owner.lower() in whole:
+            continue
+        try:
+            row = view_repo(full)
+        except h.HarnessError as exc:
+            failed = True
+            h.error(str(exc))
+            if not dry_run:
+                h.log_usage(tool="org-watch", event="discover", owner=owner, repo=full,
+                            ok=False, detail=str(exc)[:300])
+            continue
+        seen.extend(classify(owner, [row], settings, set(), held))
+
+    if recorded:
+        save_baseline(baseline)
+        for owner in recorded:
+            h.ok(f"baseline recorded for {owner}: "
+                 f"{len(baseline['owners'][owner.lower()]['ids'])} repo(s) will never be onboarded")
+
+    return seen, recorded, failed
+
+
+# --------------------------------------------------------------------------
+# Clone and register
+# --------------------------------------------------------------------------
+
+
+def git(*args: str, cwd: Path | None = None, timeout: float = 600) -> subprocess.CompletedProcess:
+    # core.hooksPath=/dev/null for this call only: no hook -- the user's global
+    # ones included -- runs while untrusted code lands. Not written into the
+    # clone's config, so a human working there later keeps their own hooks.
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"}
+    return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args],
+                          cwd=str(cwd) if cwd else None, env=env,
+                          capture_output=True, text=True, timeout=timeout)
+
+
+def _last_line(p: subprocess.CompletedProcess) -> str:
+    text = (p.stderr or p.stdout or "").strip()
+    return text.splitlines()[-1] if text else f"git exited {p.returncode}"
+
+
+def origin_slug(dest: Path) -> str:
+    p = git("remote", "get-url", "origin", cwd=dest, timeout=30)
+    if p.returncode != 0:
+        return ""
+    url = p.stdout.strip().lower().removesuffix(".git").rstrip("/")
+    parts = url.replace(":", "/").split("/")
+    return f"{parts[-2]}/{parts[-1]}" if len(parts) >= 2 else ""
+
+
+def quarantine_root(settings: h.OrgWatchSettings, workspace: Path) -> Path:
+    """Where pending repos are cloned. Refused when it sits inside the workspace."""
+    q = Path(settings.quarantine_dir).expanduser().resolve()
+    for inside in (workspace.expanduser().resolve(), h.harness_root().resolve()):
+        if q == inside or inside in q.parents:
+            raise h.HarnessError(f"org_watch.quarantine_dir {q} is inside {inside}: an unapproved "
+                                 "repo there would reach agents working in it. Pick a path "
+                                 "outside the workspace.")
+    return q
+
+
+def unsafe_name(name: str) -> bool:
+    return name in ("", ".", "..") or "/" in name or "\\" in name or name.startswith("-")
+
+
+@dataclass
+class Outcome:
+    seen: Seen
+    action: str      # cloned | adopted | conflict | failed | blocked | would-clone | would-adopt
+    detail: str = ""
+
+
+def onboard(s: Seen, settings: h.OrgWatchSettings, workspace: Path, qroot: Path,
+            state: dict[str, Any], dry_run: bool) -> Outcome:
+    """Clone one candidate into quarantine (or adopt a checkout that is already there).
+
+    Never touches a folder it did not make. Does NOT register the repo in the
+    repos list or index it: that happens only when an approver trusts it, so
+    nothing else in the harness (sync, index, delegate) sees a pending repo.
+    """
+    remote = settings.remote_template.format(owner=s.owner, repo=s.name)
+    rec = state["repos"].setdefault(s.id, {}) if not dry_run else dict(state["repos"].get(s.id, {}))
+    rec.update(name=s.name, owner=s.owner, full_name=s.full_name, remote=remote,
+               branch=s.default_branch)
+
+    def held(kind: str, why: str) -> Outcome:
+        rec.update(state=kind, since=now(), last_error=why)
+        return Outcome(s, kind, why)
+
+    if unsafe_name(s.name):
+        return held("conflict", f"unsafe repo name {s.name!r}")
+
+    # A checkout a human already made in the workspace is adopted where it is;
+    # one left in quarantine by an interrupted tick is adopted there.
+    for dest in (workspace / s.name, qroot / s.name):
+        if dest.exists() or dest.is_symlink():
+            slug = origin_slug(dest) if (dest / ".git").exists() else ""
+            if slug != s.full_name.lower():
+                what = f"origin {slug}" if slug else "not a git checkout"
+                return held("conflict", f"{dest} already exists ({what}); left untouched")
+            if dry_run:
+                return Outcome(s, "would-adopt", str(dest))
+            rec.update(state="pending-approval", since=now(), attempts=0, last_error="",
+                       path=str(dest))
+            return Outcome(s, "adopted", f"existing checkout {dest}")
+
+    dest = qroot / s.name
+    if dry_run:
+        return Outcome(s, "would-clone", f"{remote} -> {dest}")
+    # Clone beside the destination, then rename: a failed or killed clone
+    # never leaves a half checkout where a repo is expected.
+    qroot.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=f".org-watch-{s.name}-", dir=qroot))
+    try:
+        p = git("clone", "--no-recurse-submodules", "--", remote, str(tmp / "repo"))
+        if p.returncode != 0:
+            rec["attempts"] = int(rec.get("attempts") or 0) + 1
+            why = _last_line(p)
+            if rec["attempts"] >= MAX_ATTEMPTS:
+                return held("blocked", f"clone failed {rec['attempts']} times: {why}")
+            rec.update(state="failed", since=now(), last_error=why)
+            return Outcome(s, "failed", f"attempt {rec['attempts']}/{MAX_ATTEMPTS}: {why}")
+        os.rename(tmp / "repo", dest)
+    except subprocess.TimeoutExpired:
+        rec["attempts"] = int(rec.get("attempts") or 0) + 1
+        rec.update(state="failed", since=now(), last_error="git clone timed out")
+        return Outcome(s, "failed", "git clone timed out")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    # Cloned is not trusted: no worker, no index, not in the repos list.
+    rec.update(state="pending-approval", since=now(), attempts=0, last_error="", path=str(dest))
+    return Outcome(s, "cloned", f"{remote} -> {dest}")
+
+
+def cmd_tick(args: argparse.Namespace) -> int:
+    settings = require(args)
+    if not args.dry_run and stop_path().exists():
+        h.warn(f"STOP is set ({stop_path().read_text().strip()}); this tick does nothing")
+        h.log_usage(tool="org-watch", event="tick", ok=True, skipped="stopped")
+        return 0
+    lock = None
+    if not args.dry_run:
+        lock_path = state_dir() / "tick.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock = lock_path.open("w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            h.warn("another org-watch tick is running; this one does nothing")
+            h.log_usage(tool="org-watch", event="tick", ok=True, skipped="locked")
+            return 75
+
+    seen, _recorded, failed = discover(settings, args.dry_run)
+    report(seen, args.dry_run)
+    state = load_state()
+
+    outcomes: list[Outcome] = []
+    todo = [s for s in seen if s.status == "candidate"]
+    if todo:
+        workspace = h.load_config().workspace_root
+        qroot = quarantine_root(settings, workspace)
+        h.step(("Would onboard" if args.dry_run else "Onboarding") + f" {len(todo)} repo(s)")
+    for s in todo:
+        o = onboard(s, settings, workspace, qroot, state, args.dry_run)
+        outcomes.append(o)
+        bad = o.action in ("conflict", "failed", "blocked")
+        (h.warn if bad else h.ok)(f"{s.full_name}: {o.action} {o.detail}")
+        if not args.dry_run:
+            save_state(state)  # after every repo: a crash loses at most the one in flight
+            h.log_usage(tool="org-watch", event="onboard", repo=s.name, owner=s.owner,
+                        github_id=s.id, action=o.action, ok=not bad, detail=o.detail[:300])
+
+    keys = check_pending(settings, state, args.dry_run)
+    trust = check_trusted(settings, state, args.dry_run)
+    watches = reconcile_watches(settings, state, args.dry_run)
+    if not args.dry_run:
+        (state_dir() / "last-tick").write_text(now() + "\n")  # status's dead-man's switch
+
+    if args.json:
+        json.dump({"dry_run": args.dry_run,
+                   "onboard": [{"name": o.seen.name, "id": o.seen.id, "action": o.action,
+                                "detail": o.detail} for o in outcomes],
+                   "key1": keys, "trusted": trust, "watches": watches}, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    bad = any(o.action in ("conflict", "failed", "blocked") for o in outcomes)
+    return 1 if failed or bad else 0
+
+
+# --------------------------------------------------------------------------
+# Key 1: an approver's signed enablement commit
+# --------------------------------------------------------------------------
+
+
+class GhApiError(Exception):
+    """gh api failed for a reason other than 404. Never read as "not enabled"."""
+
+
+def gh_api(path: str) -> Any:
+    """GET one GitHub REST path through gh. None on 404."""
+    try:
+        p = subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GhApiError(f"gh api {path}: {exc}") from exc
+    if p.returncode != 0:
+        if "HTTP 404" in p.stderr or "Not Found" in p.stderr:
+            return None
+        tail = (p.stderr or p.stdout).strip().splitlines()[-1:] or [f"exit {p.returncode}"]
+        raise GhApiError(f"gh api {path}: {tail[0]}")
+    try:
+        return json.loads(p.stdout or "null")
+    except ValueError as exc:
+        raise GhApiError(f"gh api {path}: non-JSON output") from exc
+
+
+@dataclass
+class Key1:
+    ok: bool
+    reason: str
+    sha: str = ""
+    login: str = ""
+    policy: dict[str, Any] | None = None
+    error: bool = False  # the check could not run (API error); not a verdict
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"ok": self.ok, "reason": self.reason, "sha": self.sha, "login": self.login,
+                "policy": self.policy}
+
+
+# The committer GitHub uses for commits made in its web UI. It signs them with
+# GitHub's own key after the user has logged in, so there the author is the
+# person who made the change.
+WEB_FLOW = "web-flow"
+
+
+def verify_enablement(settings: h.OrgWatchSettings, owner: str, name: str, branch: str) -> Key1:
+    """Key 1: the newest commit that touched the enablement file on the default branch
+    was made, and signed, by an approver; and the file it left is a valid policy.
+
+    GitHub verifies a signature against the COMMITTER. An author line is free
+    text, so a verified commit whose author is an approver proves nothing when
+    someone else committed it. The committer must be that same approver, or
+    GitHub's web UI acting for them.
+    """
+    path = urllib.parse.quote(settings.enablement_file)
+    query = f"path={path}&per_page=1" + (f"&sha={urllib.parse.quote(branch)}" if branch else "")
+    commits = gh_api(f"repos/{owner}/{name}/commits?{query}")
+    if not isinstance(commits, list) or not commits:
+        return Key1(False, f"no {settings.enablement_file} on {branch or 'the default branch'}")
+    c = commits[0]
+    sha = str(c.get("sha") or "")
+    author = str((c.get("author") or {}).get("login") or "")
+    committer = str((c.get("committer") or {}).get("login") or "")
+    v = ((c.get("commit") or {}).get("verification") or {})
+    if not author:
+        return Key1(False, f"commit {sha[:8]}: author is not a GitHub account", sha)
+    if v.get("verified") is not True:
+        return Key1(False, f"commit {sha[:8]} by {author}: signature not verified "
+                           f"({v.get('reason') or 'unsigned'})", sha, author)
+    if committer.lower() != author.lower() and committer != WEB_FLOW:
+        return Key1(False, f"commit {sha[:8]}: committed by {committer or 'unknown'}, "
+                           f"not by its author {author}", sha, author)
+    if not settings.is_approver(author):
+        return Key1(False, f"commit {sha[:8]}: {author} is not an approver", sha, author)
+    content = gh_api(f"repos/{owner}/{name}/contents/{path}?ref={sha}")
+    if not isinstance(content, dict) or content.get("type") != "file":
+        return Key1(False, f"commit {sha[:8]} by {author} removed {settings.enablement_file}",
+                    sha, author)
+    try:
+        raw = base64.b64decode(content.get("content") or "").decode()
+        policy = h.parse_enablement(yaml.safe_load(raw), settings)
+    except (ValueError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        return Key1(False, f"{settings.enablement_file} at {sha[:8]} is not valid YAML: {exc}",
+                    sha, author)
+    except h.HarnessError as exc:
+        return Key1(False, f"at {sha[:8]}: {exc}", sha, author)
+    return Key1(True, f"enabled by {author} in signed commit {sha[:8]}", sha, author,
+                policy.to_dict())
+
+
+def check_one(settings: h.OrgWatchSettings, rec: dict[str, Any], dry_run: bool) -> tuple[Key1, bool]:
+    """Run key 1 for one state record. Stores and journals the result only when it
+    changed, so a quiet tick leaves the state file as it was. Returns (result, changed)."""
+    try:
+        k = verify_enablement(settings, rec["owner"], rec["name"], rec.get("branch", ""))
+    except GhApiError as exc:
+        # Fail closed: an API error never counts as enabled. It replaces an
+        # earlier "ok" too: what cannot be checked now is not trusted now.
+        k = Key1(False, f"could not check: {exc}", error=True)
+    prev = rec.get("key1") or {}
+    changed = (prev.get("ok"), prev.get("sha"), prev.get("reason")) != (k.ok, k.sha, k.reason)
+    (h.ok if k.ok else h.warn)(f"{rec['full_name']}: key 1 {'ok' if k.ok else 'missing'} -- {k.reason}")
+    if changed and not dry_run:
+        rec["key1"] = {**k.to_dict(), "since": now()}
+        h.log_usage(tool="org-watch", event="key1", repo=rec["name"], owner=rec["owner"],
+                    ok=k.ok, sha=k.sha, login=k.login, detail=k.reason[:300])
+    return k, changed
+
+
+def check_pending(settings: h.OrgWatchSettings, state: dict[str, Any],
+                  dry_run: bool) -> dict[str, Any]:
+    pending = [r for r in state["repos"].values() if r.get("state") == "pending-approval"]
+    if not pending:
+        return {}
+    h.step(f"Key 1 (approver's signed enablement) for {len(pending)} pending repo(s)")
+    out: dict[str, Any] = {}
+    dirty = False
+    for r in pending:
+        k, changed = check_one(settings, r, dry_run)
+        out[r["name"]] = k.to_dict()
+        dirty = dirty or changed
+    if dirty and not dry_run:
+        save_state(state)
+    return out
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    settings = h.org_watch_settings()
+    state = load_state()
+    hits = [r for r in state["repos"].values() if str(r.get("name", "")).lower() == args.repo.lower()]
+    if not hits:
+        raise h.HarnessError(f"org watch has no repo named {args.repo!r}")
+    k, changed = check_one(settings, hits[0], dry_run=False)
+    if changed:
+        save_state(state)
+    if args.json:
+        sys.stdout.write(json.dumps(k.to_dict(), indent=2) + "\n")
+    return 0 if k.ok else 1
+
+
+# --------------------------------------------------------------------------
+# Key 2: a person on this machine trusts the repo's agent config
+# --------------------------------------------------------------------------
+
+# Files that decide what an agent or a build does in the repo. Their git blob
+# ids (and modes) at the default branch's head make the trust fingerprint: any
+# change to any of them revokes trust until an approver looks again. fnmatch
+# `*` also matches `/`, so `*/CLAUDE.md` is any depth and `.claude/*` the tree.
+TRUST_SURFACE = (
+    "CLAUDE.md", "*/CLAUDE.md", "CLAUDE.local.md", "*/CLAUDE.local.md",
+    "AGENTS.md", "*/AGENTS.md",
+    ".claude/*", ".codex/*", ".agent/*", ".mcp.json", ".envrc",
+    ".githooks/*", ".husky/*", ".gitattributes", ".gitmodules",
+    ".devcontainer/*", ".vscode/*",
+    "Makefile", "*/Makefile", "*.mk", "justfile", "Taskfile.yml",
+    "package.json", "*/package.json", "Package.swift", "*/Package.swift", "project.yml",
+    "Cargo.toml", "*/Cargo.toml", "build.rs", "*/build.rs",
+    "pyproject.toml", "setup.py", "Brewfile", "scripts/*",
+)
+
+
+def surface(settings: h.OrgWatchSettings, repo: Path, ref: str) -> tuple[str, list[str]]:
+    """(sha256 fingerprint, matched paths) of the trust surface at ``ref``.
+
+    Read from git objects, not the working tree: what is trusted is the
+    branch, not whatever happens to be on disk.
+    """
+    p = git("ls-tree", "-r", "-z", "--full-tree", ref, cwd=repo, timeout=120)
+    if p.returncode != 0:
+        raise h.HarnessError(f"git ls-tree {ref} failed in {repo}: {_last_line(p)}")
+    extra = {settings.worker_script, settings.enablement_file}
+    script_dir = str(Path(settings.worker_script).parent)
+    lines, paths = [], []
+    for entry in p.stdout.split("\0"):
+        if not entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        mode, _kind, blob = meta.split()
+        if (path in extra or (script_dir not in ("", ".") and path.startswith(script_dir + "/"))
+                or any(fnmatch.fnmatchcase(path, pat) for pat in TRUST_SURFACE)):
+            lines.append(f"{mode} {blob} {path}")
+            paths.append(path)
+    digest = hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()
+    return digest, sorted(paths)
+
+
+def fetch(repo: Path, branch: str) -> str:
+    """Fetch the default branch; return the remote-tracking ref. Touches no working tree."""
+    ref = f"refs/remotes/origin/{branch}"
+    p = git("fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{branch}:{ref}", cwd=repo)
+    if p.returncode != 0:
+        raise GhApiError(f"git fetch {branch} failed: {_last_line(p)}")
+    return ref
+
+
+def review_required(owner: str, name: str, branch: str) -> tuple[bool, str]:
+    """Does merging into ``branch`` need at least one approving review?
+
+    Rulesets (repo or org) are readable with read access; classic branch
+    protection needs admin, so a 403 there is "cannot tell", which refuses.
+    """
+    b = urllib.parse.quote(branch, safe="")
+    plan_note = ""
+    try:
+        for rule in gh_api(f"repos/{owner}/{name}/rules/branches/{b}") or []:
+            params = rule.get("parameters") or {}
+            if rule.get("type") == "pull_request" and int(
+                    params.get("required_approving_review_count") or 0) >= 1:
+                return True, "a ruleset requires a reviewed pull request"
+    except GhApiError as exc:
+        # GitHub Free offers no branch rules on private repos, and says so.
+        if "Upgrade to GitHub Pro" in str(exc):
+            plan_note = (" (GitHub offers no branch rules for this private repo on its "
+                         "current plan: a paid plan, or a public repo, is needed)")
+    except (AttributeError, ValueError):
+        pass
+    try:
+        prot = gh_api(f"repos/{owner}/{name}/branches/{b}/protection/required_pull_request_reviews")
+    except GhApiError as exc:
+        return False, f"cannot read branch protection ({exc})"
+    if isinstance(prot, dict) and int(prot.get("required_approving_review_count") or 0) >= 1:
+        return True, "branch protection requires a reviewed pull request"
+    return False, f"{branch} does not require a reviewed pull request{plan_note}"
+
+
+def load_managed() -> list[dict[str, Any]]:
+    path = h.managed_repos_path()
+    if not path.exists():
+        return []
+    try:
+        data = yaml.safe_load(path.read_text()) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        # Never rewrite a file we could not read: that would drop its entries.
+        raise h.HarnessError(f"cannot read {path}: {exc}. Fix it by hand.") from exc
+    repos = data.get("repos") if isinstance(data, dict) else None
+    if not isinstance(repos, list):
+        raise h.HarnessError(f"{path} has no `repos:` list; fix it by hand")
+    return repos
+
+
+def save_managed(repos: list[dict[str, Any]]) -> None:
+    header = ("# Written by bin/org-watch: trusted repos only. Machine-owned: do not edit.\n"
+              "# To take a repo over by hand, add it to config/repos.yaml; that entry wins.\n")
+    write_atomic(h.managed_repos_path(),
+                 header + yaml.safe_dump({"repos": repos}, sort_keys=False, width=100))
+
+
+def post_register(settings: h.OrgWatchSettings, name: str) -> None:
+    """Follow-ups for a newly trusted repo (e.g. indexing). Loud on failure; trust stands."""
+    for template in settings.post_register:
+        argv = shlex.split(template.replace("{name}", name))
+        try:
+            p = subprocess.run(argv, cwd=str(h.harness_root()), capture_output=True,
+                               text=True, timeout=900)
+            ok, why = p.returncode == 0, (_last_line(p) if p.returncode else "")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            ok, why = False, str(exc)
+        if not ok:
+            h.warn(f"post_register `{template}` failed for {name}: {why}")
+        h.log_usage(tool="org-watch", event="post-register", repo=name, ok=ok,
+                    command=template, detail=why[:300])
+
+
+def find_repo(state: dict[str, Any], name: str) -> tuple[str, dict[str, Any]]:
+    for gid, rec in state["repos"].items():
+        if str(rec.get("name", "")).lower() == name.lower():
+            return gid, rec
+    raise h.HarnessError(f"org watch has no repo named {name!r}")
+
+
+def cmd_trust(args: argparse.Namespace) -> int:
+    """Key 2. Interactive on purpose: an agent driving a shell has no terminal,
+    so it cannot approve a repo, whatever it is told to do."""
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        raise h.HarnessError("trust needs a person at a terminal; it never runs unattended")
+    settings = h.org_watch_settings()
+    if not settings.enabled:
+        raise h.HarnessError("org watch is off (org_watch.enabled is not true)")
+    state = load_state()
+    gid, rec = find_repo(state, args.repo)
+    if rec.get("state") != "pending-approval":
+        raise h.HarnessError(f"{rec['full_name']} is {rec.get('state')}, not pending-approval")
+    owner, name, branch = rec["owner"], rec["name"], str(rec.get("branch") or "")
+    if not branch:
+        raise h.HarnessError(f"{rec['full_name']}: default branch unknown; run a tick first")
+
+    try:
+        me = str((gh_api("user") or {}).get("login") or "")
+    except GhApiError as exc:
+        raise h.HarnessError(f"cannot tell who is logged in to gh: {exc}") from exc
+    if not settings.is_approver(me):
+        raise h.HarnessError(f"gh is logged in as {me or 'nobody'}, who is not an approver")
+
+    k1, changed = check_one(settings, rec, dry_run=False)
+    if changed:
+        save_state(state)
+    if not k1.ok:
+        raise h.HarnessError(f"key 1 is missing: {k1.reason}")
+    protected, why = review_required(owner, name, branch)
+    if not protected and not settings.allow_unprotected_branches:
+        raise h.HarnessError(f"refused: {why}. Require a reviewed pull request on {branch} "
+                             "first, or set org_watch.allow_unprotected_branches: true to accept "
+                             "an unprotected branch with direct-push detection.")
+
+    src = Path(rec["path"])
+    try:
+        ref = fetch(src, branch)
+    except GhApiError as exc:
+        raise h.HarnessError(str(exc)) from exc
+    head = git("rev-parse", ref, cwd=src).stdout.strip()
+    if git("merge-base", "--is-ancestor", k1.sha, ref, cwd=src).returncode != 0:
+        raise h.HarnessError(f"the enablement commit {k1.sha[:8]} is not on {branch}")
+    digest, paths = surface(settings, src, ref)
+
+    h.step(f"Trust {rec['full_name']} at {branch} {head[:8]}")
+    h.info(f"  key 1      {k1.reason}")
+    if protected:
+        h.info(f"  review     {why}")
+    else:
+        h.warn(f"  review     NOT REQUIRED: {why}")
+        h.warn("             Accepted only because allow_unprotected_branches is on. A worker "
+               "could push straight")
+        h.warn(f"             to {branch}; every unattended run is checked for that, and "
+               "trust is revoked if it happens.")
+    h.info(f"  policy     issues by {', '.join(k1.policy['issue_authors'])} "
+           f"labelled {k1.policy['label']!r}; up to ${k1.policy['daily_usd']:g} and "
+           f"{k1.policy['daily_runs']} runs a day")
+    worker = h.worker_of(k1.policy)
+    if worker["kind"] == "standard":
+        h.info(f"  worker     standard, base {worker['base_branch'] or branch}, "
+               f"gate {worker['gate'] or 'none'}")
+    else:
+        h.info(f"  worker     script ({settings.worker_script})")
+    h.info(f"  surface    {len(paths)} file(s), fingerprint {digest[:12]}. Read them before "
+           "you trust them:")
+    for path in paths:
+        h.info(f"               {path}")
+    h.info(f"  checkout   {src}")
+    sys.stderr.write(f"\nType the repo name ({name}) to trust it, anything else to stop: ")
+    sys.stderr.flush()
+    if input().strip() != name:
+        h.warn("not trusted; nothing changed")
+        return 1
+
+    workspace = h.load_config().workspace_root
+    dest = workspace / name
+    if src.resolve() != dest.resolve():
+        if dest.exists() or dest.is_symlink():
+            raise h.HarnessError(f"{dest} already exists; move it away, then trust again")
+        workspace.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dest))
+    managed = [m for m in load_managed() if str(m.get("github_id")) != gid]
+    managed.append({"name": name, "remote": rec["remote"], "branch": branch, "github_id": gid,
+                    "owner": owner, "trusted_at": now()})
+    save_managed(managed)
+    rec.update(state="trusted", since=now(), path=str(dest), revoked=None,
+               key2={"fingerprint": digest, "commit": head, "files": len(paths),
+                     "by": me, "at": now(), "unprotected": not protected})
+    rec.pop("suspended", None)
+    save_state(state)
+    h.log_usage(tool="org-watch", event="trust", repo=name, owner=owner, ok=True, by=me,
+                commit=head, fingerprint=digest, unprotected=not protected)
+    h.ok(f"{rec['full_name']} trusted by {me}; now at {dest}")
+    post_register(settings, name)
+    return 0
+
+
+def revoke(rec: dict[str, Any], gid: str, why: str) -> None:
+    """Back to pending-approval. The checkout stays where it is, but it leaves the
+    repos list, so sync stops pulling into it and the index stops reading it."""
+    managed = load_managed()
+    kept = [m for m in managed if str(m.get("github_id")) != gid]
+    if kept != managed:
+        save_managed(kept)
+    rec.update(state="pending-approval", since=now(), revoked={"why": why, "at": now()})
+    rec.pop("key2", None)
+    rec.pop("suspended", None)
+    h.warn(f"{rec['full_name']}: TRUST REVOKED -- {why}. An approver must run "
+           f"`bin/org-watch trust --repo {rec['name']}` again.")
+    h.log_usage(tool="org-watch", event="revoke", repo=rec["name"], owner=rec["owner"],
+                ok=False, detail=why[:300])
+
+
+def check_trusted(settings: h.OrgWatchSettings, state: dict[str, Any],
+                  dry_run: bool) -> dict[str, Any]:
+    """Each tick: both keys still hold for every trusted repo, or trust is revoked.
+
+    A definite change (key 1 gone, fingerprint moved) revokes. A check that
+    cannot run (API or network error) suspends instead: no worker may run
+    while suspended, and the next good check lifts it without a human.
+    """
+    trusted = [(g, r) for g, r in state["repos"].items() if r.get("state") == "trusted"]
+    if not trusted:
+        return {}
+    h.step(f"Re-checking {len(trusted)} trusted repo(s)")
+    out: dict[str, Any] = {}
+    for gid, rec in trusted:
+        before = json.dumps(rec, sort_keys=True)
+        k1, _ = check_one(settings, rec, dry_run)
+        verdict, why = "ok", ""
+        if k1.error:
+            verdict, why = "suspended", k1.reason
+        elif not k1.ok:
+            verdict, why = "revoked", f"key 1: {k1.reason}"
+        else:
+            try:
+                ref = fetch(Path(rec["path"]), rec["branch"])
+                digest, _paths = surface(settings, Path(rec["path"]), ref)
+                if digest != rec["key2"]["fingerprint"]:
+                    verdict, why = "revoked", "the trust surface changed (agent config or build files)"
+            except (GhApiError, h.HarnessError) as exc:
+                verdict, why = "suspended", f"could not check: {exc}"
+        out[rec["name"]] = {"verdict": verdict, "why": why}
+        if verdict == "ok":
+            (h.ok)(f"{rec['full_name']}: both keys hold")
+        else:
+            h.warn(f"{rec['full_name']}: {verdict} -- {why}")
+        if dry_run:
+            continue
+        if verdict == "revoked":
+            revoke(rec, gid, why)
+        elif verdict == "suspended":
+            if (rec.get("suspended") or {}).get("why") != why:
+                rec["suspended"] = {"why": why, "at": now()}
+                h.log_usage(tool="org-watch", event="suspend", repo=rec["name"], ok=False,
+                            detail=why[:300])
+        elif rec.pop("suspended", None) is not None:
+            h.log_usage(tool="org-watch", event="resume", repo=rec["name"], ok=True)
+        if json.dumps(rec, sort_keys=True) != before:
+            save_state(state)
+    return out
+
+
+def cmd_revoke(args: argparse.Namespace) -> int:
+    """Take trust away. Never needs a person: reducing trust is always safe."""
+    state = load_state()
+    gid, rec = find_repo(state, args.repo)
+    if rec.get("state") != "trusted":
+        h.info(f"{rec['full_name']} is {rec.get('state')}; nothing to revoke")
+        return 0
+    revoke(rec, gid, args.why)
+    save_state(state)
+    return 0
+
+
+# --------------------------------------------------------------------------
+# launchd, off, on, status
+# --------------------------------------------------------------------------
+
+ORG_LABEL = "local.agent-harness.org-watch"
+WATCH_PREFIX = "local.agent-harness.watch."
+
+
+def agents_dir() -> Path:
+    return Path(os.environ.get("HARNESS_LAUNCH_AGENTS_DIR")
+                or Path.home() / "Library" / "LaunchAgents")
+
+
+def launchctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([os.environ.get("HARNESS_LAUNCHCTL", "launchctl"), *args],
+                          capture_output=True, text=True, timeout=60)
+
+
+def domain() -> str:
+    return f"gui/{os.getuid()}"
+
+
+def loaded(label: str) -> bool:
+    return launchctl("print", f"{domain()}/{label}").returncode == 0
+
+
+def bootout(label: str) -> bool:
+    """Unload and WAIT: bootout returns before the label is free (bin/issue-watch trap 3)."""
+    launchctl("bootout", f"{domain()}/{label}")
+    for _ in range(30):
+        if not loaded(label):
+            return True
+        time.sleep(1)
+    return False
+
+
+def managed_plists() -> list[Path]:
+    """Watch plists org watch installed (they run bin/watch-tick). Hand-made ones are never touched."""
+    out = []
+    for f in sorted(agents_dir().glob(f"{WATCH_PREFIX}*.plist")):
+        try:
+            if "watch-tick" in f.read_text():
+                out.append(f)
+        except OSError:
+            continue
+    return out
+
+
+def org_plist() -> Path:
+    return agents_dir() / f"{ORG_LABEL}.plist"
+
+
+def stop_path() -> Path:
+    return state_dir() / "STOP"
+
+
+def process_start(pid: int) -> str:
+    p = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True)
+    return p.stdout.strip()
+
+
+def running_workers() -> list[tuple[Path, dict[str, Any], bool]]:
+    """(file, record, alive) for each run watch-tick recorded. Alive means the same
+    process: pid AND start time match, so a reused pid is never mistaken for it."""
+    out = []
+    for f in sorted((state_dir() / "running").glob("*.json")):
+        try:
+            rec = json.loads(f.read_text())
+            pid = int(rec["pid"])
+        except (OSError, ValueError, KeyError):
+            continue
+        out.append((f, rec, bool(rec.get("lstart")) and process_start(pid) == rec["lstart"]))
+    return out
+
+
+def group_alive(pgid: int) -> bool:
+    """Any live, non-zombie process in the group. A killed process stays a zombie
+    until its parent reaps it, and the platforms disagree on how to report one:
+    killpg(pgid, 0) answers EPERM on macOS, and Linux pgrep lists zombies. So
+    read ps and skip state Z, which behaves the same on both."""
+    p = subprocess.run(["ps", "-A", "-o", "pgid=,stat="], capture_output=True, text=True)
+    for line in p.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == str(pgid) and not parts[1].startswith("Z"):
+            return True
+    return False
+
+
+def kill_worker(pid: int) -> bool:
+    for sig, wait in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass  # gone, or zombies only: group_alive decides
+        for _ in range(wait * 10):
+            if not group_alive(pid):
+                return True
+            time.sleep(0.1)
+    return False
+
+
+def cmd_off(args: argparse.Namespace) -> int:
+    """Stop everything now, and keep it stopped across reboots."""
+    stop_path().parent.mkdir(parents=True, exist_ok=True)
+    stop_path().write_text(f"{now()} {args.why}\n")
+    h.ok(f"wrote {stop_path()}: no tick or run starts while it exists, reboots included")
+    problems = []
+    for label in [ORG_LABEL] + [f.stem for f in managed_plists()]:
+        if loaded(label):
+            if bootout(label):
+                h.ok(f"unloaded {label}")
+            else:
+                problems.append(f"{label} still loaded after 30s")
+    for f, rec, alive in running_workers():
+        if not alive:
+            f.unlink(missing_ok=True)
+            continue
+        if kill_worker(int(rec["pid"])):
+            h.ok(f"stopped the {rec.get('repo')} run (process group {rec['pid']})")
+            f.unlink(missing_ok=True)
+        else:
+            problems.append(f"{rec.get('repo')} run (process group {rec['pid']}) survived SIGKILL")
+    h.log_usage(tool="org-watch", event="off", ok=not problems, why=args.why,
+                detail="; ".join(problems)[:300])
+    for problem in problems:
+        h.error(problem)
+    if not problems:
+        h.ok("org watch is off. Worktrees and checkouts were left as they are, for review.")
+    return 1 if problems else 0
+
+
+def cmd_on(args: argparse.Namespace) -> int:
+    settings = h.org_watch_settings()
+    if not settings.enabled:
+        raise h.HarnessError("org_watch.enabled is not true in config/harness.yaml; set it first")
+    stop_path().unlink(missing_ok=True)
+    h.ok("removed the STOP file")
+    for f in ([org_plist()] if org_plist().exists() else []) + managed_plists():
+        if not loaded(f.stem):
+            p = launchctl("bootstrap", domain(), str(f))
+            (h.ok if p.returncode == 0 else h.warn)(
+                f"{'loaded' if p.returncode == 0 else 'could not load'} {f.stem}")
+    h.log_usage(tool="org-watch", event="on", ok=True)
+    return 0
+
+
+def today_runs() -> dict[str, dict[str, Any]]:
+    path = state_dir() / "runs.jsonl"
+    out: dict[str, dict[str, Any]] = {}
+    if not path.exists():
+        return out
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    for line in path.read_text().splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            out.setdefault("?", {"runs": 0, "usd": 0.0})["corrupt"] = True
+            continue
+        if not str(row.get("ts", "")).startswith(day) or row.get("outcome") != "ran":
+            continue
+        t = out.setdefault(str(row.get("repo")), {"runs": 0, "usd": 0.0, "unknown": False})
+        t["runs"] += 1
+        if row.get("cost_usd") is None:
+            t["unknown"] = True
+        else:
+            t["usd"] += float(row["cost_usd"])
+    return out
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    settings = h.org_watch_settings()
+    state = load_state()
+    stop = stop_path().read_text().strip() if stop_path().exists() else ""
+    h.step("Org watch")
+    h.info(f"  enabled     {settings.enabled}")
+    if stop:
+        h.warn(f"  STOPPED     {stop}  (bin/org-watch on to resume)")
+    h.info(f"  job         {ORG_LABEL}: "
+           f"{'loaded' if loaded(ORG_LABEL) else 'not loaded'}"
+           f"{'' if org_plist().exists() else ' (not installed)'}")
+    last = state_dir() / "last-tick"
+    if last.exists():
+        age = int(time.time() - last.stat().st_mtime)
+        h.info(f"  last tick   {age}s ago")
+        if settings.enabled and not stop and age > 2 * settings.interval:
+            h.warn(f"  last tick is older than 2x the interval ({settings.interval}s): "
+                   "launchd may not be firing")
+    else:
+        h.info("  last tick   never")
+    slots_busy = 0
+    sd = h.harness_root() / "var" / "watch-slots"
+    for i in range(settings.limits.max_concurrent_ticks):
+        f = sd / f"slot-{i}.lock"
+        if f.exists():
+            with f.open("a") as fh:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    slots_busy += 1
+    h.info(f"  slots       {slots_busy}/{settings.limits.max_concurrent_ticks} busy")
+    runs = today_runs()
+    if "?" in runs:
+        h.warn("  runs.jsonl has unreadable lines: every budget counts as spent")
+    alive: dict[str, list[dict[str, Any]]] = {}
+    for _f, rec, ok in running_workers():
+        if ok:
+            alive.setdefault(str(rec.get("repo")), []).append(rec)
+    watches = {f.stem.removeprefix(WATCH_PREFIX) for f in managed_plists()}
+    rows = []
+    for rec in sorted(state["repos"].values(), key=lambda r: r.get("full_name", "")):
+        name = rec.get("name", "?")
+        flags = []
+        if rec.get("suspended"):
+            flags.append("suspended")
+        if (rec.get("key2") or {}).get("unprotected"):
+            flags.append("unprotected")
+        if (rec.get("key1") or {}).get("ok"):
+            flags.append("key1")
+        if name in watches:
+            flags.append("watch " + ("loaded" if loaded(WATCH_PREFIX + name) else "not loaded"))
+        lanes = sorted(split_lane(w)[1] for w in watches if split_lane(w)[0] == name
+                       and split_lane(w)[1])
+        if lanes:
+            flags.append("lanes " + ",".join(["0", *map(str, lanes)]))
+        for run in sorted(alive.get(name, []), key=lambda r: int(r.get("lane") or 0)):
+            flags.append(f"RUNNING pid {run['pid']}"
+                         + (f" (lane {run['lane']})" if run.get("lane") else ""))
+        t = runs.get(name)
+        spend = (f"{t['runs']} run(s) ${t['usd']:.2f}" + (" +unknown" if t.get("unknown") else "")
+                 if t else "")
+        rows.append((rec.get("full_name", name), rec.get("state", "?"), ", ".join(flags), spend))
+    if rows:
+        w = max(len(r[0]) for r in rows)
+        h.step("Repos")
+        for full, st, flags, spend in rows:
+            h.info(f"  {full.ljust(w)}  {st:17} {flags:40} {spend}")
+    else:
+        h.info("  no repos yet")
+    if args.json:
+        sys.stdout.write(json.dumps({"enabled": settings.enabled, "stopped": bool(stop),
+                                     "slots_busy": slots_busy, "running": sorted(alive),
+                                     "repos": state["repos"], "today": runs}, indent=2) + "\n")
+    return 0
+
+
+def real_binary(name: str) -> str:
+    """Absolute path of a real binary; never a session shim that dies with the shell."""
+    home = Path.home() / ".local" / "bin" / name
+    found = str(home) if home.exists() and os.access(home, os.X_OK) else (shutil.which(name) or "")
+    if not found:
+        raise h.HarnessError(f"{name} is not installed")
+    tmp = os.environ.get("TMPDIR", "/tmp").rstrip("/")
+    if found.startswith(("/var/folders/", "/private/var/folders/", "/tmp/", tmp + "/")):
+        raise h.HarnessError(f"{name} resolves to a session shim ({found}) that launchd will "
+                             "not find; install the real CLI or link it into ~/.local/bin")
+    return found
+
+
+def launchd_path() -> str:
+    dirs: list[str] = []
+    for b in ("gh", "git", "uv", "claude"):
+        d = str(Path(real_binary(b)).parent)
+        if d not in dirs:
+            dirs.append(d)
+    return ":".join(dirs + [str(Path.home() / ".local" / "bin"), "/usr/bin", "/bin",
+                            "/usr/sbin", "/sbin"])
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    settings = h.org_watch_settings()
+    if not settings.enabled:
+        raise h.HarnessError("org_watch.enabled is not true; nothing to install")
+    path_value = launchd_path()
+    probe = subprocess.run(["env", "-i", f"PATH={path_value}", f"HOME={Path.home()}",
+                            f"USER={os.environ.get('USER') or os.getlogin()}",
+                            "gh", "auth", "status"], capture_output=True, text=True, timeout=60)
+    if probe.returncode != 0:
+        raise h.HarnessError("gh is not authenticated in a launchd-shaped environment: gh auth login")
+    h.ok("gh authenticates under a launchd-shaped environment")
+    template = h.harness_root() / "launchd" / f"{ORG_LABEL}.plist.template"
+    text = template.read_text()
+    for key, value in {"__HARNESS_ROOT__": str(h.harness_root()), "__PATH__": path_value,
+                       "__USER__": os.environ.get("USER") or os.getlogin(),
+                       "__HOME__": str(Path.home()),
+                       "__TMPDIR__": os.environ.get("TMPDIR", "/tmp"),
+                       "__INTERVAL__": str(settings.interval)}.items():
+        text = text.replace(key, value)
+    target = org_plist()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if loaded(ORG_LABEL) and not bootout(ORG_LABEL):
+        raise h.HarnessError(f"{ORG_LABEL} is still loaded after 30s; nothing changed")
+    write_atomic(target, text)
+    try:
+        with target.open("rb") as fh:
+            plistlib.load(fh)
+    except (plistlib.InvalidFileException, ValueError) as exc:
+        raise h.HarnessError(f"generated plist is invalid: {target}: {exc}") from exc
+    state_dir().mkdir(parents=True, exist_ok=True)
+    p = launchctl("bootstrap", domain(), str(target))
+    if p.returncode != 0:
+        raise h.HarnessError(f"launchctl bootstrap failed: {p.stderr.strip()}")
+    h.ok(f"loaded {ORG_LABEL}: a tick every {settings.interval}s (RunAtLoad fires one now)")
+    h.log_usage(tool="org-watch", event="install", ok=True)
+    return 0
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    """Remove the org-watch job and every managed watch. State and checkouts stay."""
+    for f in [org_plist()] + managed_plists():
+        if loaded(f.stem) and not bootout(f.stem):
+            raise h.HarnessError(f"{f.stem} is still loaded after 30s; stopped there")
+        f.unlink(missing_ok=True)
+        h.ok(f"removed {f.stem}")
+    h.log_usage(tool="org-watch", event="uninstall", ok=True)
+    return 0
+
+
+def split_lane(watch: str) -> tuple[str, int]:
+    """'app+lane2' -> ('app', 2); 'app' -> ('app', 0)."""
+    base, sep, lane = watch.rpartition("+lane")
+    return (base, int(lane)) if sep and lane.isdigit() else (watch, 0)
+
+
+def reconcile_watches(settings: h.OrgWatchSettings, state: dict[str, Any],
+                      dry_run: bool) -> dict[str, str]:
+    """Each trusted repo has a managed watch, up to the cap; no other repo has one.
+    A standard-worker repo also has one extra lane job per worker lane above 1."""
+    every = {f.stem.removeprefix(WATCH_PREFIX): f for f in managed_plists()}
+    have = {n: f for n, f in every.items() if not split_lane(n)[1]}
+    lanes_have = {n for n in every if split_lane(n)[1]}
+    want = {r["name"]: r for r in state["repos"].values()
+            if r.get("state") == "trusted" and not r.get("suspended")}
+    out: dict[str, str] = {}
+    issue_watch = str(h.harness_root() / "bin" / "issue-watch")
+    for name, f in have.items():
+        if name in want or any(r.get("name") == name and r.get("state") == "trusted"
+                               for r in state["repos"].values()):
+            continue  # a suspended repo keeps its watch; watch-tick refuses while suspended
+        out[name] = "would-remove" if dry_run else "removed"
+        if not dry_run:
+            p = subprocess.run([issue_watch, "uninstall", "--name", name],
+                               capture_output=True, text=True, timeout=120)
+            ok = p.returncode == 0
+            (h.ok if ok else h.warn)(f"{name}: {'removed' if ok else 'could not remove'} "
+                                     "its watch (no longer trusted)")
+            h.log_usage(tool="org-watch", event="unwatch", repo=name, ok=ok,
+                        detail=(p.stderr or "")[-300:])
+    count = len([n for n in have if n in want])
+    for name, rec in sorted(want.items()):
+        try:
+            worker = h.worker_of((rec.get("key1") or {}).get("policy") or {})
+        except h.HarnessError as exc:
+            out[name] = "bad-policy"
+            h.warn(f"{name}: {exc}; no watch installed")
+            continue
+        if name in have:
+            continue
+        if count >= settings.limits.max_managed_watches:
+            out[name] = "capped"
+            h.warn(f"{name}: trusted, but max_managed_watches "
+                   f"({settings.limits.max_managed_watches}) is reached; no watch")
+            continue
+        script = "@standard" if worker["kind"] == "standard" else settings.worker_script
+        if worker["kind"] == "script" and not os.access(Path(rec["path"]) / script, os.X_OK):
+            out[name] = "no-script"
+            h.warn(f"{name}: trusted, but {settings.worker_script} is missing or not executable")
+            continue
+        if dry_run:
+            out[name] = "would-install"
+            continue
+        p = subprocess.run([issue_watch, "install", "--repo", rec["path"], "--managed-by",
+                            "org-watch", "--script", script,
+                            "--interval", str(settings.worker_interval), "--name", name],
+                           capture_output=True, text=True, timeout=300)
+        ok = p.returncode == 0
+        out[name] = "installed" if ok else "install-failed"
+        count += ok
+        (h.ok if ok else h.warn)(f"{name}: {'watch installed' if ok else 'watch install failed'}"
+                                 + ("" if ok else f" -- {(p.stderr or '').strip()[-300:]}"))
+        h.log_usage(tool="org-watch", event="watch", repo=name, ok=ok,
+                    detail=(p.stderr or "")[-300:])
+    out.update(reconcile_lanes(settings, want, set(have) | {n for n, v in out.items()
+                                                           if v == "installed"},
+                               lanes_have, dry_run))
+    return out
+
+
+def reconcile_lanes(settings: h.OrgWatchSettings, want: dict[str, dict[str, Any]],
+                    watched: set[str], lanes_have: set[str], dry_run: bool) -> dict[str, str]:
+    """Lane N (1-3) of a repo exists while the repo has a watch, runs the standard
+    worker, and N < h.worker_lanes. Every other lane job is removed. Lanes do not
+    count against max_managed_watches: max_concurrent_ticks bounds the runs."""
+    out: dict[str, str] = {}
+    issue_watch = str(h.harness_root() / "bin" / "issue-watch")
+    wanted: dict[str, tuple[dict[str, Any], int]] = {}
+    for name in watched:
+        rec = want.get(name)
+        if rec is None:
+            continue
+        policy = (rec.get("key1") or {}).get("policy") or {}
+        try:
+            if h.worker_of(policy)["kind"] != "standard":
+                continue
+        except h.HarnessError:
+            continue
+        for lane in range(1, h.worker_lanes(settings, policy)):
+            wanted[f"{name}+lane{lane}"] = (rec, lane)
+    for watch in sorted(lanes_have - set(wanted)):
+        out[watch] = "would-remove" if dry_run else "removed"
+        if dry_run:
+            continue
+        p = subprocess.run([issue_watch, "uninstall", "--name", watch],
+                           capture_output=True, text=True, timeout=120)
+        ok = p.returncode == 0
+        (h.ok if ok else h.warn)(f"{watch}: {'removed' if ok else 'could not remove'} "
+                                 "the lane (above the repo's worker lanes, or no watch)")
+        h.log_usage(tool="org-watch", event="unwatch", repo=split_lane(watch)[0],
+                    lane=split_lane(watch)[1], ok=ok, detail=(p.stderr or "")[-300:])
+    for watch, (rec, lane) in sorted(wanted.items()):
+        if watch in lanes_have:
+            continue
+        if dry_run:
+            out[watch] = "would-install"
+            continue
+        p = subprocess.run([issue_watch, "install", "--repo", rec["path"], "--managed-by",
+                            "org-watch", "--script", "@standard", "--lane", str(lane),
+                            "--interval", str(settings.worker_interval), "--name", rec["name"]],
+                           capture_output=True, text=True, timeout=300)
+        ok = p.returncode == 0
+        out[watch] = "installed" if ok else "install-failed"
+        (h.ok if ok else h.warn)(f"{watch}: {'lane installed' if ok else 'lane install failed'}"
+                                 + ("" if ok else f" -- {(p.stderr or '').strip()[-300:]}"))
+        h.log_usage(tool="org-watch", event="watch", repo=rec["name"], lane=lane, ok=ok,
+                    detail=(p.stderr or "")[-300:])
+    return out
+
+
+# Breaks a large ask into single-goal issues the standard worker can take.
+ISSUE_SKILL = ".claude/skills/plan-issues/SKILL.md"
+ISSUE_TEMPLATE = ".github/ISSUE_TEMPLATE/agent-task.md"
+# How engineers give the worker an issue. GitHub reads any of these locations.
+CONTRIBUTING = "CONTRIBUTING.md"
+CONTRIBUTING_AT = ("CONTRIBUTING.md", ".github/CONTRIBUTING.md", "docs/CONTRIBUTING.md")
+# Outside TRUST_SURFACE: adding only these asks for no new trust.
+NOT_SURFACE = (ISSUE_TEMPLATE, CONTRIBUTING)
+
+
+def cmd_scaffold(args: argparse.Namespace) -> int:
+    """Draft missing worker files on a new branch. Never commits:
+    key 1 is an approver's OWN signed commit, so the commit is theirs to make."""
+    settings = h.org_watch_settings()
+    repo = Path(args.repo).expanduser().resolve()
+    if not (repo / ".git").exists():
+        raise h.HarnessError(f"not a git checkout: {repo}")
+    if git("status", "--porcelain", cwd=repo).stdout.strip():
+        raise h.HarnessError(f"{repo} has uncommitted changes; commit or stash them first")
+    src = h.harness_root() / "examples" / "acme" / "org-watch"
+    enable = repo / settings.enablement_file
+    poll = repo / settings.worker_script
+    skill = repo / ISSUE_SKILL
+    template = repo / ISSUE_TEMPLATE
+    contributing = next((repo / c for c in CONTRIBUTING_AT if (repo / c).exists()), None)
+    if contributing and "agent worker" not in contributing.read_text().lower():
+        h.warn(f"{contributing.relative_to(repo)} exists and does not mention the agent worker: "
+               f"copy the worker section from {src / 'CONTRIBUTING.md'} into it by hand")
+    # Decide before switching: a repo with every file needs no branch at all.
+    if (enable.exists() and skill.exists() and template.exists() and contributing
+            and (poll.exists() or not args.custom_poll)):
+        h.info("requested files already exist; nothing written")
+        return 0
+    branch = args.branch
+    if git("rev-parse", "-q", "--verify", f"refs/heads/{branch}", cwd=repo).returncode == 0:
+        raise h.HarnessError(f"branch {branch} already exists in {repo}: merge or delete it, "
+                             "or pass --branch NAME")
+    p = git("switch", "-c", branch, cwd=repo)
+    if p.returncode != 0:
+        raise h.HarnessError(f"git switch -c {branch}: {p.stderr.strip()}")
+    wrote = []
+    if not enable.exists():
+        text = (src / "autonomy.yaml").read_text()
+        authors = ", ".join(settings.approvers) or "your-login"
+        text = text.replace("issue_authors: [alice, bob]", f"issue_authors: [{authors}]")
+        text = text.replace("Fictional example (Acme).", "Written by bin/org-watch scaffold.")
+        if args.custom_poll:
+            text = text.replace("kind: standard", "kind: script")
+        enable.parent.mkdir(parents=True, exist_ok=True)
+        enable.write_text(text)
+        wrote.append(settings.enablement_file)
+    if args.custom_poll and not poll.exists():
+        poll.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src / "poll", poll)
+        poll.chmod(0o755)
+        wrote.append(settings.worker_script)
+    if not skill.exists():
+        skill.parent.mkdir(parents=True, exist_ok=True)
+        text = (src / "plan-issues" / "SKILL.md").read_text()
+        skill.write_text(text.replace(".agent/autonomy.yaml", settings.enablement_file))
+        wrote.append(ISSUE_SKILL)
+    if not template.exists():
+        template.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src / "agent-task.md", template)
+        wrote.append(ISSUE_TEMPLATE)
+    if contributing is None:
+        text = (src / "CONTRIBUTING.md").read_text()
+        (repo / CONTRIBUTING).write_text(text.replace(".agent/autonomy.yaml", settings.enablement_file))
+        wrote.append(CONTRIBUTING)
+    for f in wrote:
+        h.ok(f"wrote {f}")
+    h.info("")
+    h.info("Next, as an approver (" + (", ".join(settings.approvers) or "none set") + "):")
+    if settings.enablement_file in wrote:
+        read = ("the enablement file and poll" if settings.worker_script in wrote
+                else "the enablement file")
+        h.info(f"  1. Read {read}. Edit issue_authors, label, limits and worker.")
+        if ISSUE_TEMPLATE in wrote:
+            h.info(f"     Review {ISSUE_TEMPLATE} and {CONTRIBUTING} for engineers.")
+        message = "Enable unattended work"
+    else:
+        h.info(f"  1. Read {', '.join(wrote)}. Tune it for this repo if needed.")
+        message = "Add files for unattended work"
+    h.info(f"  2. git -C {repo} add -A && git -C {repo} commit -S -m '{message}'")
+    h.info("     (-S: key 1 needs a signed commit, with an email linked to your GitHub account)")
+    h.info(f"  3. Push {branch}, open a pull request, merge it to the default branch.")
+    if any(f not in NOT_SURFACE for f in wrote):
+        h.info(f"  4. bin/org-watch trust --repo {repo.name}   (at a terminal: key 2)")
+    if ISSUE_SKILL in wrote:
+        h.info(f"     {ISSUE_SKILL} is agent config: on a trusted repo the next tick")
+        h.info("     revokes trust when it reaches the default branch. Run trust again then.")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# The watch list: org_watch.repos, edited in place
+# --------------------------------------------------------------------------
+#
+# config/harness.yaml and config/answers.yaml both carry the list, and both hold
+# comments a person wrote. save_yaml would drop them, so the edit is textual: only
+# the lines of `repos:` inside the top-level `org_watch:` block change. The result
+# is parsed again and must equal the old file with just that list changed, or
+# nothing is written.
+
+_indent, _quiet, _value_end = h.yaml_indent, h.yaml_quiet, h.yaml_value_end
+
+
+def _scalar(slug: str) -> str:
+    return slug if yaml.safe_load(slug) == slug else json.dumps(slug)
+
+
+def set_watch_list(text: str, repos: list[str], where: str) -> str:
+    """`text` with org_watch.repos set to `repos`, every other line kept."""
+    lines = text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    top = [i for i, line in enumerate(lines) if re.match(r"org_watch:\s*(#.*)?$", line.rstrip("\n"))]
+    if len(top) != 1:
+        raise h.HarnessError(f"{where}: no top-level `org_watch:` block to edit"
+                             if not top else f"{where}: `org_watch:` appears {len(top)} times")
+    block_end = _value_end(lines, top[0], 0)
+    body = [i for i in range(top[0] + 1, block_end) if not _quiet(lines[i])]
+    if not body:
+        raise h.HarnessError(f"{where}: `org_watch:` is empty or not a block mapping; "
+                             "edit it by hand")
+    pad = " " * _indent(lines[body[0]])
+
+    def key_line(key: str) -> int | None:
+        rx = re.compile(re.escape(pad) + re.escape(key) + r":(\s|$)")
+        hits = [i for i in body if rx.match(lines[i])]
+        return hits[0] if hits else None
+
+    def items(at: int | None) -> list[str]:
+        """The `- ` item lines of a block-style list value, else []."""
+        if at is None or lines[at].rstrip("\n")[len(pad):].split(":", 1)[1].split("#")[0].strip():
+            return []
+        return [lines[i] for i in range(at + 1, _value_end(lines, at, len(pad)))
+                if not _quiet(lines[i])]
+
+    at, owners = key_line("repos"), key_line("owners")
+    # Block style when this list, or else owners, is written that way: an
+    # emptied list (`[]`) then goes back to the file's own style when it refills.
+    model = items(at) or items(owners)
+    flow = "[" + ", ".join(_scalar(r) for r in repos) + "]"
+    comment = None
+    if at is None:
+        pos = end = _value_end(lines, owners, len(pad)) if owners is not None else body[-1] + 1
+    else:
+        pos, end = at, _value_end(lines, at, len(pad))
+        rest = lines[at].rstrip("\n")[len(pad) + len("repos:"):]
+        comment = re.search(r"\s+#.*$", rest) if rest.strip().startswith("[") else None
+    if model and repos:
+        ipad = " " * _indent(model[0])
+        new = [f"{pad}repos:\n"] + [f"{ipad}- {_scalar(r)}\n" for r in repos]
+    else:
+        new = [f"{pad}repos: {flow}{comment.group(0) if comment else ''}\n"]
+    out = "".join(lines[:pos] + new + lines[end:])
+
+    # The edit must change exactly one thing.
+    before = yaml.safe_load(text) or {}
+    after = yaml.safe_load(out) or {}
+    expect = json.loads(json.dumps(before))
+    expect["org_watch"]["repos"] = list(repos)
+    if after != expect:
+        raise h.HarnessError(f"{where}: could not edit org_watch.repos without changing "
+                             "something else; edit it by hand")
+    h.parse_org_watch(after["org_watch"])
+    return out
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    """Add a named repo to org_watch.repos, remove one, or list them. Changes the
+    list only: trust, watches and the enablement file are untouched."""
+    harness = h.config_dir() / "harness.yaml"
+    answers = h.config_dir() / "answers.yaml"
+    if not harness.exists():
+        raise h.HarnessError("no config/harness.yaml -- run `bin/init` first")
+    settings = h.org_watch_settings()
+
+    if args.action == "list":
+        if args.json:
+            json.dump({"enabled": settings.enabled, "owners": list(settings.owners),
+                       "repos": list(settings.repos)}, sys.stdout, indent=2)
+            sys.stdout.write("\n")
+            return 0
+        h.info(f"org watch: {'on' if settings.enabled else 'off'}")
+        h.info("owners (new repos only): " + (", ".join(settings.owners) or "none"))
+        h.info("repos (named):" + ("" if settings.repos else " none"))
+        for r in settings.repos:
+            h.info(f"  {r}")
+        return 0
+
+    if not args.repo:
+        raise h.HarnessError(f"watch {args.action} needs a repo: owner/name")
+    slug = args.repo.strip()
+    if slug.startswith(("https://", "git@")) or slug.endswith(".git"):
+        raise h.HarnessError(f"give the repo as owner/name, not a URL or remote: {slug!r}")
+    h.parse_org_watch({"repos": [slug]})  # refuses anything that is not owner/name
+    key = slug.lower()
+
+    def change(current: list[str]) -> list[str] | None:
+        names = [r.lower() for r in current]
+        if args.action == "add":
+            return None if key in names else current + [slug]
+        return [r for r in current if r.lower() != key] if key in names else None
+
+    want = change(list(settings.repos))
+    if want is None:
+        if args.action == "add":
+            h.info(f"{slug} is already in org_watch.repos; nothing changed")
+            return 0
+        raise h.HarnessError(f"{slug} is not in org_watch.repos "
+                             f"({', '.join(settings.repos) or 'empty'})")
+
+    if args.action == "add" and not args.no_check:
+        # Before writing: can gh see it, and what would org watch make of it?
+        seen, _, _ = discover(replace(settings, repos=tuple(want)), dry_run=True)
+        mine = [s for s in seen if s.full_name.lower() == key]
+        if not mine:
+            raise h.HarnessError(f"{slug}: gh cannot see it, so nothing was changed "
+                                 "(a typo, or no access; --no-check skips this)")
+        report(mine, dry_run=True)
+
+    edits: list[tuple[Path, str]] = []
+    harness_text = harness.read_text()
+    edits.append((harness, set_watch_list(harness_text, want, "config/harness.yaml")))
+    if answers.exists():
+        text = answers.read_text()
+        block = (yaml.safe_load(text) or {}).get("org_watch")
+        if not isinstance(block, dict):
+            h.warn("config/answers.yaml has no org_watch block; not changed. It no longer "
+                   "reproduces this config: `bin/init --print-answers` shows what it should hold.")
+        else:
+            other = change([str(r) for r in block.get("repos") or []])
+            if other is not None:
+                edits.append((answers, set_watch_list(text, other, "config/answers.yaml")))
+    else:
+        h.warn("no config/answers.yaml; only config/harness.yaml changed")
+
+    for path, text in edits:  # every edit is checked before any is written
+        write_atomic(path, text)
+        h.ok(f"{'added' if args.action == 'add' else 'removed'} {slug}: "
+             f"{path.relative_to(h.harness_root())}")
+    h.log_usage(tool="org-watch", event=f"watch-{args.action}", repo=slug, ok=True,
+                files=[str(p.relative_to(h.harness_root())) for p, _ in edits])
+
+    h.info("")
+    if args.action == "remove":
+        h.info("Discovery no longer looks at it. Trust and any running watch are unchanged:")
+        h.info(f"  bin/org-watch revoke --repo {slug.split('/')[1]}   takes trust away")
+        return 0
+    if not settings.enabled:
+        h.info("Org watch is off (org_watch.enabled), so nothing happens until it is on.")
+    h.info("Next:")
+    h.info("  1. The next tick clones it into quarantine (pending). Nothing runs yet.")
+    h.info("  2. An approver commits the enablement file, signed, on the default branch:")
+    h.info("     bin/org-watch scaffold --repo <checkout>   writes a draft; it never commits")
+    h.info(f"  3. A person at a terminal: bin/org-watch trust --repo {slug.split('/')[1]}")
+    return 0
+
+
+
+# --------------------------------------------------------------------------
+# The worker's GitHub App
+# --------------------------------------------------------------------------
+
+
+def set_app_block(text: str, app_id: int, installation_id: int, where: str) -> str:
+    """`text` with org_watch.app set to the two ids, every other line kept."""
+    lines = text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    top = [i for i, line in enumerate(lines) if re.match(r"org_watch:\s*(#.*)?$", line.rstrip("\n"))]
+    if len(top) != 1:
+        raise h.HarnessError(f"{where}: no single top-level `org_watch:` block to edit")
+    block_end = _value_end(lines, top[0], 0)
+    body = [i for i in range(top[0] + 1, block_end) if not _quiet(lines[i])]
+    if not body:
+        raise h.HarnessError(f"{where}: `org_watch:` is empty; edit it by hand")
+    pad = " " * _indent(lines[body[0]])
+    new = [f"{pad}app:\n", f"{pad}  id: {app_id}\n", f"{pad}  installation_id: {installation_id}\n"]
+    hits = [i for i in body if re.match(re.escape(pad) + r"app:(\s|$)", lines[i])]
+    if hits:
+        pos, end = hits[0], _value_end(lines, hits[0], len(pad))
+    else:
+        pos = end = body[-1] + 1
+        while pos > top[0] + 1 and lines[pos - 1].strip() == "":
+            pos -= 1
+        end = pos
+    out = "".join(lines[:pos] + new + lines[end:])
+    before = yaml.safe_load(text) or {}
+    after = yaml.safe_load(out) or {}
+    expect = json.loads(json.dumps(before))
+    expect["org_watch"]["app"] = {"id": app_id, "installation_id": installation_id}
+    if after != expect:
+        raise h.HarnessError(f"{where}: could not set org_watch.app without changing "
+                             "something else; edit it by hand")
+    h.parse_org_watch(after["org_watch"])
+    return out
+
+
+def watched_owners(settings: h.OrgWatchSettings) -> set[str]:
+    return {o.lower() for o in settings.owners} | {r.split("/")[0].lower() for r in settings.repos}
+
+
+def worker_repos(settings: h.OrgWatchSettings) -> list[str]:
+    """Repos a worker runs in, or will: named ones and every repo org watch holds."""
+    out = {r.lower() for r in settings.repos}
+    for rec in load_state()["repos"].values():
+        if rec.get("state") in ("trusted", "pending-approval") and rec.get("full_name"):
+            out.add(str(rec["full_name"]).lower())
+    return sorted(out)
+
+
+def cmd_app(args: argparse.Namespace) -> int:
+    settings = h.org_watch_settings()
+    if args.action == "setup":
+        return app_setup(settings, args)
+    return app_check(settings, args.repo)
+
+
+def app_setup(settings: h.OrgWatchSettings, args: argparse.Namespace) -> int:
+    """Store the App's key in the keychain, find its installation, write the ids."""
+    if not args.app_id or args.app_id < 1 or not args.key:
+        raise h.HarnessError("app setup needs --app-id N and --key PATH")
+    owners = watched_owners(settings)
+    owner = args.owner or (next(iter(owners)) if len(owners) == 1 else "")
+    if not owner:
+        raise h.HarnessError("org watch watches more than one owner: pass --owner")
+    key_path = Path(args.key).expanduser()
+    try:
+        pem = key_path.read_text()
+    except OSError as exc:
+        raise h.HarnessError(f"cannot read {key_path}: {exc.strerror}") from exc
+    try:
+        ga.check_pem(pem)
+        ga.store_key(args.app_id, pem)
+        h.ok(f"private key stored in the keychain ({ga.KEYCHAIN_SERVICE}, account {args.app_id})")
+        installation = ga.find_installation(args.app_id, owner)
+    except ga.AppError as exc:
+        raise h.HarnessError(str(exc)) from exc
+    h.ok(f"installation {installation} on {owner}")
+
+    harness = h.config_dir() / "harness.yaml"
+    answers = h.config_dir() / "answers.yaml"
+    edits = [(harness, set_app_block(harness.read_text(), args.app_id, installation,
+                                     "config/harness.yaml"))]
+    if answers.exists():
+        if isinstance((yaml.safe_load(answers.read_text()) or {}).get("org_watch"), dict):
+            edits.append((answers, set_app_block(answers.read_text(), args.app_id, installation,
+                                                 "config/answers.yaml")))
+        else:
+            h.warn("config/answers.yaml has no org_watch block; not changed")
+    for path, text in edits:
+        write_atomic(path, text)
+        h.ok(f"org_watch.app written: {path.relative_to(h.harness_root())}")
+    h.log_usage(tool="org-watch", event="app-setup", app_id=args.app_id,
+                installation_id=installation, ok=True)
+    h.info(f"Delete the downloaded key now; the keychain holds the only copy needed: {key_path}")
+    return app_check(h.org_watch_settings(), None)
+
+
+def app_check(settings: h.OrgWatchSettings, only: str | None) -> int:
+    """Refuse an App that can do more than a worker may; prove a token works per repo."""
+    if not settings.app_id or not settings.app_installation_id:
+        raise h.HarnessError("org_watch.app is not set; run `bin/org-watch app setup` first")
+    try:
+        rep = ga.check_installation(settings.app_id, settings.app_installation_id,
+                                    watched_owners(settings))
+    except ga.AppError as exc:
+        raise h.HarnessError(str(exc)) from exc
+    h.step(f"App {rep.app_slug or settings.app_id} on {rep.owner}")
+    h.info("  permissions  " + ", ".join(f"{k}:{v}" for k, v in sorted(rep.permissions.items())))
+    h.info(f"  repos        {rep.selection}: " + (", ".join(rep.repos) or "none"))
+    problems = list(rep.problems)
+    reach = {r.lower() for r in rep.repos}
+    wanted = [only.lower()] if only else worker_repos(settings)
+    for repo in wanted:
+        if repo not in reach:
+            problems.append(f"{repo}: the App is not installed on it, so its worker cannot run")
+            continue
+        try:
+            token = ga.mint_token(settings.app_id, settings.app_installation_id, repo)
+            ga.revoke_token(token.value)
+        except ga.AppError as exc:
+            problems.append(f"{repo}: {exc}")
+            continue
+        h.ok(f"{repo}: a one-repo worker token was minted, then revoked")
+    extra = sorted(reach - {r.lower() for r in worker_repos(settings)})
+    if extra and not only:
+        h.warn("the App is also installed on repos org watch does not run: " + ", ".join(extra))
+    h.log_usage(tool="org-watch", event="app-check", app_id=settings.app_id, ok=not problems,
+                problems=problems[:5])
+    for prob in problems:
+        h.error(prob)
+    if problems:
+        return 1
+    h.ok("the App is fit for workers")
+    return 0
+
+
+def cmd_unblock(args: argparse.Namespace) -> int:
+    state = load_state()
+    hits = [k for k, r in state["repos"].items()
+            if str(r.get("name", "")).lower() == args.repo.lower() and r.get("state") in HELD]
+    if not hits:
+        raise h.HarnessError(f"no blocked or conflicted repo named {args.repo!r}")
+    for k in hits:
+        h.ok(f"{args.repo}: cleared {state['repos'][k]['state']} "
+             f"({state['repos'][k].get('last_error', '')}); the next tick retries it")
+        del state["repos"][k]
+    save_state(state)
+    h.log_usage(tool="org-watch", event="unblock", repo=args.repo, ok=True)
+    return 0
+
+
+def report(seen: list[Seen], dry_run: bool) -> None:
+    h.step("Discovery" + (" (dry run -- nothing was recorded)" if dry_run else ""))
+    if not seen:
+        h.info("  no repos found")
+        return
+    order = {k: i for i, k in enumerate(STATUSES)}
+    seen = sorted(seen, key=lambda s: (order[s.status], s.full_name.lower()))
+    width = max(len(s.full_name) for s in seen)
+    for s in seen:
+        h.info(f"  {s.full_name.ljust(width)}  {s.status:10}  {s.reason}")
+    h.info("  " + "-" * (width + 40))
+    h.info("  " + "  ".join(f"{k}: {sum(1 for s in seen if s.status == k)}" for k in STATUSES))
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="bin/org-watch",
+        description="Watch GitHub org(s) for new repos (config: org_watch in config/harness.yaml).",
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+    d = sub.add_parser("discover", help="list and classify the org's repos")
+    d.add_argument("--dry-run", action="store_true",
+                   help="record nothing; works while org watch is off")
+    d.add_argument("--json", action="store_true", help="write results as JSON on stdout")
+    d.set_defaults(func=cmd_discover)
+    t = sub.add_parser("tick", help="discover, then clone new candidates into quarantine")
+    t.add_argument("--dry-run", action="store_true",
+                   help="change nothing; works while org watch is off")
+    t.add_argument("--json", action="store_true", help="write onboarding results as JSON")
+    t.set_defaults(func=cmd_tick)
+    v = sub.add_parser("verify", help="check key 1 (an approver's signed enablement) for one repo")
+    v.add_argument("--repo", required=True, metavar="NAME")
+    v.add_argument("--json", action="store_true", help="write the result as JSON on stdout")
+    v.set_defaults(func=cmd_verify)
+    tr = sub.add_parser("trust", help="key 2: a person at this terminal trusts a pending repo")
+    tr.add_argument("--repo", required=True, metavar="NAME")
+    tr.set_defaults(func=cmd_trust)
+    sc = sub.add_parser("scaffold", help="put standard worker enablement, the plan-issues skill and "
+                        "the Agent task template on a new branch of a checkout (never commits)")
+    sc.add_argument("--repo", required=True, metavar="PATH")
+    sc.add_argument("--branch", default="agent/enable-autonomy")
+    sc.add_argument("--custom-poll", action="store_true",
+                    help="also write an example poll and select worker kind script")
+    sc.set_defaults(func=cmd_scaffold)
+    ins = sub.add_parser("install", help="install the org-watch LaunchAgent (needs enabled)")
+    ins.set_defaults(func=cmd_install)
+    uns = sub.add_parser("uninstall", help="remove the org-watch job and every managed watch")
+    uns.set_defaults(func=cmd_uninstall)
+    of = sub.add_parser("off", help="stop everything now; stays stopped across reboots")
+    of.add_argument("--why", default="bin/org-watch off", help="recorded in the STOP file")
+    of.set_defaults(func=cmd_off)
+    on = sub.add_parser("on", help="remove STOP and load the installed jobs again")
+    on.set_defaults(func=cmd_on)
+    stt = sub.add_parser("status", help="what org watch is doing, and today's spend")
+    stt.add_argument("--json", action="store_true")
+    stt.set_defaults(func=cmd_status)
+    rv = sub.add_parser("revoke", help="take trust away from a repo (no terminal needed)")
+    rv.add_argument("--repo", required=True, metavar="NAME")
+    rv.add_argument("--why", default="revoked by hand", help="recorded in state and journal")
+    rv.set_defaults(func=cmd_revoke)
+    w = sub.add_parser("watch", help="add or remove a named repo in org_watch.repos, or "
+                       "list them (edits config/harness.yaml and config/answers.yaml)")
+    w.add_argument("action", choices=("add", "remove", "list"))
+    w.add_argument("repo", nargs="?", metavar="OWNER/NAME")
+    w.add_argument("--no-check", action="store_true",
+                   help="add without asking gh whether the repo exists")
+    w.add_argument("--json", action="store_true", help="list: write JSON on stdout")
+    w.set_defaults(func=cmd_watch)
+    a = sub.add_parser("app", help="the workers' GitHub App: store its key, check what it may do")
+    a.add_argument("action", choices=("setup", "check"))
+    a.add_argument("--app-id", type=int, help="setup: the App's id (its settings page)")
+    a.add_argument("--key", metavar="PEM", help="setup: the private key file you downloaded")
+    a.add_argument("--owner", help="setup: the org it is installed on, if more than one is watched")
+    a.add_argument("--repo", metavar="OWNER/NAME", help="check: only this repo")
+    a.set_defaults(func=cmd_app)
+    u = sub.add_parser("unblock", help="clear a blocked repo so the next tick retries it")
+    u.add_argument("--repo", required=True, metavar="NAME")
+    u.set_defaults(func=cmd_unblock)
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except h.HarnessError as exc:
+        h.die(str(exc))
+    except KeyboardInterrupt:
+        h.die("interrupted", 130)

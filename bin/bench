@@ -44,7 +44,7 @@ DEFAULT_TIMEOUT = 600.0
 MAX_TOKENS = {"extract": 1500, "classify": 400}   # summarize: LOCAL.summarize_budget
 # Bump when a change to scoring or routing rules would grade the same answer
 # differently. --report never routes on rows graded under another version.
-GRADING_VERSION = 4
+GRADING_VERSION = 5
 JUDGE_SOURCE_LIMIT = 60_000            # longest source the judge is sent; never cut
 
 
@@ -106,7 +106,7 @@ class Endpoint:
     params: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def parse(cls, raw: Any, where: str) -> "Endpoint":
+    def parse(cls, raw: Any, where: str, cfg: h.Config | None = None) -> "Endpoint":
         if isinstance(raw, str):
             raw = {"name": raw}
         if not isinstance(raw, dict) or not raw.get("name"):
@@ -133,6 +133,11 @@ class Endpoint:
             raise h.HarnessError(f"{where} {ep.name}: kind openai needs base_url and model")
         if kind == "anthropic" and not ep.model:
             raise h.HarnessError(f"{where} {ep.name}: kind anthropic needs model")
+        if cfg is not None:
+            if kind == "openai" and _same_server(ep.base_url, cfg.base_url):
+                ep.kind = "alias"
+            if ep.kind == "alias":
+                LOCAL.validate_alias(ep.model or ep.name, cfg, "local-big")
         return ep
 
 
@@ -204,10 +209,11 @@ def _ladder(alias: str, cfg: h.Config, overrides: dict[str, Any] | None) -> list
 
 
 def _same_server(a: str, b: str) -> bool:
-    def key(url: str) -> tuple[str, int | None]:
+    def key(url: str) -> tuple:
         u = urlparse(url)
-        host = "loopback" if (u.hostname or "") in h.LOOPBACK_HOSTS else (u.hostname or "")
-        return host, u.port or {"http": 80, "https": 443}.get(u.scheme)
+        host = "127.0.0.1" if (u.hostname or "") in h.LOOPBACK_HOSTS else (u.hostname or "")
+        port = u.port if u.port is not None else {"http": 80, "https": 443}.get(u.scheme)
+        return u.scheme, host, port, u.path.rstrip("/") or "/v1", u.query, u.fragment
     return key(a) == key(b)
 
 
@@ -219,15 +225,11 @@ def destination(ep: Endpoint, cfg: h.Config,
     proxy that is not on loopback), hosted, or unknown. For an alias it is the
     farthest of the proxy address and every rung of its fallback ladder.
     """
-    if ep.kind == "openai" and _same_server(ep.base_url, cfg.base_url):
-        # A direct entry aimed at the harness proxy is an alias in disguise.
-        where, detail = destination(Endpoint(name=ep.model), cfg, overrides)
-        return where, f"direct to the harness proxy as {ep.model}: {detail}"
     if ep.kind != "alias":
         url = ep.base_url or ("https://api.anthropic.com" if ep.kind == "anthropic" else "")
         return _where(url), url
     proxy = _where(cfg.base_url)
-    ladder = _ladder(ep.name, cfg, overrides)
+    ladder = _ladder(ep.model or ep.name, cfg, overrides)
     if not ladder:
         return _farthest(proxy, "unknown"), f"proxy {cfg.base_url}; {ep.name} is not in {cfg.profile_path.name}"
     parts, wheres = [f"proxy {cfg.base_url} ({proxy})"], [proxy]
@@ -259,7 +261,7 @@ def _request(url: str, payload: dict[str, Any], headers: dict[str, str], timeout
         return json.loads(resp.read().decode()), {k.lower(): v for k, v in resp.headers.items()}
 
 
-def call(ep: Endpoint, system: str, prompt: str, max_tokens: int,
+def _call(ep: Endpoint, system: str, prompt: str, max_tokens: int,
          cfg: h.Config, timeout: float) -> Reply:
     params = dict(ep.params)
     max_tokens = int(params.pop("max_tokens", max_tokens))
@@ -290,8 +292,11 @@ def call(ep: Endpoint, system: str, prompt: str, max_tokens: int,
                 # make every model look instant. Ask it to skip the cache, and
                 # still record a hit if one happens anyway.
                 payload["cache"] = {"no-cache": True, "no-store": True}
-                url, headers = f"{cfg.base_url}/chat/completions", {
-                    "Authorization": f"Bearer {h._api_key()}"}
+                url = f"{cfg.base_url}/chat/completions"
+                key = os.environ.get(ep.api_key_env) if ep.api_key_env else h._api_key()
+                if not key:
+                    raise h.HarnessError(f"{ep.name}: {ep.api_key_env} is not set")
+                headers = {"Authorization": f"Bearer {key}"}
             else:
                 url = f"{ep.base_url}/chat/completions"
                 key = os.environ.get(ep.api_key_env, "") if ep.api_key_env else ""
@@ -316,6 +321,27 @@ def call(ep: Endpoint, system: str, prompt: str, max_tokens: int,
                      latency_ms=int((time.time() - started) * 1000))
     except h.HarnessError as exc:
         return Reply(error=str(exc))
+
+
+def call(ep: Endpoint, system: str, prompt: str, max_tokens: int,
+         cfg: h.Config, timeout: float, tool: str = "bench") -> Reply:
+    reply = _call(ep, system, prompt, max_tokens, cfg, timeout)
+    alias = ep.model or ep.name
+    fallback = fell_back({"candidate": alias, "kind": ep.kind, "ok": bool(reply.model_resolved),
+                          "model_resolved": reply.model_resolved})
+    if ep.kind == "alias":
+        route = h._route_of(reply.model_resolved, alias)
+    elif ep.metered:
+        route = "frontier"
+    else:
+        route = "local" if _where(ep.base_url) == "local" else "remote"
+    h.log_usage(tool=tool, alias=alias if ep.kind == "alias" else ep.name, model_resolved=reply.model_resolved,
+                route=route, fallback=fallback, prompt_tokens=reply.prompt_tokens,
+                completion_tokens=reply.completion_tokens, duration_ms=reply.latency_ms,
+                cached=reply.cached, ok=reply.ok, detail=reply.error[:200])
+    if fallback:
+        h._warn_fallback_once(alias, reply.model_resolved)
+    return reply
 
 
 # --------------------------------------------------------------------------
@@ -358,7 +384,7 @@ def build_prompt(case: dict[str, Any]) -> tuple[str, str, int]:
     if task == "summarize":
         tail = LOCAL.summarize_instructions(case.get("focus"), case.get("max_words"))
         return (LOCAL.SUMMARIZE_SYSTEM,
-                f"{tail}Summarize the material below.\n\n---\n{text}\n---",
+                LOCAL.summarize_prompt(text, tail),
                 LOCAL.summarize_budget(case.get("max_words")))
     if task == "extract":
         return EXTRACT_SYSTEM, f"Extract the action items.\n\n---\n{text}\n---", MAX_TOKENS["extract"]
@@ -387,7 +413,16 @@ def check_quotes(output: str, source: str) -> tuple[int, list[str]]:
     spans += [ln.lstrip()[1:].strip() for ln in output.splitlines() if ln.lstrip().startswith(">")]
     spans = [sp for sp in spans if len(sp.split()) >= QUOTE_MIN_WORDS]
     src = _norm(source)
-    bad = [s for s in spans if _norm(s).strip(" .,;:") not in src]
+    bad = []
+    for span in spans:
+        quote = _norm(span).strip(" .,;:")
+        pattern = re.escape(quote)
+        if re.match(r"\w", quote):
+            pattern = r"\b" + pattern
+        if re.search(r"\w$", quote):
+            pattern += r"\b"
+        if not quote or not re.search(pattern, src):
+            bad.append(span)
     return len(spans), bad
 
 
@@ -568,10 +603,10 @@ def judge_summary(judge: Endpoint | None, case: dict[str, Any], output: str,
         "List under unsupported every claim in the summary that the source does not support "
         "(wrong owner, wrong date, invented decision, invented number). Do not list omissions."
     )
-    reply = call(judge, JUDGE_SYSTEM, prompt, 1500, cfg, timeout)
+    reply = call(judge, JUDGE_SYSTEM, prompt, 1500, cfg, timeout, "bench:judge")
     if not reply.ok:
         return {"ok": False, "why": f"judge failed: {reply.error}"}
-    if fell_back({"candidate": judge.name, "kind": judge.kind, "ok": True,
+    if fell_back({"candidate": judge.model or judge.name, "kind": judge.kind, "ok": True,
                   "model_resolved": reply.model_resolved}):
         return {"ok": False, "why": f"judge {judge.name} was answered by {reply.model_resolved} "
                                     "(fallback rung), not the judge you chose"}
@@ -779,6 +814,10 @@ def _plan_problem(plan: dict[str, Any] | None, task: str, cand: str,
     missing = planned - {r["case"] for r in every}
     if cand not in (plan.get("candidates") or []) or missing:
         return f"{len(missing)} planned case(s) have no run for this candidate"
+    expected = {(case, i) for case in planned for i in range(plan["repeat"])}
+    seen = {(r["case"], r.get("repeat")) for r in every}
+    if seen != expected or len(every) != len(expected):
+        return "planned repeats are missing, duplicated or unexpected"
     return ""
 
 
@@ -860,7 +899,8 @@ def summarize_rows(rows: list[dict[str, Any]], endpoints: dict[str, bool], bar: 
     routing = {}
     for task in sorted({t["task"] for t in table}):
         good = [t for t in table if t["task"] == task and not t["why"]]
-        good.sort(key=lambda t: (t["metered"], t["p50_ms"] or 10**9))
+        # No latency (every answer cached) sorts last; 0 ms stays first.
+        good.sort(key=lambda t: (t["metered"], t["p50_ms"] is None, t["p50_ms"] or 0))
         routing[task] = good[0]["candidate"] if good else None
     return {"bar": bar, "table": table, "routing": routing}
 
@@ -941,7 +981,7 @@ def main(argv: list[str] | None = None) -> int:
             plan = {"error": "no run header (written before results recorded their plan); "
                              "run the bench again"}
         else:
-            plan = {**header, "completed": any("run_end" in ln for ln in lines)}
+            plan = {**header, "completed": lines[-1].get("run_end", {}).get("completed") is True}
             if args.bar is None:           # the bar the run was made with
                 bar = check_bar(header.get("bar"), f"{args.report} header bar")
         metered = {r["candidate"]: r.get("metered", False) for r in rows}
@@ -950,7 +990,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     raw_candidates = conf.get("candidates") or ["local-big", "local-fast"]
-    candidates = [Endpoint.parse(c, "candidates") for c in raw_candidates]
+    candidates = [Endpoint.parse(c, "candidates", cfg) for c in raw_candidates]
     if len({c.name for c in candidates}) != len(candidates):
         raise h.HarnessError("candidate names must be unique")
     if args.candidate:
@@ -958,7 +998,7 @@ def main(argv: list[str] | None = None) -> int:
         if unknown:
             raise h.HarnessError(f"unknown candidate(s): {', '.join(sorted(unknown))}")
         candidates = [c for c in candidates if c.name in args.candidate]
-    judge = None if args.no_judge or not conf.get("judge") else Endpoint.parse(conf["judge"], "judge")
+    judge = None if args.no_judge or not conf.get("judge") else Endpoint.parse(conf["judge"], "judge", cfg)
 
     cases_dir = Path(args.cases or conf.get("cases") or (h.config_dir() / DEFAULT_CASES)).expanduser()
     if not cases_dir.is_absolute() and not args.cases:
@@ -1003,7 +1043,7 @@ def main(argv: list[str] | None = None) -> int:
 
     out_dir = Path(args.out).expanduser() if args.out else h.var_dir() / "bench"
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_file = out_dir / f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.jsonl"
+    out_file = out_dir / f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')}.jsonl"
     total = len(cases) * len(candidates) * max(1, args.repeat)
     h.step(f"{len(cases)} case(s) x {len(candidates)} candidate(s) x {max(1, args.repeat)} = {total} runs")
 
@@ -1013,7 +1053,7 @@ def main(argv: list[str] | None = None) -> int:
     # marker, written last, proves the run was not interrupted.
     plan = {"grading": GRADING_VERSION, "cases": {c["id"]: c["task"] for c in cases},
             "candidates": [c.name for c in candidates], "repeat": max(1, args.repeat), "bar": bar}
-    with out_file.open("w") as fh:
+    with out_file.open("x") as fh:
         fh.write(json.dumps({"run": plan}) + "\n")
         for case in cases:
             system, prompt, budget = build_prompt(case)
@@ -1036,12 +1076,6 @@ def main(argv: list[str] | None = None) -> int:
                     rows.append(row)
                     fh.write(json.dumps(row, default=str) + "\n")
                     fh.flush()
-                    h.log_usage(tool="bench", alias=ep.name, model_resolved=reply.model_resolved,
-                                route="frontier" if ep.metered else "local",
-                                prompt_tokens=reply.prompt_tokens,
-                                completion_tokens=reply.completion_tokens,
-                                duration_ms=reply.latency_ms, cached=reply.cached, ok=reply.ok,
-                                detail=reply.error[:200] if reply.error else "")
                     if not reply.ok:
                         h.warn(f"{case['id']} / {ep.name}: {reply.error}")
         fh.write(json.dumps({"run_end": {"completed": True, "runs": n}}) + "\n")

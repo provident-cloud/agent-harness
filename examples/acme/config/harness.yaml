@@ -17,3 +17,10 @@ oss:
 frontier:
   enabled: false
   api_key_env: ANTHROPIC_API_KEY
+org_watch:
+  enabled: false
+  owners:
+  - acme
+  approvers:
+  - alice
+  - bob

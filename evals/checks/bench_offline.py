@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """bin/bench scores and routes correctly, against a fake OpenAI-compatible server.
 
-Runs the fictional acme cases (examples/acme/config/bench/cases) with three fake
+Runs the fictional acme cases (examples/acme/config/bench/cases) with four fake
 candidates and a fake judge, all served by one local HTTP server:
 
   good   right facts, verbatim quotes, valid JSON, right labels
@@ -32,6 +32,7 @@ import threading
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 TARGET = Path(os.environ.get("HARNESS_EVAL_TARGET") or os.getcwd()).resolve()
 CASES = TARGET / "examples/acme/config/bench/cases"
@@ -165,6 +166,10 @@ def replay_checks(results: Path, config: Path, out: Path, tmp: Path,
     expect("planned case" in partial.get(("classify", "good"), {}).get("why", "")
            and partial.get(("extract", "good"), {}).get("why") == "",
            "--report refuses a candidate missing a planned case")
+    partial = report("repeat.jsonl", [lines[0], *lines[2:]])
+    first = json.loads(lines[1])
+    expect("planned repeats" in partial[(first["task"], first["candidate"])]["why"],
+           "--report refuses a candidate missing one repeat")
     bare = report("bare.jsonl", lines[1:])
     expect(bool(bare) and all("no run header" in t["why"] for t in bare.values()),
            "--report routes nothing from a file with no run header")
@@ -548,6 +553,11 @@ def _(b, cases):  # noqa: ANN001, ANN202
     return n == 2 and bad == ["ship today", "ship it now"] and good_n == 1 and not good_bad
 
 
+@unit("a quote cannot shorten a date")
+def _(b, cases):
+    return b.check_quotes('"January 1"', "due January 15") == (1, ["January 1"])
+
+
 @unit("summarize: the bench sends bin/local summarize's token budget for max_words")
 def _(b, cases):  # noqa: ANN001, ANN202
     case = cases["planning-sync-summary"]
@@ -615,7 +625,7 @@ def _(b, cases):  # noqa: ANN001, ANN202
 
 @unit("fallback only: local-big served by a fallback rung does not win")
 def _(b, cases):  # noqa: ANN001, ANN202
-    for served in ("ollama/small:7b", "local-big-degraded", "local-big-remote"):
+    for served in ("ollama/<tag>", "local-big-degraded", "local-big-remote"):
         routing, t = routed(b, [row("classify", "local-big", 1, FULL, model_resolved=served,
                                     kind="alias"), _direct()])
         if not (routing["classify"] == "direct" and "fallback" in t["local-big"]["why"]
@@ -648,7 +658,7 @@ def _(b, cases):  # noqa: ANN001, ANN202
 @unit("mixed: a fallback row is left out of score and latency")
 def _(b, cases):  # noqa: ANN001, ANN202
     routing, t = routed(b, [row("classify", "local-big", 1, FULL, case="c1", kind="alias",
-                                model_resolved="ollama/small:7b"),
+                                model_resolved="ollama/<tag>"),
                             row("classify", "local-big", 500, HALF, case="c1", kind="alias")])
     t = t["local-big"]
     return t["score"] == 0.5 and t["fallback"] == 1 and t["p50_ms"] == 500 and routing["classify"] is None
@@ -658,7 +668,7 @@ def _(b, cases):  # noqa: ANN001, ANN202
 def _(b, cases):  # noqa: ANN001, ANN202
     routing, t = routed(b, [row("classify", "local-big", 100, FULL, case="c1", kind="alias"),
                             row("classify", "local-big", 1, FULL, case="c2", kind="alias",
-                                model_resolved="ollama/small:7b")])
+                                model_resolved="ollama/<tag>")])
     return routing["classify"] is None and "fallback" in t["local-big"]["why"]
 
 
@@ -674,7 +684,7 @@ def _(b, cases):  # noqa: ANN001, ANN202
     rows = ([row("classify", "local-big", 100, FULL, case="easy", kind="alias")] * 3
             + [row("classify", "local-big", 100, HALF, case="hard", kind="alias")]
             + [row("classify", "local-big", 100, FULL, case="hard", kind="alias",
-                   model_resolved="ollama/small:7b")] * 2)
+                   model_resolved="ollama/<tag>")] * 2)
     routing, t = routed(b, rows)
     return t["local-big"]["score"] == 0.75 and routing["classify"] is None
 
@@ -781,10 +791,31 @@ def _(b, cases):  # noqa: ANN001, ANN202
 def _(b, cases):  # noqa: ANN001, ANN202
     cfg = _tier_cfg(b, "64gb")
     proxied = b.Endpoint.parse({"name": "d", "base_url": "http://localhost:4000/v1",
-                                "model": "local-big-remote"}, "t")
+                                "model": "local-big-remote"}, "t", cfg)
     where, detail = b.destination(proxied, cfg, overrides={})
     other = b.Endpoint.parse({"name": "o", "base_url": "http://127.0.0.1:11434/v1", "model": "m"}, "t")
-    return where == "hosted" and "harness proxy" in detail and b.destination(other, cfg, overrides={})[0] == "local"
+    return where == "hosted" and proxied.model in detail and b.destination(other, cfg, overrides={})[0] == "local"
+
+
+@unit("proxy aliases and direct proxy entries send credentials and skip the cache")
+def _(b, cases):
+    cfg = _tier_cfg(b, "64gb")
+    entries = ["local-fast", {"name": "short", "base_url": cfg.base_url, "model": "local-fast"}]
+    response = {"model": "local-big", "choices": [{"message": {"content": "ok"}}]}
+    for raw in entries:
+        ep = b.Endpoint.parse(raw, "test", cfg)
+        with patch.dict(os.environ, LITELLM_MASTER_KEY="test-key"), patch.object(
+            b, "_request", return_value=(response, {"x-litellm-cache-key": "hit"})
+        ) as request, patch.object(b.h, "log_usage") as journal:
+            reply = b.call(ep, "system", "prompt", 128, cfg, 1, "bench:judge")
+        url, body, headers, timeout = request.call_args.args
+        if (url != cfg.base_url + "/chat/completions" or body["model"] != "local-fast"
+                or headers.get("Authorization") != "Bearer test-key"
+                or body.get("cache") != {"no-cache": True, "no-store": True}
+                or not reply.cached or not journal.call_args.kwargs["fallback"]
+                or journal.call_args.kwargs["tool"] != "bench:judge"):
+            return False
+    return True
 
 
 @unit("an upstream read from the proxy's environment is never labeled local")
