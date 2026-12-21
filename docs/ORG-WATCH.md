@@ -242,6 +242,9 @@ other models and no network tools. One `worker.timeout` (default 1 h) covers the
 agent and the gate together. An issue that asks for several PRs, a plan, or
 another tool stops with `agent:needs-human`.
 
+For a single goal, choose **Agent task** when opening a GitHub issue. The
+template uses the same body as `/plan-issues` and leaves the issue unlabeled.
+
 To break a large ask into issues that fit, run `/plan-issues <ask or issue
 number>` in the repo. `bin/org-watch scaffold` writes that skill to
 `.claude/skills/plan-issues/SKILL.md`; each repo can tune its copy. The skill:
@@ -320,12 +323,12 @@ repo revokes trust at the next tick after the merge. Run `trust` again then.
    bin/org-watch scaffold --repo ~/src/acme/new-repo
    ```
 
-   This writes `.agent/autonomy.yaml` and the issue skill
-   `.claude/skills/plan-issues/SKILL.md` on the branch `agent/enable-autonomy`.
+   This writes `.agent/autonomy.yaml`, the skill `.claude/skills/plan-issues/SKILL.md`,
+   and `.github/ISSUE_TEMPLATE/agent-task.md` on the branch `agent/enable-autonomy`.
    It selects the standard worker. It never commits. Read the files and edit them.
    It writes only what is missing; with nothing missing it does not make a branch.
    Use `--custom-poll` to also write an example poll and select the script worker.
-   In that case, read and edit both files. Then, as an approver:
+   Review the poll if you use one. Then, as an approver:
 
    ```sh
    git commit -S -m "Enable unattended work"   # -S: a signed commit

@@ -67,8 +67,9 @@ guess.
 ## 4. Draft the files
 
 The scaffold writes what is missing: the enablement file, the poll script (with
-`--custom-poll`) and the issue skill `.claude/skills/plan-issues/SKILL.md`. If
-all of them are there already, it writes nothing and stays on the current
+`--custom-poll`), the skill `.claude/skills/plan-issues/SKILL.md` and the template
+`.github/ISSUE_TEMPLATE/agent-task.md` for issues filed by hand. If all requested
+files are there already, it writes nothing and stays on the current
 branch: skip to step 5.
 
 The scaffold needs a clean working tree. If the tree is not clean, stop and

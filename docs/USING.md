@@ -365,7 +365,7 @@ repos (`repos`).
 bin/org-watch discover --dry-run      # what it sees, and what would happen
 bin/org-watch install                 # LaunchAgent: a tick every org_watch.interval
 bin/org-watch status                  # state, slots, runs and spend today
-bin/org-watch scaffold --repo <path>  # policy + plan-issues skill; --custom-poll adds a poll
+bin/org-watch scaffold --repo <path>  # policy, plan-issues skill and Agent task template; --custom-poll adds a poll
 bin/org-watch trust --repo <name>     # key 2 (an approver, at a terminal)
 bin/org-watch revoke --repo <name>    # take trust away now
 bin/org-watch off | on                # stop everything (survives reboot) | resume

@@ -90,6 +90,8 @@ Order:
 
 ## 5. Body
 
+The body matches `.github/ISSUE_TEMPLATE/agent-task.md`.
+
 ```markdown
 ## Goal
 <one sentence: the result>
