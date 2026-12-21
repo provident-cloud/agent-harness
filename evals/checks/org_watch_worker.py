@@ -62,6 +62,10 @@ if status and os.environ.get("TEST_STATUS_FAIL") == "1":
     sys.exit(1)
 if a[:1] == ["api"] and os.environ.get("TEST_API_FAIL") == "1":
     sys.exit(1)
+statuses = a[:3] == ["api", "-X", "POST"] and a[3].startswith("repos/{owner}/{repo}/statuses/")
+if statuses and os.environ.get("TEST_COMMIT_STATUS_FAIL"):
+    print("gh: Resource not accessible by integration (HTTP 403)", file=sys.stderr)
+    sys.exit(1)
 if a[:2] == ["issue", "edit"] and "--remove-label" in a and "agent:running" in opt("--remove-label"):
     time.sleep(float(os.environ.get("TEST_SLOW_FINAL_LABEL", "0")))
     if os.environ.get("TEST_TERM_FINISH"):
@@ -82,6 +86,8 @@ if a[:2] == ["label", "list"]:
     print(json.dumps(fixture.get("labels", [])))
 elif a[:2] in (["label", "create"], ["issue", "edit"]):
     pass
+elif statuses:
+    print(json.dumps({"state": "success"}))
 elif a[:1] == ["api"]:
     assert opt("--input") == "-"
     method = opt("--method")
@@ -323,6 +329,24 @@ def patches() -> list[str]:
     return [json.loads(r["stdin"])["body"] for r in api_rows("PATCH")]
 
 
+def commit_statuses() -> list[dict]:
+    """Commit status POSTs, as {"sha": ..., field: value, ...}."""
+    found = []
+    for r in rows("gh"):
+        a = r["argv"]
+        if a[:3] == ["api", "-X", "POST"] and "/statuses/" in a[3]:
+            fields = dict(a[i + 1].split("=", 1) for i, arg in enumerate(a) if arg == "-f")
+            found.append({"sha": a[3].rsplit("/", 1)[1], "path": a[3], "cwd": r["cwd"], **fields})
+    return found
+
+
+def status_before_pr() -> bool:
+    tools = [("status" if r["argv"][:3] == ["api", "-X", "POST"] else r["argv"][1])
+             for r in rows("events") if r["tool"] == "gh"
+             and (r["argv"][:3] == ["api", "-X", "POST"] or r["argv"][:2] == ["pr", "create"])]
+    return tools == ["status", "create"]
+
+
 def failure_comments() -> list[str]:
     return [body for body in posts() if not body.startswith("**Agent worker**")]
 
@@ -493,6 +517,7 @@ try:
               and prs[0][prs[0].index("--title") + 1] == "Fix acme issue 1"
               and pr_body().startswith("Fixes #1") and "Fixed the acme issue." in pr_body()
               and BEFORE[1] == "main" and clean() and cost() == 0.25, p.stderr)
+        check("no-gate-no-status", not commit_statuses(), str(commit_statuses()))
 
     with case("gate-fails"):
         setup("gate-fails")
@@ -501,6 +526,7 @@ try:
         check("gate-fails", p.returncode == 0 and len(comments) == 1 and rows("gate")
               and "gate line 49" in comments[0] and "gate line 9\n" not in comments[0]
               and not pushed() and not calls("pr", "create") and clean() and cost() == 0.25, p.stderr)
+        check("gate-fails-no-status", not commit_statuses(), str(commit_statuses()))
 
     with case("gate-passes"):
         setup("gate-passes")
@@ -532,6 +558,15 @@ try:
               and env.get("GIT_CONFIG_VALUE_1") == "", p.stderr)
         check("gate-helpers-reset", bool(gates)
               and not any(line.strip() for line in gates[0]["helpers"].splitlines()), p.stderr)
+        sent = commit_statuses()
+        check("gate-status-posted", len(sent) == 1 and status_before_pr()
+              and sent[0]["path"] == "repos/{owner}/{repo}/statuses/" + sent[0]["sha"]
+              and sent[0]["sha"] == git(BARE, "rev-parse", "agent/issue-1")
+              and sent[0]["state"] == "success" and sent[0]["context"] == "gate"
+              and re.fullmatch(r"scripts/gate\.sh passed in \d+s on the worker",
+                               sent[0]["description"])
+              and sent[0]["cwd"] == agents[0]["cwd"]
+              and not any("not posted" in b for b in patches()), str(sent))
 
     with case("gate-edit-gate"):
         setup("gate-edit-gate")
@@ -540,6 +575,21 @@ try:
         check("gate-edit-gate-refused", p.returncode == 0 and len(comments) == 1
               and "edits the gate" in comments[0] and not rows("gate") and not pushed()
               and not calls("pr", "create") and clean() and cost() == 0.25, p.stderr)
+        check("gate-edit-gate-no-status", not commit_statuses(), str(commit_statuses()))
+
+    # The App may lack the Commit statuses permission: loud, never fatal.
+    with case("gate-status-refused"):
+        setup("gate-status-refused")
+        p = tick(gate="scripts/gate.sh", TEST_COMMIT_STATUS_FAIL="1")
+        check("gate-status-refused", p.returncode == 0 and len(commit_statuses()) == 1
+              and pushed() and len(calls("pr", "create")) == 1 and status_before_pr()
+              and "commit status was not posted (HTTP 403)" in p.stderr
+              and "Resource not accessible" not in p.stderr
+              and bool(patches()) and "PR #1" in patches()[-1]
+              and "`gate` was not posted (HTTP 403)" in patches()[-1]
+              and "Commit statuses permission" in patches()[-1]
+              and label_edit(add=("agent:complete",), remove=("agent:running",))
+              and clean() and cost() == 0.25, p.stderr)
 
     for mode in ("commit-dirty", "edit-gate-dirty"):
         with case(mode):
@@ -768,7 +818,8 @@ try:
             if fail:
                 TRIES.write_text(json.dumps({"1": 1}))
             before_tries = TRIES.read_text() if TRIES.exists() else None
-            p = tick(**({"TEST_PR_FAIL": "1"} if fail else {}))
+            # A gate is set, but recovery runs no gate, so it posts no status.
+            p = tick(gate="scripts/gate.sh", **({"TEST_PR_FAIL": "1"} if fail else {}))
             check(f"recover-pr-{fail}", p.returncode == int(fail) and cost() == 0
                   and pr_argv_without_body() == [["pr", "create", "--base", "next",
                                                   "--head", "agent/issue-1", "--title", "Fix acme issue 1"]]
@@ -779,6 +830,7 @@ try:
                   and not rows("claude") and not rows("gate")
                   and (TRIES.read_text() if TRIES.exists() else None) == before_tries
                   and pushed() and clean(), p.stderr)
+            check(f"recover-pr-{fail}-no-status", not commit_statuses(), str(commit_statuses()))
 
     # A person closed the PR: the branch stays, the worker never reopens it.
     with case("recover-closed"):

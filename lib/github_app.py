@@ -12,7 +12,8 @@ user closes (docs/ORG-WATCH.md, Limits).
 
 WHAT A WORKER MAY HOLD is fixed here, not in config: the permissions below and
 no more. `check_installation` refuses an App granted anything else, and every
-token is minted for one repo with exactly these permissions.
+token is minted for one repo with exactly these permissions, plus each optional
+one that the installation has.
 """
 from __future__ import annotations
 
@@ -35,6 +36,12 @@ WORKER_PERMISSIONS: dict[str, str] = {
     "pull_requests": "write",
     "issues": "write",
     "metadata": "read",
+}
+# Allowed, not required: a token asks for one only when the installation has
+# it, so an App without it still works. Commit statuses: the standard worker
+# posts its gate result on the commit it pushes (bin/agent-worker).
+OPTIONAL_PERMISSIONS: dict[str, str] = {
+    "statuses": "write",
 }
 _LEVEL = {"read": 1, "write": 2, "admin": 3}
 
@@ -179,12 +186,30 @@ class Token:
         return f"Token(repo={self.repo!r}, expires_at={self.expires_at!r})"
 
 
+def token_permissions(installation_id: int, jwt: str) -> dict[str, str]:
+    """WORKER_PERMISSIONS plus each optional one the installation has.
+
+    GitHub refuses a token request that names a permission the installation
+    lacks. If the lookup fails, ask for no optional one: the worker reports
+    the missing ability itself."""
+    perms = dict(WORKER_PERMISSIONS)
+    try:
+        have = (call("GET", f"/app/installations/{installation_id}", jwt) or {}).get(
+            "permissions") or {}
+    except AppError:
+        return perms
+    for name, level in OPTIONAL_PERMISSIONS.items():
+        if _LEVEL.get(str(have.get(name)), 0) >= _LEVEL[level]:
+            perms[name] = level
+    return perms
+
+
 def mint_token(app_id: int, installation_id: int, repo: str) -> Token:
-    """An installation token for ONE repo ("owner/name") with WORKER_PERMISSIONS."""
+    """An installation token for ONE repo ("owner/name") with token_permissions."""
     name = repo.split("/")[-1]
     jwt = make_jwt(app_id, load_key(app_id))
     data = call("POST", f"/app/installations/{installation_id}/access_tokens", jwt,
-                {"repositories": [name], "permissions": dict(WORKER_PERMISSIONS)})
+                {"repositories": [name], "permissions": token_permissions(installation_id, jwt)})
     if not isinstance(data, dict) or not data.get("token"):
         raise AppError("GitHub returned no installation token")
     granted = data.get("permissions") or {}
@@ -204,10 +229,11 @@ def revoke_token(token: str) -> None:
 
 
 def excess(perms: dict[str, Any]) -> list[str]:
-    """Permissions beyond WORKER_PERMISSIONS, as `name:level`, sorted."""
+    """Permissions beyond WORKER_PERMISSIONS and OPTIONAL_PERMISSIONS, as
+    `name:level`, sorted."""
     out = []
     for name, level in sorted((perms or {}).items()):
-        allowed = WORKER_PERMISSIONS.get(name)
+        allowed = WORKER_PERMISSIONS.get(name) or OPTIONAL_PERMISSIONS.get(name)
         if allowed is None or _LEVEL.get(str(level), 99) > _LEVEL[allowed]:
             out.append(f"{name}:{level}")
     return out
