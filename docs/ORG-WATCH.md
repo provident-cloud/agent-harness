@@ -473,6 +473,11 @@ Checkouts and worktrees stay for review.
   rules, and the App token can write to any branch of its repo. The pre-push
   hook refuses the long-lived branches, but `git push --no-verify` skips it.
   On an unprotected branch, the direct-push check after the run is the record.
+- **Tick rate.** `worker.interval` (default 1800 s) can be as low as 60 s, and
+  launchd starts a watch at most once a minute. A tick with nothing to do runs
+  no agent, but it still mints a token and calls the GitHub API, so many watches
+  at 60 s use a large share of the App's hourly API limit. Billed runs are capped
+  by the daily runs and USD caps, not by the tick rate.
 - **Bot PRs.** A PR the bot opens can be approved by any of you, including the
   person who filed the issue. The App cannot approve or merge.
 - **Workflow files.** The token has no `workflows` permission. A push that

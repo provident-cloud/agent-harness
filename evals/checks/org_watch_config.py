@@ -70,7 +70,7 @@ refused("bad-login-hyphen", {**ON, "approvers": ["-alice"]}, "not GitHub logins:
 refused("bad-login-long", {**ON, "approvers": ["a" * 40]}, "not GitHub logins")
 refused("bad-login-space", {**ON, "approvers": ["al ice"]}, "not GitHub logins")
 refused("approvers-not-list", {**ON, "approvers": "alice"}, "org_watch.approvers must be a list")
-refused("interval-too-short", {**ON, "interval": 60}, "org_watch.interval must be an integer >= 300")
+refused("interval-too-short", {**ON, "interval": 30}, "org_watch.interval must be an integer >= 60")
 refused("interval-bool", {**ON, "interval": True}, "org_watch.interval must be an integer")
 refused("credential-unknown", {**ON, "credential": "pat"}, "org_watch.credential must be one of")
 refused("template-no-repo", {**ON, "remote_template": "git@github.com:{owner}/x.git"},
