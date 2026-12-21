@@ -124,6 +124,10 @@ writes a line to `var/org-watch/runs.jsonl`.
    all repos together. A run that reports no cost spends the day. An idle run
    (exit 0, cost 0) does not count against the runs cap.
 4. A slot is free (`limits.max_concurrent_ticks`). If not, the run is deferred.
+   Slot 0 always passes the load check. For extra slots, set
+   `limits.admit_load_per_core` from 0 to 4.0. The default, 0, disables the
+   check. If the one-minute load divided by the CPU count exceeds the limit,
+   the tick exits 75 with `load too high for an extra slot (load/core X > Y)`.
 5. The enablement file on disk matches the trusted commit. For a custom
    script, the poll's folder must match too. Edited, new, and ignored files
    count. The job's own `log/` folder does not count. A difference refuses the
@@ -256,6 +260,22 @@ The worker and watch-tick take `agent-fetch.lock` in git's common directory
 before they fetch. After 120 seconds they warn and fetch without the lock.
 On a ref lock race they wait two seconds and try again, up to three attempts
 in total. Other fetch errors fail on the first attempt.
+Set `limits.max_concurrent_gates` from 1 to 8. The default is 1. Standard
+workers in all repos share these slots. Only the worker's own gate run takes a
+slot. The agent can still run the gate to test its fix; those runs do not take
+a slot.
+Watch-tick passes the count in `HARNESS_GATE_SLOTS` and the lock directory in
+`HARNESS_GATE_SLOTS_DIR` (`var/gate-slots` under the harness root). Manual
+runs without these variables skip the semaphore.
+
+When all gate slots are busy, the status shows `waiting for a gate slot`.
+The worker tries once at once, then every five seconds while at least five
+minutes of gate time is left (after five minutes for final reporting). With a
+slot, the gate gets the time that is left. With no slot in time, it reports
+`no gate slot free in time`, does not push, and rolls back the try. The agent
+cost still counts.
+The cost file and the tick's `ran` row include `gate_wait_s`, the wait in
+seconds. Custom scripts can omit this field.
 
 Set `org_watch.worker.shared_build_cache` to `true` to reuse Cargo build output.
 It defaults to `false` because a run can leave build output that a later run uses.
