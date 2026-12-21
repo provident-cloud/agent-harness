@@ -15,7 +15,6 @@ import json
 import math
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -31,6 +30,8 @@ CLAUDE_TIMEOUT = 45 * 60
 GATE_TIMEOUT = 45 * 60
 live_child: subprocess.Popen | None = None
 term_at: float | None = None
+finalizing = False
+SHUTDOWN_GRACE = 15  # Leave margin before watch-tick's 20-second KILL.
 RUNNING = "agent:running"
 COMPLETE = "agent:complete"
 NEEDS_HUMAN = "agent:needs-human"
@@ -89,15 +90,19 @@ def status_failed() -> None:
           ("; disabling status writes" if status_failures >= 2 else ""), file=sys.stderr)
 
 
-def _status_gh(*args: str, input: str | None = None) -> subprocess.CompletedProcess | None:
-    if status_failures >= 2:
+def time_left(timeout: float) -> float:
+    return timeout if term_at is None else min(timeout, max(
+        0.0, term_at + SHUTDOWN_GRACE - time.monotonic()))
+
+
+def _status_gh(*args: str, input: str | None = None,
+               force: bool = False) -> subprocess.CompletedProcess | None:
+    if status_failures >= 2 and not force:
         return None
     try:
-        timeout = float(os.environ.get("AGENT_WORKER_STATUS_TIMEOUT", "15"))
-        if term_at is not None:
-            timeout = term_at + 8 - time.monotonic()
-            if timeout < 1:
-                return None
+        timeout = time_left(float(os.environ.get("AGENT_WORKER_STATUS_TIMEOUT", "15")))
+        if term_at is not None and timeout < 1:
+            return None
         p = run("gh", *args, input=input, check=False, timeout=timeout)
         if p.returncode == 0:
             return p
@@ -128,14 +133,14 @@ def ensure_labels() -> bool:
     return True
 
 
-def labels(n: str, add: tuple = (), remove: tuple = ()) -> bool:
+def labels(n: str, add: tuple = (), remove: tuple = (), force: bool = False) -> bool:
     if labels_ready:
         args = ["issue", "edit", n]
         if add:
             args += ["--add-label", ",".join(add)]
         if remove:
             args += ["--remove-label", ",".join(remove)]
-        return _status_gh(*args) is not None
+        return _status_gh(*args, force=force) is not None
     return False
 
 
@@ -177,7 +182,7 @@ def repair_stale(tries: dict, tries_file: Path, maximum: int) -> None:
             n = str(issue["number"])
             k = tries.get(n, 0)
             ensure_labels()  # A stale issue is picked for repair, even with no new work.
-            changed = labels(n, (NEEDS_HUMAN,) if k >= maximum else (), (RUNNING,))
+            changed = labels(n, (NEEDS_HUMAN,) if k >= maximum else (), (RUNNING,), force=True)
             if k >= maximum and changed:
                 park(n, tries, tries_file)
             comment(n, "The previous worker run on this issue stopped without a report "
@@ -193,6 +198,7 @@ class Status:
         self.id = None
         self.phases: dict[str, str] = {}
         self.lock = threading.Condition()
+        self.write_lock = threading.Lock()
         self.closed = self.working = False
         self.thread = None
         self.non_retryable = self.succeeded = self.recover = False
@@ -255,7 +261,10 @@ class Status:
                         continue
                     self.last_counts = counts
                     self.progress()
-                self.edit()
+                with self.write_lock:
+                    if self.closed:
+                        return
+                    self.edit()
                 self.last_edit = time.monotonic()
             except Exception:
                 continue  # Progress probes are optional: try again next period.
@@ -299,17 +308,12 @@ class Status:
         with self.lock:
             self.closed = True
             self.lock.notify_all()
-        if self.thread is not None:
-            # No heartbeat writes after the final report. On TERM, bound the wait so
-            # the label edit still fits in the deadline.
-            self.thread.join(None if term_at is None
-                             else max(0.0, term_at + 5 - time.monotonic()))
         if self.recover and not self.succeeded:
             return  # A failed recovery changes nothing on the issue.
         human = not self.succeeded and (self.non_retryable or self.k >= self.maximum)
-        # On TERM the label gets the first chance at the eight-second deadline.
+        # Removal gets one attempt even if optional comments tripped the breaker.
         changed = labels(self.n, (COMPLETE,) if self.succeeded else (NEEDS_HUMAN,) if human else (),
-                         (RUNNING, NEEDS_HUMAN) if self.succeeded else (RUNNING,))
+                         (RUNNING, NEEDS_HUMAN) if self.succeeded else (RUNNING,), force=True)
         # A failed label write is not a person's removal granting another try.
         if human and changed:
             park(self.n, self.tries, self.tries_file)
@@ -318,8 +322,16 @@ class Status:
         if not self.succeeded:
             outcome += (f"; needs a person (label {NEEDS_HUMAN})" if human else
                         f"; will try again on a later tick ({self.k} of {self.maximum} used)")
-        self.phase("end", outcome)
-        self.edit()
+        # Wait without a limit normally, but recheck in case TERM arrives while
+        # waiting. An in-flight heartbeat must finish before the final PATCH.
+        while time_left(1) > 0:
+            if self.write_lock.acquire(timeout=time_left(1)):
+                try:
+                    self.phase("end", outcome)
+                    self.edit()
+                finally:
+                    self.write_lock.release()
+                break
 
 
 def stop_child(grace: float = 10) -> None:
@@ -332,7 +344,7 @@ def stop_child(grace: float = 10) -> None:
         except ProcessLookupError:
             pass
         try:
-            live_child.communicate(timeout=wait)
+            live_child.communicate(timeout=time_left(wait))
             if sig == signal.SIGTERM:
                 os.killpg(live_child.pid, signal.SIGKILL)  # leader gone, kids may not be
                 break
@@ -389,13 +401,45 @@ def gate_env() -> dict:
 
 def _on_term(signum: int, frame: object) -> None:
     global term_at
-    if term_at is None:
-        term_at = time.monotonic()
+    if term_at is not None:
+        return  # Repeated TERM must not interrupt reporting or wait on the child again.
+    term_at = time.monotonic()
     stop_child(grace=3)  # watch-tick KILLs us 20 s after its TERM: leave time to clean up
-    raise SystemExit(1)  # so `finally` removes the worktree; no cost: unknown is spent
+    if not finalizing:
+        raise SystemExit(1)
+
+
+def cleanup_worktree(tmp: Path) -> None:
+    # Isolate rmtree too: filesystem removal has no native timeout. Poll so a
+    # first TERM arriving during cleanup also applies the shared deadline.
+    for args in (("git", "worktree", "remove", "--force", str(tmp / "wt")),
+                 (sys.executable, "-c", "import shutil, sys; shutil.rmtree(sys.argv[1])", str(tmp)),
+                 ("git", "worktree", "prune")):
+        if time_left(120) <= 0:
+            break
+        try:
+            with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as child:
+                deadline = time.monotonic() + 120
+                while True:
+                    left = min(deadline - time.monotonic(), time_left(120))
+                    if left <= 0:
+                        child.kill()
+                        child.communicate()
+                        raise subprocess.TimeoutExpired(args, 120 if term_at is None else SHUTDOWN_GRACE)
+                    try:
+                        stdout, stderr = child.communicate(timeout=min(0.2, left))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                if child.returncode:
+                    raise subprocess.CalledProcessError(child.returncode, args, stdout, stderr)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(redact(f"agent-worker: cleanup failed: {exc}"), file=sys.stderr)
 
 
 def main() -> int:
+    global finalizing
     signal.signal(signal.SIGTERM, _on_term)
     tmp = None
     cost = None
@@ -483,6 +527,15 @@ def main() -> int:
         tmp = Path(tempfile.mkdtemp(prefix="agent-worker-", dir="/tmp"))
         wt = tmp / "wt"
         run("git", "worktree", "prune")  # a killed run's stale entry would block -B
+        # A deadline can leave a live registration that prune alone cannot remove.
+        registered = run("git", "worktree", "list", "--porcelain", "-z").stdout
+        for record in registered.split("\0\0"):
+            fields = record.split("\0")
+            if f"branch refs/heads/{branch}" in fields:
+                path = next(field.removeprefix("worktree ") for field in fields
+                            if field.startswith("worktree "))
+                run("git", "worktree", "remove", "--force", path)
+        run("git", "worktree", "prune")
         run("git", "worktree", "add", "-B", branch, str(wt), f"origin/{base}")
         prompt = (f"Fix GitHub issue #{n} ({pick['title']}). Read it with `gh issue view {n}`. "
                   f"You are already on branch {branch} in the current directory. "
@@ -589,25 +642,20 @@ def main() -> int:
             print(redact(exc.stderr or "")[-1500:], file=sys.stderr)
         return 1
     finally:
-        if tmp is not None:
-            for args in (("git", "worktree", "remove", "--force", str(tmp / "wt")),
-                         None, ("git", "worktree", "prune")):
-                try:
-                    if args is None:
-                        shutil.rmtree(tmp)
-                    else:
-                        run(*args)
-                except (OSError, subprocess.SubprocessError) as exc:
-                    print(redact(f"agent-worker: cleanup failed: {exc}"), file=sys.stderr)
+        finalizing = True
         try:
             if cost is not None:
                 cost_file.write_text(json.dumps({"cost_usd": cost}))
         finally:
-            if status is not None:
-                try:
-                    status.finish(outcome)
-                except Exception:
-                    print("agent-worker: final status update failed", file=sys.stderr)
+            try:
+                if status is not None:
+                    try:
+                        status.finish(outcome)
+                    except Exception:
+                        print("agent-worker: final status update failed", file=sys.stderr)
+            finally:
+                if tmp is not None:
+                    cleanup_worktree(tmp)
 
 
 if __name__ == "__main__":

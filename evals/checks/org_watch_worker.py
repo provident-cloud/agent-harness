@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 TARGET = Path(os.environ.get("HARNESS_EVAL_TARGET") or os.getcwd()).resolve()
+REAL_GIT = shutil.which("git")
 if any(shutil.which(t) is None for t in ("uv", "git")):
     print("org-watch-worker: uv or git not on PATH")
     sys.exit(77)
@@ -32,6 +34,8 @@ GENV.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
             UV_CACHE_DIR=str(TMP / "uv-cache"),
             GIT_AUTHOR_NAME="acme", GIT_AUTHOR_EMAIL="acme@example.com",
             GIT_COMMITTER_NAME="acme", GIT_COMMITTER_EMAIL="acme@example.com")
+WORKER_PYTHON = subprocess.run(["uv", "python", "find", ">=3.11"], env=GENV,
+                               check=True, capture_output=True, text=True, timeout=30).stdout.strip()
 POLICY = {"label": "agent-ready", "issue_authors": ["acme-maintainer"],
           "max_tries_per_issue": 2}
 
@@ -54,6 +58,15 @@ if status and os.environ.get("TEST_STATUS_HANG") == "1":
     time.sleep(30)
 if status and os.environ.get("TEST_STATUS_FAIL") == "1":
     sys.exit(1)
+if a[:1] == ["api"] and os.environ.get("TEST_API_FAIL") == "1":
+    sys.exit(1)
+if a[:2] == ["issue", "edit"] and "--remove-label" in a and "agent:running" in opt("--remove-label"):
+    time.sleep(float(os.environ.get("TEST_SLOW_FINAL_LABEL", "0")))
+    if os.environ.get("TEST_TERM_FINISH"):
+        import signal
+        os.kill(os.getppid(), signal.SIGTERM)
+        time.sleep(0.1)
+        os.kill(os.getppid(), signal.SIGTERM)
 if a[:2] in (["issue", "list"], ["pr", "list"]):
     limit = "1" if "--head" in a else "1000"
     if a[:2] == ["issue", "list"] and opt("--label") == "agent:running":
@@ -64,7 +77,7 @@ if a[:2] == ["label", "list"]:
     assert opt("--limit") == "200" and opt("--json") == "name"
     print(json.dumps(fixture.get("labels", [])))
 elif a[:2] in (["label", "create"], ["issue", "edit"]):
-    sys.exit(0)
+    pass
 elif a[:1] == ["api"]:
     assert opt("--input") == "-"
     method = opt("--method")
@@ -73,6 +86,9 @@ elif a[:1] == ["api"]:
                else r"repos/\{owner\}/\{repo\}/issues/comments/\d+")
     assert method in ("POST", "PATCH") and any(re.fullmatch(pattern, arg) for arg in a)
     assert isinstance(json.loads(stdin)["body"], str)
+    body = json.loads(stdin)["body"]
+    if method == "PATCH" and "agent working" in body and "1 commits" in body and "worker terminated" not in body:
+        time.sleep(float(os.environ.get("TEST_SLOW_PATCH", "0")))
     print(json.dumps({"id": 99} if method == "POST" else {}))
 elif a[:2] == ["issue", "list"] and opt("--label") == "agent:running":
     assert opt("--state") == "all" and opt("--json") == "number"
@@ -96,6 +112,20 @@ elif a[:2] == ["pr", "create"]:
     print("https://example.com/acme/app/pull/1")
 else:
     sys.exit(2)
+with (out / "events.jsonl").open("a") as f:
+    f.write(json.dumps({"tool": "gh-done", **row}) + "\n")
+'''
+
+FAKE_GIT = r'''#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+a = sys.argv[1:]
+if a[:2] == ["worktree", "remove"]:
+    out = Path(os.environ["OUT"])
+    with (out / "events.jsonl").open("a") as f:
+        f.write(json.dumps({"tool": "git-remove", "argv": a}) + "\n")
+    time.sleep(float(os.environ.get("TEST_SLOW_REMOVE", "0")))
+os.execv(os.environ["TEST_REAL_GIT"], [os.environ["TEST_REAL_GIT"], *a])
 '''
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
@@ -160,6 +190,9 @@ with (Path(os.environ["OUT"]) / "gate.jsonl").open("a") as f:
                         "helpers": git("config", "--get-all", "credential.helper").stdout,
                         "status": git("status", "--porcelain").stdout,
                         "head": git("rev-parse", "HEAD").stdout.strip()}) + "\n")
+if os.environ.get("TEST_GATE_HANG"):
+    import time
+    time.sleep(300)
 if os.environ.get("TEST_GATE_DIRTY"):
     Path("work.txt").write_text("acme gate changed the tree\n")
     if os.environ["TEST_GATE_DIRTY"] == "commit":
@@ -231,7 +264,7 @@ def tick_env(mode: str = "commit", gate: str = "", **extra: str) -> dict:
            "GIT_CONFIG_VALUE_0": "", "GIT_CONFIG_KEY_1": "credential.helper",
            "GIT_CONFIG_VALUE_1": "harness-worker", "GIT_CONFIG_KEY_2": "core.askPass",
            "GIT_CONFIG_VALUE_2": "/usr/bin/false",
-           "TEST_MODE": mode, **extra}
+           "TEST_MODE": mode, "TEST_REAL_GIT": REAL_GIT, **extra}
 
 
 def tick(mode: str = "commit", gate: str = "", **extra: str) -> subprocess.CompletedProcess:
@@ -370,9 +403,33 @@ def grandchild_dead() -> bool:
         time.sleep(0.1)
 
 
+@contextmanager
+def worker(**extra: str):
+    # Direct Python keeps the worker PID available for precise signal timing.
+    proc = subprocess.Popen([WORKER_PYTHON, str(TARGET / "bin/agent-worker")],
+                            cwd=REPO, env=tick_env(**extra), start_new_session=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        yield proc
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate(timeout=5)
+
+
+
+def wait_for(predicate, timeout: float = 10) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError("worker did not reach the expected event")
+
+
 try:
     FAKEBIN.mkdir()
-    for name, body in (("gh", FAKE_GH), ("claude", FAKE_CLAUDE)):
+    for name, body in (("gh", FAKE_GH), ("claude", FAKE_CLAUDE), ("git", FAKE_GIT)):
         path = FAKEBIN / name
         path.write_text(body)
         path.chmod(0o755)
@@ -582,6 +639,70 @@ try:
               and label_edit(remove=("agent:running",)), f"exit {code}")
         proc.communicate(timeout=5)
 
+    with case("term-during-finish"):
+        setup("term-during-finish")
+        with worker(TEST_TERM_FINISH="1") as proc:
+            stdout, stderr = proc.communicate(timeout=15)
+        completed = [r for r in rows("events") if r["tool"] == "gh-done"
+                     and r["argv"][:2] == ["issue", "edit"]]
+        check("term-during-finish", cost() == 0.25 and clean()
+              and any("agent:running" in removes(r["argv"]) for r in completed)
+              and patches() and "worker terminated" in patches()[-1], stderr)
+
+    with case("repeated-term-during-finish"):
+        setup("repeated-term-during-finish")
+        with worker(gate="scripts/gate.sh", TEST_GATE_HANG="1",
+                    TEST_SLOW_FINAL_LABEL="2") as proc:
+            wait_for(lambda: rows("gate"))
+            proc.send_signal(signal.SIGTERM)
+            wait_for(lambda: label_edit(remove=("agent:running",)))
+            check("term-cost-before-status", cost() == 0.25)
+            proc.send_signal(signal.SIGTERM)
+            stdout, stderr = proc.communicate(timeout=10)
+        completed = [r for r in rows("events") if r["tool"] == "gh-done"
+                     and r["argv"][:2] == ["issue", "edit"]]
+        check("repeated-term-during-finish", proc.returncode == 1 and cost() == 0.25
+              and clean() and stopped()
+              and any("agent:running" in removes(r["argv"]) for r in completed)
+              and patches() and "worker terminated" in patches()[-1], stderr)
+
+    with case("term-slow-cleanup"):
+        setup("term-slow-cleanup")
+        with worker(mode="hang-child", TEST_SLOW_REMOVE="30") as proc:
+            wait_for(lambda: (OUT / "grandchild.pid").exists())
+            started = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            wait_for(lambda: any(r["tool"] == "git-remove" for r in rows("events")))
+            proc.send_signal(signal.SIGTERM)
+            stdout, stderr = proc.communicate(timeout=20)
+            elapsed = time.monotonic() - started
+        abandoned = Path(rows("claude")[0]["cwd"])
+        events = rows("events")
+        removed_at = next(i for i, r in enumerate(events) if r["tool"] == "git-remove")
+        check("term-slow-cleanup", proc.returncode == 1 and elapsed < 20 and stopped()
+              and grandchild_dead() and abandoned.exists()
+              and any(r["tool"] == "gh-done" and r["argv"][:2] == ["issue", "edit"]
+                      and "agent:running" in removes(r["argv"]) for r in events[:removed_at]),
+              f"elapsed {elapsed:.2f}s; {stderr}")
+        p = tick(mode="nothing")
+        check("leftover-worktree-retry", p.returncode == 0 and len(rows("claude")) == 2
+              and tries()["1"] == 2 and not abandoned.exists()
+              and git(REPO, "worktree", "list", "--porcelain") == WORKTREES, p.stderr)
+        shutil.rmtree(abandoned.parent, ignore_errors=True)
+        check("leftover-worktree-retry-clean", clean())
+
+    with case("term-first-during-cleanup"):
+        setup("term-first-during-cleanup")
+        with worker(TEST_SLOW_REMOVE="2") as proc:
+            wait_for(lambda: any(r["tool"] == "git-remove" for r in rows("events")))
+            proc.send_signal(signal.SIGTERM)
+            time.sleep(0.1)
+            proc.send_signal(signal.SIGTERM)
+            stdout, stderr = proc.communicate(timeout=10)
+        check("term-first-during-cleanup", cost() == 0.25 and clean()
+              and label_edit(remove=("agent:running",)), stderr)
+
+
     with case("push-fails"):
         setup("push-fails")
         hook = BARE / "hooks/pre-receive"
@@ -691,6 +812,22 @@ try:
                   and (name != "status-api-hangs" or elapsed < 20),
                   f"elapsed {elapsed:.2f}s; status calls {len(status_calls)}; rc {p.returncode}; {p.stdout} {p.stderr}")
 
+    with case("comment-breaker-final-label"):
+        setup("comment-breaker-final-label")
+        p = tick(mode="nothing", TEST_API_FAIL="1")
+        check("comment-breaker-final-label", p.returncode == 0 and cost() == 0.25
+              and clean() and len(calls("api")) == 2 and len(edits()) == 2
+              and "agent:running" in adds(edits()[0])
+              and "agent:running" in removes(edits()[-1]), p.stderr)
+
+    with case("comment-breaker-stale-label"):
+        setup("comment-breaker-stale-label", issues=[],
+              running=[{"number": n} for n in (3, 4, 5)])
+        p = tick(TEST_API_FAIL="1")
+        check("comment-breaker-stale-label", p.returncode == 0 and cost() == 0
+              and clean() and len(calls("api")) == 2 and len(edits()) == 3
+              and all(label_edit(n, remove=("agent:running",)) for n in (3, 4, 5)), p.stderr)
+
     for name, mode, used, extra in (
         ("needs-human-gate-edit", "edit-gate", 0, {}),
         ("needs-human-gate-last-try", "commit", 1, {"TEST_GATE_FAIL": "1"}),
@@ -769,6 +906,22 @@ try:
                       and not pushed() and not calls("pr", "create") if mode == "leak"
                       else pushed() and bool(calls("pr", "create"))
                       and pr_body().startswith("Fixes #1")), p.stderr)
+
+    with case("heartbeat-term-in-flight"):
+        setup("heartbeat-term-in-flight")
+        with worker(mode="slow-commit", AGENT_WORKER_HEARTBEAT="0.05",
+                    TEST_SLOW_PATCH="6") as proc:
+            wait_for(lambda: any("agent working" in body and "1 commits" in body
+                                 for body in patches()))
+            proc.send_signal(signal.SIGTERM)
+            stdout, stderr = proc.communicate(timeout=18)
+        updates = patches()
+        completed = [json.loads(r["stdin"])["body"] for r in rows("events")
+                     if r["tool"] == "gh-done" and r["argv"][:1] == ["api"]
+                     and option(r["argv"], "--method") == "PATCH"]
+        check("heartbeat-term-in-flight", proc.returncode == 1 and stopped() and clean()
+              and "worker terminated" in updates[-1]
+              and len(completed) == len(updates) and "worker terminated" in completed[-1], stderr)
 
     with case("heartbeat"):
         setup("heartbeat")
