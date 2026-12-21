@@ -5,7 +5,8 @@
 # ///
 """Fix one eligible issue in a temporary worktree, then gate and open a PR.
 
-watch-tick supplies HARNESS_POLICY, HARNESS_COST_FILE and HARNESS_BASE_BRANCH.
+watch-tick supplies HARNESS_POLICY, HARNESS_COST_FILE, HARNESS_BASE_BRANCH and
+HARNESS_WORKER_DEADLINE (Unix epoch seconds).
 Tries stay in git's common directory; the user's checkout stays untouched.
 AGENT_WORKER_CLAUDE_TIMEOUT overrides the Claude limit in seconds (tests only).
 Gate timeouts stop the process group, comment on the issue and exit 0.
@@ -28,6 +29,10 @@ from pathlib import Path
 # the worker group, and _on_term stops the child group before cleanup below.
 CLAUDE_TIMEOUT = 45 * 60
 GATE_TIMEOUT = 45 * 60
+GATE_RESERVE = 15 * 60  # Hold this much back from the agent when a gate is set.
+MIN_AGENT_TIME = 5 * 60
+# Push allows 300s and gh allows 120s. Share one push window with the PR and report.
+TAIL = 5 * 60
 live_child: subprocess.Popen | None = None
 term_at: float | None = None
 finalizing = False
@@ -88,6 +93,33 @@ def status_failed() -> None:
     status_failures += 1
     print("agent-worker: status update failed" +
           ("; disabling status writes" if status_failures >= 2 else ""), file=sys.stderr)
+
+
+def worker_deadline() -> float | None:
+    try:
+        deadline = float(os.environ["HARNESS_WORKER_DEADLINE"])
+        if math.isfinite(deadline) and deadline > time.time():
+            return deadline
+    except (KeyError, ValueError):
+        pass
+    print("agent-worker: missing, invalid or expired HARNESS_WORKER_DEADLINE; "
+          "using fixed time limits", file=sys.stderr)
+    return None
+
+
+class ShortAgentBudget(Exception):
+    pass
+
+
+def agent_limit(deadline: float | None, gate: str) -> float:
+    if "AGENT_WORKER_CLAUDE_TIMEOUT" in os.environ:
+        return float(os.environ["AGENT_WORKER_CLAUDE_TIMEOUT"])
+    if deadline is None:
+        return CLAUDE_TIMEOUT
+    remaining = deadline - time.time() - TAIL - (GATE_RESERVE if gate else 0)
+    if remaining < MIN_AGENT_TIME:
+        raise ShortAgentBudget
+    return min(CLAUDE_TIMEOUT, remaining)
 
 
 def time_left(timeout: float) -> float:
@@ -217,11 +249,14 @@ class Status:
                        f"repos/{{owner}}/{{repo}}/issues/comments/{self.id}", "--input", "-",
                        input=json.dumps({"body": self.body()}))
 
-    def start(self, base: str, timeout: float) -> None:
-        labels(self.n, (RUNNING,), (COMPLETE, NEEDS_HUMAN))
+    def start_phase(self, base: str, timeout: float) -> None:
         identity = os.environ.get("HARNESS_WORKER_IDENTITY") or "this machine"
         self.phase("started", f"started: base `{base}`, branch `agent/issue-{self.n}`, "
                    f"run by {identity}; agent time limit {timeout / 60:g} minutes")
+
+    def start(self, base: str, timeout: float) -> None:
+        labels(self.n, (RUNNING,), (COMPLETE, NEEDS_HUMAN))
+        self.start_phase(base, timeout)
         self.id = comment(self.n, self.body())
 
     def counts(self) -> tuple[int, int, int, int]:
@@ -299,9 +334,10 @@ class Status:
         self.progress(finished=True, cost=cost)
         self.edit()
 
-    def gate(self, path: str, state: str, duration: float = 0) -> None:
+    def gate(self, path: str, state: str, duration: float = 0, timeout: float | None = None) -> None:
         self.phase("gate", f"gate `{path}`: {state}" +
-                   (f" ({duration:.0f}s)" if state != "running" else ""), state != "running")
+                   (f" (time limit {timeout / 60:g} minutes)" if timeout is not None else
+                    f" ({duration:.0f}s)"), state != "running")
         self.edit()
 
     def finish(self, outcome: str) -> None:
@@ -446,6 +482,7 @@ def main() -> int:
     status = None
     outcome = "worker stopped before the agent ran"
     try:
+        deadline = worker_deadline()
         base = os.environ.get("HARNESS_BASE_BRANCH", "")
         if not base.strip():
             raise ValueError("HARNESS_BASE_BRANCH is required")
@@ -516,11 +553,13 @@ def main() -> int:
             status.succeeded = True
             print(f"issue #{n}: opened the missing PR for {branch}")
             return 0
-        tries[n] = tries.get(n, 0) + 1
-        tries_file.write_text(json.dumps(tries))
         status = Status(n, tries, tries_file, maximum)
         ensure_labels()
-        claude_timeout = float(os.environ.get("AGENT_WORKER_CLAUDE_TIMEOUT", CLAUDE_TIMEOUT))
+        previous_tries = tries.get(n, 0)
+        claude_timeout = agent_limit(deadline, gate)
+        tries[n] = previous_tries + 1
+        tries_file.write_text(json.dumps(tries))
+        status.k = tries[n]
         status.start(base, claude_timeout)
         run("git", "fetch", "origin", base, timeout=300)
         # A caller's TMPDIR may point inside its checkout. Keep our work outside it.
@@ -547,14 +586,18 @@ def main() -> int:
         if gate:
             prompt += f" Run the gate as exactly `{gate}` from the current directory (never cd, never pipe)."
             allowed += f" Bash({gate}:*)"
-        # Base-branch project settings and MCP config have not had key-2 review.
+        # Fetch and worktree setup also spent time against the same deadline.
+        launch_limit = agent_limit(deadline, gate)
+        if launch_limit != claude_timeout:
+            status.start_phase(base, launch_limit)
         outcome = "agent failed"
         status.agent_start(wt, base)
         try:
+            # Base-branch project settings and MCP config have not had key-2 review.
             p = run_child("claude", "-p", prompt, "--output-format", "json", "--permission-mode",
                           "acceptEdits", "--allowedTools", allowed,
                           "--setting-sources", "user", "--strict-mcp-config", cwd=wt,
-                          timeout=claude_timeout)
+                          timeout=launch_limit)
             try:
                 result = json.loads(p.stdout)
                 reported_cost = float(result["total_cost_usd"])
@@ -607,11 +650,17 @@ def main() -> int:
                 return 0
             # Run the executable directly; no shell, cd prefix or pipeline.
             outcome = "gate failed"
-            status.gate(gate, "running")
+            gate_timeout = GATE_TIMEOUT if deadline is None else min(
+                GATE_TIMEOUT, deadline - time.time() - TAIL)
+            if gate_timeout <= 0:
+                outcome = "gate timed out"
+                comment(n, "The worker had no time left to run the gate.")
+                return 0
+            status.gate(gate, "running", timeout=gate_timeout)
             gate_at = time.monotonic()
             try:
                 p = run_child(str(wt / gate), cwd=wt, env=gate_env(),
-                              timeout=GATE_TIMEOUT, combine_output=True)
+                              timeout=gate_timeout, combine_output=True)
             except subprocess.TimeoutExpired:
                 outcome = "gate timed out"
                 status.gate(gate, "failed", time.monotonic() - gate_at)
@@ -638,6 +687,17 @@ def main() -> int:
         status.succeeded = True
         pr = re.search(r"/pull/(\d+)", p.stdout)
         outcome = f"PR #{pr[1]} opened" if pr else "PR opened"
+        return 0
+    except ShortAgentBudget:
+        if status.k != previous_tries:  # Setup spent the remaining agent budget.
+            status.k = tries[n] = previous_tries
+            tries_file.write_text(json.dumps(tries))
+        cost = 0
+        status.non_retryable = True
+        outcome = "worker.timeout is too short for the agent" + (
+            " plus the gate" if gate else "") + " and final reporting"
+        if status.id is None:
+            comment(n, outcome + ".")
         return 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         print(redact(f"agent-worker: {exc}"), file=sys.stderr)

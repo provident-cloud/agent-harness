@@ -30,6 +30,8 @@ FAILS: list[str] = []
 TMP = Path(tempfile.mkdtemp()).resolve()
 FAKEBIN, SEED = TMP / "fakebin", TMP / "seed"
 GENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+GENV.pop("HARNESS_WORKER_DEADLINE", None)
+GENV.pop("AGENT_WORKER_CLAUDE_TIMEOUT", None)
 GENV.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
             UV_CACHE_DIR=str(TMP / "uv-cache"),
             GIT_AUTHOR_NAME="acme", GIT_AUTHOR_EMAIL="acme@example.com",
@@ -457,6 +459,8 @@ try:
         setup("happy-path", issues=[issue(2), issue(1)])
         p = tick()
         agents, prs = rows("claude"), calls("pr", "create")
+        check("no-deadline", "agent time limit 45 minutes" in posts()[0]
+              and p.stderr.count("HARNESS_WORKER_DEADLINE") == 1, p.stderr)
         check("happy-path", p.returncode == 0 and len(agents) == 1 and len(prs) == 1
               and Path(agents[0]["cwd"]) != REPO and not Path(agents[0]["cwd"]).is_relative_to(REPO)
               and agents[0]["branch"] == "agent/issue-1"
@@ -612,9 +616,26 @@ try:
             check(f"gate-{name}-refused", p.returncode == 1 and "gate" in p.stderr
                   and not rows("claude") and not TRIES.exists() and clean(), p.stderr)
 
+    with case("shared-deadline"):
+        setup("shared-deadline")
+        p = tick(gate="scripts/gate.sh", HARNESS_WORKER_DEADLINE=str(time.time() + 30 * 60))
+        agent = re.search(r"agent time limit ([\d.]+) minutes", posts()[0])
+        gate = re.search(r"running \(time limit ([\d.]+) minutes", "\n".join(patches()))
+        check("shared-deadline", p.returncode == 0 and pushed() and agent and gate
+              and 8 <= float(agent[1]) <= 10 and 23 <= float(gate[1]) <= 25, p.stderr)
+
+    with case("deadline-too-short"):
+        setup("deadline-too-short")
+        p = tick(gate="scripts/gate.sh", HARNESS_WORKER_DEADLINE=str(time.time() + 24 * 60))
+        check("deadline-too-short", p.returncode == 0 and cost() == 0 and not rows("claude")
+              and any("worker.timeout is too short for the agent plus the gate" in b for b in posts())
+              and label_edit(add=("agent:needs-human",)) and not try_counts(tries())
+              and "1" in tries()["_parked"] and clean(), p.stderr)
+
     with case("claude-timeout"):
         setup("claude-timeout")
-        p = tick(mode="hang-child", AGENT_WORKER_CLAUDE_TIMEOUT="3")
+        p = tick(mode="hang-child", AGENT_WORKER_CLAUDE_TIMEOUT="3",
+                 HARNESS_WORKER_DEADLINE=str(time.time() + 60))
         check("claude-timeout", p.returncode == 1 and grandchild_dead()
               and not COST.exists() and not pushed() and not calls("pr", "create")
               and clean() and stopped(), p.stderr)
