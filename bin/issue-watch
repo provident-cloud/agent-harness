@@ -69,7 +69,7 @@ usage: bin/issue-watch <command> [options]
   start|stop|restart --name <watch>
   status [--name <watch>]     launchd state, last exit, recent ticks, staleness
   list                        every installed watch
-  logs --name <watch> [-n 40] tail that watch's tick log
+  logs --name <watch> [-n 40] tail that watch's logs and recent ticks
   run --repo <path>           run the poll script once, in the foreground, now
                              standard worker: bin/watch-tick <repo>
 
@@ -349,9 +349,53 @@ cmd_status() {
 }
 
 cmd_logs() {
-  local name="$1" n="${2:-40}" repo
+  local name="$1" n="${2:-40}" repo d shown=0
   repo="$(repo_of "$name")" || die "not installed: $name"
-  tail -n "$n" "$repo/.claude/dev-loop/log/watch.log" 2>/dev/null || dim "no log yet"
+  d="$repo/.claude/dev-loop/log"
+  # A repo's own poll script writes watch.log.
+  if [ -s "$d/watch.log" ]; then
+    tail -n "$n" "$d/watch.log"; shown=1
+  fi
+  # The standard worker (an org watch) writes no watch.log. Its output goes to
+  # launchd.log, and watch-tick writes one journal row per tick.
+  if [ -s "$d/launchd.log" ]; then
+    [ "$shown" = 1 ] && echo
+    printf '==> %s (worker output)\n' "$d/launchd.log"
+    tail -n "$n" "$d/launchd.log"; shown=1
+  fi
+  local ticks
+  ticks="$(python3 - "$ROOT/var/usage.jsonl" "$(basename "$repo")" "$n" <<'PY' 2>/dev/null
+import json, sys
+path, repo, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
+rows = []
+with open(path) as f:
+    for line in f:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get("tool") == "watch-tick" and r.get("repo") == repo:
+            rows.append(r)
+for r in rows[-n:]:
+    out = [r.get("ts", "?")[:16].replace("T", " "), r.get("outcome", "?")]
+    if r.get("reason"):
+        out.append(r["reason"])
+    if r.get("exit") is not None:
+        out.append(f"exit={r['exit']}")
+    if r.get("duration_s") is not None:
+        out.append(f"{r['duration_s']:.0f}s")
+    if r.get("cost_usd"):
+        out.append(f"${r['cost_usd']:.2f}")
+    if r.get("timed_out"):
+        out.append("TIMED OUT")
+    print("  ".join(out))
+PY
+)" || ticks=""
+  if [ -n "$ticks" ]; then
+    [ "$shown" = 1 ] && echo
+    printf '==> ticks (UTC, from %s)\n%s\n' "$ROOT/var/usage.jsonl" "$ticks"; shown=1
+  fi
+  [ "$shown" = 1 ] || dim "no log yet"
 }
 
 cmd_run() {
