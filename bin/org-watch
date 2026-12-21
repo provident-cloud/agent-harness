@@ -86,7 +86,7 @@ examples
   bin/org-watch tick                        discover, then clone candidates into quarantine
   bin/org-watch verify --repo NAME          re-check key 1 for one repo now
   bin/org-watch trust --repo NAME           key 2: review and trust a pending repo (interactive)
-  bin/org-watch scaffold --repo PATH        standard worker enablement file on a branch
+  bin/org-watch scaffold --repo PATH        enablement file and issue skill on a branch
   bin/org-watch install                     the LaunchAgent: a tick every org_watch.interval
   bin/org-watch uninstall                   remove it and every managed watch (state stays)
   bin/org-watch status                      state, slots, runs and spend today
@@ -1406,6 +1406,10 @@ def reconcile_watches(settings: h.OrgWatchSettings, state: dict[str, Any],
     return out
 
 
+# Breaks a large ask into single-goal issues the standard worker can take.
+ISSUE_SKILL = ".claude/skills/plan-issues/SKILL.md"
+
+
 def cmd_scaffold(args: argparse.Namespace) -> int:
     """Put enablement and an optional custom poll on a new branch. Never commits:
     key 1 is an approver's OWN signed commit, so the commit is theirs to make."""
@@ -1415,13 +1419,21 @@ def cmd_scaffold(args: argparse.Namespace) -> int:
         raise h.HarnessError(f"not a git checkout: {repo}")
     if git("status", "--porcelain", cwd=repo).stdout.strip():
         raise h.HarnessError(f"{repo} has uncommitted changes; commit or stash them first")
-    branch = args.branch
-    p = git("switch", "-c", branch, cwd=repo)
-    if p.returncode != 0:
-        raise h.HarnessError(f"git switch -c {branch}: {p.stderr.strip()}")
     src = h.harness_root() / "examples" / "acme" / "org-watch"
     enable = repo / settings.enablement_file
     poll = repo / settings.worker_script
+    skill = repo / ISSUE_SKILL
+    # Decide before switching: a repo with every file needs no branch at all.
+    if enable.exists() and skill.exists() and (poll.exists() or not args.custom_poll):
+        h.info("requested files already exist; nothing written")
+        return 0
+    branch = args.branch
+    if git("rev-parse", "-q", "--verify", f"refs/heads/{branch}", cwd=repo).returncode == 0:
+        raise h.HarnessError(f"branch {branch} already exists in {repo}: merge or delete it, "
+                             "or pass --branch NAME")
+    p = git("switch", "-c", branch, cwd=repo)
+    if p.returncode != 0:
+        raise h.HarnessError(f"git switch -c {branch}: {p.stderr.strip()}")
     wrote = []
     if not enable.exists():
         text = (src / "autonomy.yaml").read_text()
@@ -1438,18 +1450,30 @@ def cmd_scaffold(args: argparse.Namespace) -> int:
         shutil.copyfile(src / "poll", poll)
         poll.chmod(0o755)
         wrote.append(settings.worker_script)
-    if not wrote:
-        h.info("requested files already exist; nothing written")
+    if not skill.exists():
+        skill.parent.mkdir(parents=True, exist_ok=True)
+        text = (src / "plan-issues" / "SKILL.md").read_text()
+        skill.write_text(text.replace(".agent/autonomy.yaml", settings.enablement_file))
+        wrote.append(ISSUE_SKILL)
     for f in wrote:
         h.ok(f"wrote {f}")
     h.info("")
     h.info("Next, as an approver (" + (", ".join(settings.approvers) or "none set") + "):")
-    read = "the enablement file and poll" if args.custom_poll else "the enablement file"
-    h.info(f"  1. Read {read}. Edit issue_authors, label, limits and worker.")
-    h.info(f"  2. git -C {repo} add -A && git -C {repo} commit -S -m 'Enable unattended work'")
+    if settings.enablement_file in wrote:
+        read = ("the enablement file and poll" if settings.worker_script in wrote
+                else "the enablement file")
+        h.info(f"  1. Read {read}. Edit issue_authors, label, limits and worker.")
+        message = "Enable unattended work"
+    else:
+        h.info(f"  1. Read {', '.join(wrote)}. Tune it for this repo if needed.")
+        message = "Add files for unattended work"
+    h.info(f"  2. git -C {repo} add -A && git -C {repo} commit -S -m '{message}'")
     h.info("     (-S: key 1 needs a signed commit, with an email linked to your GitHub account)")
     h.info(f"  3. Push {branch}, open a pull request, merge it to the default branch.")
     h.info(f"  4. bin/org-watch trust --repo {repo.name}   (at a terminal: key 2)")
+    if ISSUE_SKILL in wrote:
+        h.info(f"     {ISSUE_SKILL} is agent config: on a trusted repo the next tick")
+        h.info("     revokes trust when it reaches the default branch. Run trust again then.")
     return 0
 
 
@@ -1814,7 +1838,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     tr = sub.add_parser("trust", help="key 2: a person at this terminal trusts a pending repo")
     tr.add_argument("--repo", required=True, metavar="NAME")
     tr.set_defaults(func=cmd_trust)
-    sc = sub.add_parser("scaffold", help="put standard worker enablement "
+    sc = sub.add_parser("scaffold", help="put standard worker enablement and the issue skill "
                         "on a new branch of a checkout (never commits)")
     sc.add_argument("--repo", required=True, metavar="PATH")
     sc.add_argument("--branch", default="agent/enable-autonomy")

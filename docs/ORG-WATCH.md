@@ -234,6 +234,33 @@ change with a verified signature. Merge it to the default branch, then run
 A harness change now changes what every standard repo runs. Review harness PRs
 with that in mind. The repo's trust fingerprint does not cover harness code.
 
+### Writing issues for the worker
+
+One issue gives one goal, one branch and one PR. The agent reads only its own
+issue. It has file tools, git commit and the gate. It has no MCP servers, no
+other models and no network tools. One `worker.timeout` (default 1 h) covers the
+agent and the gate together. An issue that asks for several PRs, a plan, or
+another tool stops with `agent:needs-human`.
+
+To break a large ask into issues that fit, run `/plan-issues <ask or issue
+number>` in the repo. `bin/org-watch scaffold` writes that skill to
+`.claude/skills/plan-issues/SKILL.md`; each repo can tune its copy. The skill:
+
+- rewrites the ask as outcomes that can be checked. It does not copy the source
+  text, because a posted issue is an instruction to an agent;
+- shows every title and body in full, and posts nothing before approval;
+- posts as the user, and only drafts if that login is not in `issue_authors`
+  or the repo does not use the standard worker with a gate;
+- removes the label from the source issue first, creates the children without
+  the label, then labels only those with no dependency.
+
+The worker does not know about order. Add the label to the next wave by hand:
+add it to a dependent issue only after the PRs it depends on are merged into the
+base branch. `agent:complete` means only that a PR is open.
+
+The skill file is in the trust surface (`.claude/*`). Adding it to a trusted
+repo revokes trust at the next tick after the merge. Run `trust` again then.
+
 ## Set it up
 
 1. **Configure** `config/harness.yaml`:
@@ -293,8 +320,10 @@ with that in mind. The repo's trust fingerprint does not cover harness code.
    bin/org-watch scaffold --repo ~/src/acme/new-repo
    ```
 
-   This writes `.agent/autonomy.yaml` on the branch `agent/enable-autonomy`.
-   It selects the standard worker. It never commits. Read the file and edit it.
+   This writes `.agent/autonomy.yaml` and the issue skill
+   `.claude/skills/plan-issues/SKILL.md` on the branch `agent/enable-autonomy`.
+   It selects the standard worker. It never commits. Read the files and edit them.
+   It writes only what is missing; with nothing missing it does not make a branch.
    Use `--custom-poll` to also write an example poll and select the script worker.
    In that case, read and edit both files. Then, as an approver:
 
