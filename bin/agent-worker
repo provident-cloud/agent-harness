@@ -581,7 +581,10 @@ def main() -> int:
         message = str(result.get("result") or "")
         commits = int(run("git", "rev-list", "--count", f"origin/{base}..{branch}", cwd=wt).stdout)
         if not commits:
+            # The issue text is the same on the next try, so a retry rarely helps:
+            # an agent that stopped by choice stops again (measured: twice, same reason).
             outcome = "agent made no change"
+            status.non_retryable = True
             comment(n, "The worker made no change for this issue.\n\n" + fenced(message, 1500))
             return 0
         # Gate only the committed tree that will be pushed, including ignored files.

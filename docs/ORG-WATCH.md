@@ -186,12 +186,20 @@ A person can add `agent:needs-human` to hold an issue. The worker skips it.
 Remove that label to release the issue. After the last try, removing the label
 gives the issue one more try.
 
+Some stops do not use up the tries first: they add `agent:needs-human` at once,
+because a retry with the same issue text gives the same result. These are: no
+new commit (the agent could not or would not do the issue), a change to the
+gate, and a gate that changes the tree. An agent error, a failed gate or a
+timeout gets another try.
+
 ### How the worker runs
 
 The worker creates its own worktree in a temporary folder outside the checkout.
 Claude edits and commits there. It does not switch the user's checkout. The
 base branch's project config has not had key-2 review. The worker does not load
-it: Claude gets `--setting-sources user --strict-mcp-config`.
+it: Claude gets `--setting-sources user --strict-mcp-config`. The worker never
+loads the `delegate` tool or any other MCP server. Work that needs another model
+runs in an interactive session.
 
 The worker resets the worktree to HEAD and removes all uncommitted files before
 the gate runs. The gate runs PR code, like CI. Its environment has no App token
