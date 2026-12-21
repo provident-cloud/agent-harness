@@ -37,7 +37,7 @@ is the changelog. Beyond the original design:
 - **Response caching**: LiteLLM disk cache (24h TTL, `var/litellm-cache`) plus
   cache-hit labeling in `bin/usage-report`.
 - **Upstream version pins**: `fastapi<0.140` in `setup.sh` (a ceiling, not a
-  fix), and `mcp>=2.3,<3` in both `mcp/*/server.py` PEP-723 headers. The servers
+  fix), and `mcp>=2.4,<3` in both `mcp/*/server.py` PEP-723 headers. The servers
   use `mcp.server.mcpserver.MCPServer`. The `mcp-replay` self-check pins their
   observable behaviour to a recording first made on mcp 1.x; run it after any
   SDK bump.
