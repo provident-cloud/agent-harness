@@ -441,15 +441,15 @@ def budget_problem(name: str, policy: dict[str, Any], settings: h.OrgWatchSettin
     return ""
 
 
-def take_slot(n: int) -> Any:
-    """A free slot among n, as an open locked file (released when it closes), or None."""
+def take_slot(n: int) -> tuple[int, Any] | None:
+    """Return the index and locked file for a free slot, or None."""
     d = h.harness_root() / "var" / "watch-slots"
     d.mkdir(parents=True, exist_ok=True)
     for i in range(n):
         fh = (d / f"slot-{i}.lock").open("w")
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return fh
+            return i, fh
         except BlockingIOError:
             fh.close()
     return None
@@ -604,6 +604,19 @@ def run_cost(path: Path, name: str) -> float | None:
     return None
 
 
+def gate_wait(path: Path) -> dict[str, Any]:
+    """`gate_wait_s` from the cost file, when the standard worker wrote one."""
+    try:
+        with open(path, opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as fh:
+            if stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                wait = json.load(fh).get("gate_wait_s")
+                if isinstance(wait, (int, float)) and not isinstance(wait, bool):
+                    return {"gate_wait_s": wait}
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {}
+
+
 def _on_term(signum: int, frame: Any) -> None:
     raise SystemExit(128 + signum)
 
@@ -672,9 +685,18 @@ def main(argv: list[str]) -> int:
         return skip(name, problem)
 
     # 4. slot
-    slot = take_slot(settings.limits.max_concurrent_ticks)
-    if slot is None:
+    acquired = take_slot(settings.limits.max_concurrent_ticks)
+    if acquired is None:
         return skip(name, f"all {settings.limits.max_concurrent_ticks} slot(s) busy", EXIT_DEFERRED)
+
+    index, slot = acquired
+    limit = settings.limits.admit_load_per_core
+    if index > 0 and limit > 0:
+        load = os.getloadavg()[0] / (os.cpu_count() or 1)
+        if load > limit:
+            slot.close()
+            return skip(name, f"load too high for an extra slot (load/core {load:g} > {limit:g})",
+                        EXIT_DEFERRED)
 
     target = h.harness_root() / "bin" / "agent-worker" if standard else (repo / script).resolve()
     if standard and (not target.is_file() or not os.access(target, os.X_OK)):
@@ -757,6 +779,8 @@ def main(argv: list[str]) -> int:
                 return skip(name, problem)
             started = time.monotonic()
             env["HARNESS_WORKER_DEADLINE"] = str(time.time() + timeout)
+            env["HARNESS_GATE_SLOTS"] = str(settings.limits.max_concurrent_gates)
+            env["HARNESS_GATE_SLOTS_DIR"] = str(h.harness_root() / "var" / "gate-slots")
             env["HARNESS_BASE_BRANCH"] = base
             env["HARNESS_WORKER_LANE"] = str(LANE)
             proc = subprocess.Popen([str(target)], cwd=str(repo),
@@ -789,6 +813,7 @@ def main(argv: list[str]) -> int:
                 running.unlink(missing_ok=True)
             duration = round(time.monotonic() - started, 1)
             cost = run_cost(cost_file, name)
+            wait_fields = gate_wait(cost_file)
         finally:
             # Every path out -- a skip, an exception, SIGTERM -- revokes. A no-op
             # when the run's own close() already did it.
@@ -812,7 +837,7 @@ def main(argv: list[str]) -> int:
            timed_out=timed_out, direct_push=pushed or None,
            identity=cred.name if cred else "machine-user",
            token_refresh_errors=(cred.refresh_errors if cred else None) or None,
-           tokens_unrevoked=unrevoked or None)
+           tokens_unrevoked=unrevoked or None, **wait_fields)
     if timed_out:
         h.warn(f"watch-tick {name}: killed after {timeout}s")
     return code if code >= 0 else 1

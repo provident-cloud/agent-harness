@@ -91,6 +91,20 @@ refused("limits-lanes-zero", {**ON, "limits": {"max_parallel_workers_per_repo": 
 refused("not-a-mapping", ["acme"], "`org_watch:` must be a mapping")
 refused("enablement-escapes", {**ON, "enablement_file": "../x"}, "org_watch.enablement_file")
 
+def rejects_limit(key: str, value: object) -> bool:
+    try:
+        h.parse_org_watch({"limits": {key: value}})
+    except h.HarnessError as exc:
+        return f"limits.{key}" in str(exc)
+    return False
+
+
+high = h.parse_org_watch({"limits": {"max_concurrent_gates": 8, "admit_load_per_core": 4}})
+check("gate-limits-bounds", off.limits.max_concurrent_gates == 1 and off.limits.admit_load_per_core == 0
+      and high.limits.max_concurrent_gates == 8 and high.limits.admit_load_per_core == 4
+      and all(rejects_limit("max_concurrent_gates", v) for v in (0, 9, 1.5, True))
+      and all(rejects_limit("admit_load_per_core", v) for v in (-1, 4.1, float("nan"), True)))
+
 full = h.parse_org_watch({
     **ON, "approvers": ["Alice", "bob-2"], "interval": 600,
     "deny": [".github", "*-archive"], "worker": {"script": "ops/poll", "interval": 3600},

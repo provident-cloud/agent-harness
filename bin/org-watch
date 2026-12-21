@@ -1239,6 +1239,8 @@ def cmd_status(args: argparse.Namespace) -> int:
                 except BlockingIOError:
                     slots_busy += 1
     h.info(f"  slots       {slots_busy}/{settings.limits.max_concurrent_ticks} busy")
+    h.info(f"  gate limit  {settings.limits.max_concurrent_gates}")
+    h.info(f"  load/core   {settings.limits.admit_load_per_core:g} (0 disables the check)")
     runs = today_runs()
     if "?" in runs:
         h.warn("  runs.jsonl has unreadable lines: every budget counts as spent")

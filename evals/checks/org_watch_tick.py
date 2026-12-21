@@ -93,11 +93,13 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         FAILS.append(name)
 
 
-def config(enabled: bool = True, slots: int = 1, lanes: int = 1) -> None:
+def config(enabled: bool = True, slots: int = 1, lanes: int = 1,
+           load_limit: float = 0) -> None:
     (ROOT / "config" / "harness.yaml").write_text(
         f"version: 1\ntier: 32gb\nworkspace_root: {WS}\norg_watch:\n"
         f"  enabled: {str(enabled).lower()}\n  owners: [acme]\n  approvers: [alice]\n"
         f"  quarantine_dir: '{TMP / 'q'}'\n  limits:\n    max_concurrent_ticks: {slots}\n"
+        f"    admit_load_per_core: {load_limit}\n    max_concurrent_gates: 2\n"
         "    daily_usd_per_repo: 10\n    daily_usd_global: 20\n    daily_runs_per_repo: 12\n"
         f"    max_parallel_workers_per_repo: {lanes}\n")
 
@@ -184,6 +186,23 @@ try:
     (ORG / "STOP").unlink(missing_ok=True)
     config(); state()
 
+    reset()
+    config(slots=2, load_limit=1.5)
+    # Fix the load and CPU count in the tick subprocess.
+    (FAKEBIN / "sitecustomize.py").write_text(
+        "import os\nos.getloadavg = lambda: (4, 4, 4)\nos.cpu_count = lambda: 2\n")
+    slot_dir = ROOT / "var" / "watch-slots"
+    slot_dir.mkdir(parents=True, exist_ok=True)
+    with (slot_dir / "slot-0.lock").open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        extra, err = tick("missing-poll", PYTHONPATH=str(FAKEBIN))
+        refused = not ran() and rows()[-1].get("reason") == (
+            "load too high for an extra slot (load/core 2 > 1.5)")
+    first, err = tick("missing-poll", PYTHONPATH=str(FAKEBIN))
+    check("load-check-extra-slot-only", extra == 75 and refused and first == 1
+          and "poll script missing" in rows()[-1].get("reason", ""), err)
+    config()
+
     # ------------------------------------------------------------ 2. run
     reset()
     before = time.time()
@@ -193,6 +212,8 @@ try:
     env = (OUT / "env.txt").read_text() if (OUT / "env.txt").exists() else ""
     deadline = dict(line.split("=", 1) for line in env.splitlines() if "=" in line).get(
         "HARNESS_WORKER_DEADLINE", "0")
+    check("env-has-gate-slots", "HARNESS_GATE_SLOTS=2" in env.splitlines()
+          and f"HARNESS_GATE_SLOTS_DIR={ROOT}/var/gate-slots" in env.splitlines())
     check("env-has-deadline", before + 90 <= float(deadline) <= after + 90, deadline)
     if not rows():
         raise RuntimeError(f"tick exited {code} without a journal row: {err}")
@@ -507,7 +528,7 @@ Path(os.environ["OUT"], "standard.json").write_text(json.dumps({
     "cwd": os.getcwd(), "argv": sys.argv, "base": os.environ["HARNESS_BASE_BRANCH"],
     "lane": os.environ.get("HARNESS_WORKER_LANE"),
     "policy": json.loads(os.environ["HARNESS_POLICY"])}))
-Path(os.environ["HARNESS_COST_FILE"]).write_text('{"cost_usd": 0.25}')
+Path(os.environ["HARNESS_COST_FILE"]).write_text('{"cost_usd": 0.25, "gate_wait_s": 2.5}')
 ''')
     worker_path.chmod(0o755)
     standard()
@@ -516,7 +537,7 @@ Path(os.environ["HARNESS_COST_FILE"]).write_text('{"cost_usd": 0.25}')
     check("standard-runs-harness-worker", code == 0 and not ran()
           and result.get("cwd") == str(REPO) and result.get("argv") == [str(worker_path)]
           and result.get("policy") == standard_policy and rows()[-1].get("worker") == "standard"
-          and rows()[-1].get("cost_usd") == 0.25, f"{result} {err[-300:]}")
+          and rows()[-1].get("gate_wait_s") == 2.5 and rows()[-1].get("cost_usd") == 0.25, f"{result} {err[-300:]}")
     check("standard-base-defaults-to-trusted", result.get("base") == "main", str(result))
     check("lane-zero-by-default", result.get("lane") == "0" and "lane" not in rows()[-1],
           f"{result} {rows()[-1:]}")
