@@ -150,7 +150,10 @@ With `org_watch.app` set, every run acts as the App's bot account
 
 The run row in `var/org-watch/runs.jsonl` has `identity`: the bot's name, or
 `machine-user` when no App is set. Without an App, the run acts as you, and
-watch-tick warns on every run.
+watch-tick warns on every run. If watch-tick receives SIGTERM during the run,
+it stops the worker group and writes a run row with `terminated: true`.
+The row includes the duration, the worker exit code (or -15 if unknown),
+and the reported cost (or `null` if unknown).
 
 To see the bot's work live, use `bin/local watch-sessions -f`.
 
@@ -233,6 +236,11 @@ repos), passes the same budget check, and writes its own journal row with
 `lane`. A lane above the limit defers and runs nothing. Lanes do not count
 against `max_managed_watches`. `bin/org-watch status` shows `lanes 0,1` and one
 `RUNNING` entry for each lane that runs.
+
+The worker and watch-tick take `agent-fetch.lock` in git's common directory
+before they fetch. After 120 seconds they warn and fetch without the lock.
+On a ref lock race they wait two seconds and try again, up to three attempts
+in total. Other fetch errors fail on the first attempt.
 
 ### What the issue shows
 

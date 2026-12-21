@@ -33,6 +33,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+from git_fetch import locked_fetch  # noqa: E402
+
 # watch-tick's worker.timeout (default 1 h) is the real limit: it sends TERM to
 # the worker group, and _on_term stops the child group before cleanup below.
 CLAUDE_TIMEOUT = 45 * 60
@@ -918,7 +921,8 @@ def main() -> int:
         tries.update(count_try)
         status.k = tries.get(n)
         status.start(base, claude_timeout)
-        run("git", "fetch", "origin", base, timeout=300)
+        locked_fetch(common, lambda: run("git", "fetch", "origin", base, timeout=300,
+                                         check=False)).check_returncode()
         # A caller's TMPDIR may point inside its checkout. Keep our work outside it.
         tmp = Path(tempfile.mkdtemp(prefix="agent-worker-", dir="/tmp"))
         wt = tmp / "wt"

@@ -73,6 +73,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -83,6 +84,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+from git_fetch import locked_fetch  # noqa: E402
 import github_app as ga  # noqa: E402
 import harness_lib as h  # noqa: E402
 
@@ -505,7 +507,11 @@ def worker_drift(repo: Path, commit: str, script: str | None, enablement: str) -
 
 def branch_head(repo: Path, branch: str) -> str:
     ref = f"refs/remotes/origin/{branch}"
-    p = git(repo, "fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{branch}:{ref}")
+    common = git(repo, "rev-parse", "--git-common-dir")
+    if common.returncode:
+        raise RuntimeError(common.stderr.strip()[-200:])
+    p = locked_fetch(repo / common.stdout.strip(), lambda: git(
+        repo, "fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{branch}:{ref}"))
     if p.returncode != 0:
         raise RuntimeError(f"git fetch {branch}: {(p.stderr or '').strip()[-200:]}")
     return git(repo, "rev-parse", ref).stdout.strip()
@@ -553,6 +559,19 @@ def kill_group(proc: subprocess.Popen) -> None:
             return
         except subprocess.TimeoutExpired:
             continue
+
+
+def run_cost(path: Path, name: str) -> float | None:
+    try:
+        # A worker can replace the file with a pipe. Never wait for a writer.
+        with open(path, opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as fh:
+            if stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return float(json.load(fh)["cost_usd"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    h.warn(f"watch-tick {name}: the poll script wrote no cost to HARNESS_COST_FILE; "
+           "unknown spend counts as the day's budget")
+    return None
 
 
 def _on_term(signum: int, frame: Any) -> None:
@@ -650,7 +669,7 @@ def main(argv: list[str]) -> int:
     if unprotected:
         try:
             before = branch_head(repo, rec["branch"])
-        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
             slot.close()
             return skip(name, f"unprotected branch, and its head cannot be read ({exc})", 1)
 
@@ -692,11 +711,11 @@ def main(argv: list[str]) -> int:
             # So `bin/org-watch off` can find and kill this run's process group: it
             # is a session of its own, so unloading the launchd job does not end it.
             running = org_dir() / "running" / (f"{name}+lane{LANE}.json" if LANE else f"{name}.json")
-            running.parent.mkdir(parents=True, exist_ok=True)
-            running.write_text(json.dumps({"pid": proc.pid, "repo": name, "lane": LANE,
-                                           "lstart": process_start(proc.pid)}))
             timed_out = False
             try:
+                running.parent.mkdir(parents=True, exist_ok=True)
+                running.write_text(json.dumps({"pid": proc.pid, "repo": name, "lane": LANE,
+                                               "lstart": process_start(proc.pid)}))
                 code = proc.wait(timeout=max(0, started + timeout - time.monotonic()))
             except subprocess.TimeoutExpired:
                 timed_out = True
@@ -704,17 +723,17 @@ def main(argv: list[str]) -> int:
                 code = proc.returncode if proc.returncode is not None else -9
             except BaseException:  # SIGTERM (see main) or an error: the token dies, so does the run
                 kill_group(proc)
+                record(repo=name, outcome="ran", worker=worker["kind"], terminated=True,
+                       exit=proc.returncode if proc.returncode is not None else -signal.SIGTERM,
+                       duration_s=round(time.monotonic() - started, 1),
+                       cost_usd=run_cost(cost_file, name),
+                       identity=cred.name if cred else "machine-user")
                 raise
             finally:
                 unrevoked = cred.close() if cred else 0
-            running.unlink(missing_ok=True)
+                running.unlink(missing_ok=True)
             duration = round(time.monotonic() - started, 1)
-            cost: float | None = None
-            try:
-                cost = float(json.loads(cost_file.read_text())["cost_usd"])
-            except (OSError, ValueError, KeyError, TypeError):
-                h.warn(f"watch-tick {name}: the poll script wrote no cost to HARNESS_COST_FILE; "
-                       "unknown spend counts as the day's budget")
+            cost = run_cost(cost_file, name)
         finally:
             # Every path out -- a skip, an exception, SIGTERM -- revokes. A no-op
             # when the run's own close() already did it.
@@ -730,7 +749,7 @@ def main(argv: list[str]) -> int:
                 if pushed:
                     revoke(name, f"direct push to {rec['branch']} during an unattended run: "
                                  + ", ".join(sha[:8] for sha in pushed))
-        except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
             revoke(name, f"could not confirm no direct push to {rec['branch']}: {exc}")
             pushed = ["unknown"]
     record(repo=name, outcome="ran", exit=code, duration_s=duration, cost_usd=cost,

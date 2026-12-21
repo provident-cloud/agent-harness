@@ -55,6 +55,11 @@ gh pr merge 1 >/dev/null 2>&1; echo $? > "$OUT/merge-exit.txt"
 if [ -n "$TEST_PUSH_MAIN" ]; then
   echo x >> pushed.txt && git add pushed.txt && git commit -qm direct && git push -q origin HEAD:main
 fi
+if [ -n "$TEST_TERM" ]; then
+  printf '{"cost_usd": 0.75}' > "$HARNESS_COST_FILE"
+  kill -TERM "$PPID"
+  exec sleep 120
+fi
 if [ -n "$TEST_SLEEP" ]; then
   sleep 120 & echo $! > "$OUT/child.pid"
   sleep "$TEST_SLEEP"
@@ -264,12 +269,59 @@ try:
     check("timeout-kills-group", time.time() - t0 < 40 and child and not alive
           and rows()[-1].get("timed_out") is True, f"child {child} alive {alive} {rows()[-1:]}")
 
+    reset()
+    code, err = tick(TEST_TERM="1")
+    records = rows()
+    check("sigterm-records-ran", code == 143 and len(records) == 1
+          and records[0].get("outcome") == "ran" and records[0].get("terminated") is True
+          and records[0].get("exit") == -15 and records[0].get("duration_s", -1) >= 0
+          and records[0].get("cost_usd") == 0.75, f"exit {code} {records} {err[-200:]}")
+
     # ------------------------------------------------------------ 6. pushes
     state(key2={"fingerprint": "f", "unprotected": True, "commit": TRUSTED})
     reset()
     tick(TEST_COST="0.1")
     check("unprotected-clean-run-keeps-trust", ran()
           and json.loads(STATE.read_text())["repos"]["ID-app"]["state"] == "trusted")
+    git_shim = FAKEBIN / "git"
+    git_shim.write_text('''#!/usr/bin/env python3
+import fcntl, os, sys
+from pathlib import Path
+
+out = Path(os.environ["OUT"])
+if "fetch" in sys.argv and (out / "ran").exists():
+    with Path(".git/agent-fetch.lock").open() as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            sys.exit("fetch ran without the lock")
+    attempts = out / "post-fetches"
+    first = not attempts.exists()
+    with attempts.open("a") as log:
+        print("fetch", file=log)
+    if first:
+        sys.exit(os.environ["TEST_FETCH_ERROR"])
+os.execv(os.environ["TEST_REAL_GIT"], ["git", *sys.argv[1:]])
+''')
+    git_shim.chmod(0o755)
+    for label, error, attempts, trusted in (
+        ("fetch-lock-retry-no-revoke", "cannot lock ref", 2, True),
+        ("fetch-lock-other-error-fails", "remote unavailable", 1, False),
+    ):
+        reset()
+        code, err = tick(TEST_COST="0.1", TEST_FETCH_ERROR=error, TEST_REAL_GIT=shutil.which("git"))
+        repo_state = json.loads(STATE.read_text())["repos"]["ID-app"]
+        r = rows()
+        fetches = OUT / "post-fetches"
+        expected_state = "trusted" if trusted else "pending-approval"
+        check(label, code == 0 and repo_state["state"] == expected_state
+              and fetches.exists() and len(fetches.read_text().splitlines()) == attempts
+              and len(r) == 1 and r[0]["outcome"] == "ran" and r[0]["cost_usd"] == 0.1
+              and r[0]["direct_push"] == (None if trusted else ["unknown"]), f"{r} {err[-300:]}")
+    git_shim.unlink()
+    state(key2={"fingerprint": "f", "unprotected": True, "commit": TRUSTED})
     reset()
     tick(TEST_COST="0.1", TEST_PUSH_MAIN="1", FAKE_PULLS='[{"number": 7}]')
     check("push-via-pr-keeps-trust",
