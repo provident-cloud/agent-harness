@@ -65,6 +65,8 @@ usage: bin/issue-watch <command> [options]
           [--managed-by org-watch]   run the script through bin/watch-tick (org watch's
                                      gates: STOP, trust, budget, slots, scrubbed env)
           --script @standard        standard worker; requires --managed-by org-watch
+          --lane N                  an extra lane (1-3) of a standard worker: watch
+                                    <name>+laneN, HARNESS_WORKER_LANE=N, log launchd.laneN.log
   uninstall (--repo <path> | --name <watch>)
   start|stop|restart --name <watch>
   status [--name <watch>]     launchd state, last exit, recent ticks, staleness
@@ -171,10 +173,11 @@ probe_env() {
 }
 
 cmd_install() {
-  local repo="" script=".claude/dev-loop/poll" interval=1800 name="" managed=""
+  local repo="" script=".claude/dev-loop/poll" interval=1800 name="" managed="" lane=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --repo) repo="$2"; shift 2 ;;
+      --lane) lane="$2"; shift 2 ;;
       --script) script="$2"; shift 2 ;;
       --interval) interval="$2"; shift 2 ;;
       --name) name="$2"; shift 2 ;;
@@ -187,8 +190,22 @@ cmd_install() {
   if [ "$script" = @standard ] && [ "$managed" != org-watch ]; then
     die "--script @standard requires --managed-by org-watch"
   fi
+  case "$lane" in
+    '') ;;
+    1|2|3) [ "$script" = @standard ] || die "--lane requires --script @standard" ;;
+    *) die "--lane takes 1, 2 or 3 (lane 0 is the watch without --lane)" ;;
+  esac
   repo="$(cd "$repo" 2>/dev/null && pwd)" || die "no such directory: $repo"
   [ -n "$name" ] || name="$(basename "$repo")"
+  case "$name" in *+*) die "a watch name cannot hold '+': it marks a lane" ;; esac
+  # A lane is its own launchd job beside the repo's watch. GitHub repo names
+  # cannot hold '+', so the suffix never clashes with a repo.
+  local extra_env="" log_file="launchd.log"
+  if [ -n "$lane" ]; then
+    name="$name+lane$lane"
+    extra_env="<key>HARNESS_WORKER_LANE</key><string>$lane</string>"
+    log_file="launchd.lane$lane.log"
+  fi
   [ "$script" = @standard ] || [ -x "$repo/$script" ] || die "not executable: $repo/$script
      That file is the whole contract. Create it and chmod +x, then retry."
   [ -f "$TEMPLATE" ] || die "missing template: $TEMPLATE"
@@ -245,6 +262,8 @@ except Exception: print("ERR:unparseable output")' 2>/dev/null || echo "ERR:prob
       -e "s|__HOME__|$HOME|g" \
       -e "s|__TMPDIR__|${TMPDIR:-/tmp}|g" \
       -e "s|__INTERVAL__|$interval|g" \
+      -e "s|__EXTRA_ENV__|$extra_env|g" \
+      -e "s|__LOG_FILE__|$log_file|g" \
       "$TEMPLATE" > "$target"
   plutil -lint "$target" >/dev/null || die "generated plist is invalid: $target"
   ok "wrote $target"
@@ -256,7 +275,7 @@ except Exception: print("ERR:unparseable output")' 2>/dev/null || echo "ERR:prob
 
   # launchd holds the log fd and never rotates it, so truncate once now, while
   # nothing has it open. The script's own watch.log is the one it can prune.
-  : > "$repo/.claude/dev-loop/log/launchd.log" 2>/dev/null || true
+  : > "$repo/.claude/dev-loop/log/$log_file" 2>/dev/null || true
 
   launchctl bootstrap "$DOMAIN" "$target" || die "launchctl bootstrap failed"
   ok "loaded $(label_for "$name")"
@@ -358,11 +377,14 @@ cmd_logs() {
     tail -n "$n" "$d/watch.log"; shown=1
   fi
   # The standard worker (an org watch) writes no watch.log. Its output goes to
-  # launchd.log, and watch-tick writes one journal row per tick.
-  if [ -s "$d/launchd.log" ]; then
+  # launchd.log (launchd.laneN.log for lane N), and watch-tick writes one
+  # journal row per tick.
+  local log_file="launchd.log" lane=""
+  case "$name" in *+lane[1-9]) lane="${name##*+lane}"; log_file="launchd.lane$lane.log" ;; esac
+  if [ -s "$d/$log_file" ]; then
     [ "$shown" = 1 ] && echo
-    printf '==> %s (worker output)\n' "$d/launchd.log"
-    tail -n "$n" "$d/launchd.log"; shown=1
+    printf '==> %s (worker output)\n' "$d/$log_file"
+    tail -n "$n" "$d/$log_file"; shown=1
   fi
   local ticks
   ticks="$(python3 - "$ROOT/var/usage.jsonl" "$(basename "$repo")" "$n" <<'PY' 2>/dev/null
@@ -379,6 +401,8 @@ with open(path) as f:
             rows.append(r)
 for r in rows[-n:]:
     out = [r.get("ts", "?")[:16].replace("T", " "), r.get("outcome", "?")]
+    if r.get("lane"):
+        out.insert(1, f"lane{r['lane']}")
     if r.get("reason"):
         out.append(r["reason"])
     if r.get("exit") is not None:

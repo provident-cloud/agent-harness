@@ -219,6 +219,21 @@ pick. A repair skips an issue whose claim is held. Every write to
 `agent-tries.json` re-reads the file under `agent-tries.lock` and replaces it
 whole, so two workers never lose each other's counts.
 
+**Lanes.** `limits.max_parallel_workers_per_repo` (1 to 4, default 1) sets the
+number of lanes for each repo on the standard worker. A repo can lower it with
+`limits.max_parallel_workers` in its enablement file; it cannot raise it. When
+the repo does not set the key, the harness value applies, also after you raise
+it. Each tick of `bin/org-watch` installs one launchd job per extra lane,
+`local.agent-harness.watch.<name>+laneN` (N = 1 to 3), and removes the lanes
+above the limit. A lane job is `bin/issue-watch install ... --lane N`: the same
+`bin/watch-tick`, with `HARNESS_WORKER_LANE=N` and the log
+`.claude/dev-loop/log/launchd.laneN.log`. Each lane tick is a normal tick: it
+takes its own slot (`limits.max_concurrent_ticks` stays the ceiling for all
+repos), passes the same budget check, and writes its own journal row with
+`lane`. A lane above the limit defers and runs nothing. Lanes do not count
+against `max_managed_watches`. `bin/org-watch status` shows `lanes 0,1` and one
+`RUNNING` entry for each lane that runs.
+
 ### What the issue shows
 
 | Label | Colour | Meaning |
@@ -474,6 +489,7 @@ Checkouts and worktrees stay for review.
 | `agent:running` stays after a worker stops | The worker stopped before it could report. | The next tick repairs the label and adds a comment. If no tries remain, it adds `agent:needs-human`. |
 | The status comment says the commit status `gate` was not posted (HTTP 403). | The App has no Commit statuses permission, so approve to merge does not fire. | Give the App Commit statuses read and write. Accept the change on the installation. |
 | `another worker is running` | Another run of the same lane holds its lock (`agent-worker.lock`, or `agent-worker-laneN.lock`) in git's common directory. | Wait for that run to end. |
+| Ticks defer with `lane N is off` | The lane's job exists, but the repo has fewer lanes now. | Nothing: the next `bin/org-watch` tick removes the job. |
 | `issue #N: skipped; another worker has it` | A run in another lane holds the claim on that issue. | Nothing: this run takes the next issue. |
 
 ## Limits

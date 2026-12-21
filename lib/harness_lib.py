@@ -712,6 +712,9 @@ ORG_WATCH_CREDENTIALS = ("github_app",)
 ORG_WATCH_MIN_INTERVAL = 60
 
 
+MAX_WORKER_LANES = 4  # bin/agent-worker takes HARNESS_WORKER_LANE 0-3.
+
+
 @dataclass(frozen=True)
 class OrgWatchLimits:
     max_new_repos_per_tick: int = 2
@@ -721,6 +724,8 @@ class OrgWatchLimits:
     daily_usd_per_repo: float = 10.0
     daily_usd_global: float = 40.0
     daily_runs_per_repo: int = 12
+    # Workers at once in one repo, one launchd job (lane) each. 1 = one worker.
+    max_parallel_workers_per_repo: int = 1
 
 
 @dataclass(frozen=True)
@@ -878,7 +883,13 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
     unknown = sorted(set(limits) - set(d.__dataclass_fields__))
     if unknown:
         raise _ow_fail("limits", f"has unknown key(s): {', '.join(unknown)}")
+    lanes = _ow_int(limits, "max_parallel_workers_per_repo", d.max_parallel_workers_per_repo, 1,
+                    "limits.max_parallel_workers_per_repo")
+    if lanes > MAX_WORKER_LANES:
+        raise _ow_fail("limits.max_parallel_workers_per_repo",
+                       f"must be at most {MAX_WORKER_LANES}, not {lanes}")
     lim = OrgWatchLimits(
+        max_parallel_workers_per_repo=lanes,
         **{k: _ow_int(limits, k, getattr(d, k), 1, f"limits.{k}")
            for k in ("max_new_repos_per_tick", "max_managed_watches", "max_concurrent_ticks",
                      "max_tries_per_issue", "daily_runs_per_repo")},
@@ -945,11 +956,15 @@ class EnablementPolicy:
     worker_kind: str = "script"
     base_branch: str = ""
     gate: str = ""
+    # Only what the repo states: absent follows the harness cap, even a raised one.
+    max_parallel_workers: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {"issue_authors": list(self.issue_authors), "label": self.label,
                 "max_tries_per_issue": self.max_tries_per_issue, "daily_usd": self.daily_usd,
                 "daily_runs": self.daily_runs,
+                **({} if self.max_parallel_workers is None
+                   else {"max_parallel_workers": self.max_parallel_workers}),
                 "worker": {"kind": self.worker_kind, "base_branch": self.base_branch,
                            "gate": self.gate}}
 
@@ -959,8 +974,20 @@ _ENABLEMENT_LIMITS = {  # repo key -> (harness cap attribute, integer?)
     "max_tries_per_issue": ("max_tries_per_issue", True),
     "daily_usd": ("daily_usd_per_repo", False),
     "daily_runs": ("daily_runs_per_repo", True),
+    "max_parallel_workers": ("max_parallel_workers_per_repo", True),
 }
 _LABEL = re.compile(r"^[^\s,][^,]{0,49}$")
+
+
+def worker_lanes(settings: OrgWatchSettings, policy: dict) -> int:
+    """Workers at once in one repo: the harness cap, lowered by the repo's
+    limits.max_parallel_workers. A policy stored before that key existed gets
+    the cap. Never less than 1."""
+    cap = settings.limits.max_parallel_workers_per_repo
+    v = policy.get("max_parallel_workers", cap)
+    if isinstance(v, bool) or not isinstance(v, int):
+        return 1
+    return max(1, min(cap, v))
 
 
 def worker_of(policy: dict) -> dict:
@@ -1016,6 +1043,8 @@ def parse_enablement(data: Any, settings: OrgWatchSettings) -> EnablementPolicy:
         if v > cap:
             raise fail(f"limits.{key} is {v}, above the harness cap of {cap}: a repo can "
                        "only lower a limit")
+        if key == "max_parallel_workers" and key not in limits:
+            continue  # stays None: see EnablementPolicy.max_parallel_workers
         out[key] = v if integer else float(v)
     try:
         worker = worker_of(data)

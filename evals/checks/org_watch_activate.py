@@ -97,6 +97,14 @@ def program_args(f: Path) -> list:
         return []
 
 
+def plist(f: Path) -> dict:
+    try:
+        with f.open("rb") as fh:
+            return plistlib.load(fh)
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return {}
+
+
 def check(name: str, cond: bool, detail: str = "") -> None:
     print(f"{'ok  ' if cond else 'FAIL'} {name}" + (f": {detail}" if detail and not cond else ""))
     if not cond:
@@ -240,6 +248,25 @@ try:
     check("standard-install-without-poll", p.returncode == 0
           and program_args(f) == [str(ROOT / "bin/watch-tick"), str(standard_repo)]
           and "script @standard (bin/agent-worker)" in p.stdout, p.stderr[-300:])
+    p = run(str(ROOT / "bin" / "issue-watch"), "install", "--repo", str(standard_repo),
+            "--script", "@standard", "--managed-by", "org-watch", "--lane", "2")
+    lane = AGENTS / "local.agent-harness.watch.standard+lane2.plist"
+    data = plist(lane)
+    check("lane-install", p.returncode == 0 and data.get("Label") == "local.agent-harness.watch.standard+lane2"
+          and data.get("EnvironmentVariables", {}).get("HARNESS_WORKER_LANE") == "2"
+          and data.get("StandardOutPath", "").endswith("/log/launchd.lane2.log")
+          and program_args(lane) == [str(ROOT / "bin/watch-tick"), str(standard_repo)]
+          and "HARNESS_WORKER_LANE" not in plist(f).get("EnvironmentVariables", {}),
+          f"{data} {p.stderr[-300:]}")
+    run(str(ROOT / "bin" / "issue-watch"), "uninstall", "--name", "standard+lane2")
+    for bad, args, needle in (("lane-needs-standard", ("--managed-by", "org-watch"), "--lane requires"),
+                              ("lane-range", ("--script", "@standard", "--managed-by", "org-watch",
+                                              "--lane", "4"), "--lane takes 1, 2 or 3"),
+                              ("lane-plus-name", ("--script", "@standard", "--managed-by", "org-watch",
+                                                  "--name", "a+b"), "cannot hold '+'")):
+        extra = () if "--lane" in args else ("--lane", "1") if bad == "lane-needs-standard" else ()
+        p = run(str(ROOT / "bin" / "issue-watch"), "install", "--repo", str(standard_repo), *args, *extra)
+        check(bad, p.returncode != 0 and needle in p.stderr, p.stderr[-300:])
     p = run(str(ROOT / "bin" / "issue-watch"), "run", "--repo", str(standard_repo))
     check("standard-run-guidance", p.returncode != 0 and "bin/watch-tick <repo>" in p.stderr)
     # A standard worker writes no watch.log: logs shows launchd.log and its tick rows.
@@ -281,6 +308,29 @@ try:
     p = run(str(ROOT / "bin" / "org-watch"), "tick", "--json")
     check("second-tick-quiet", json.loads(p.stdout or "{}").get("watches") == {"beta": "capped"},
           p.stdout[-300:])
+    check("parallel-default-1", not any("+lane" in x.name for x in AGENTS.iterdir()),
+          str(sorted(x.name for x in AGENTS.iterdir())))
+    cfg = ROOT / "config" / "harness.yaml"
+    plain_cfg = cfg.read_text()
+    cfg.write_text(plain_cfg + "    max_parallel_workers_per_repo: 2\n")
+    p = run(str(ROOT / "bin" / "org-watch"), "tick", "--json")
+    w = json.loads(p.stdout or "{}").get("watches", {})
+    lane = AGENTS / "local.agent-harness.watch.alpha+lane1.plist"
+    check("lanes-installed", w.get("alpha+lane1") == "installed" and lane.exists()
+          and (LOADED / "local.agent-harness.watch.alpha+lane1").exists()
+          and plist(lane).get("EnvironmentVariables", {}).get("HARNESS_WORKER_LANE") == "1"
+          and program_args(lane) == [str(ROOT / "bin/watch-tick"), str(WS / "alpha")]
+          and not any(k.startswith("beta+") for k in w), f"{w} {p.stderr[-400:]}")
+    p = run(str(ROOT / "bin" / "org-watch"), "tick", "--json")
+    check("lanes-second-tick-quiet", json.loads(p.stdout or "{}").get("watches") == {"beta": "capped"},
+          p.stdout[-300:])
+    p = run(str(ROOT / "bin" / "org-watch"), "status")
+    check("status-shows-lanes", "lanes 0,1" in p.stdout + p.stderr, (p.stdout + p.stderr)[-400:])
+    cfg.write_text(plain_cfg)
+    p = run(str(ROOT / "bin" / "org-watch"), "tick", "--json")
+    w = json.loads(p.stdout or "{}").get("watches", {})
+    check("lanes-removed-when-cap-drops", w.get("alpha+lane1") == "removed" and not lane.exists()
+          and (AGENTS / "local.agent-harness.watch.alpha.plist").exists(), f"{w} {p.stderr[-300:]}")
     run(str(ROOT / "bin" / "org-watch"), "revoke", "--repo", "alpha", "--why", "test")
     p = run(str(ROOT / "bin" / "org-watch"), "tick", "--json")
     w = json.loads(p.stdout or "{}").get("watches", {})
