@@ -23,7 +23,8 @@ refuses a claude under the system temp dir, as it must for a real install.
 
 Target tree: $HARNESS_EVAL_TARGET (bin/eval sets it), else the cwd.
 Exit 0 pass, 1 fail, 77 when uv or git is unavailable. Without macOS plutil
-(a Linux runner), a plistlib stand-in takes its place for issue-watch's lint.
+(a Linux runner), a plistlib stand-in takes its place for issue-watch's lint
+and -extract.
 """
 from __future__ import annotations
 
@@ -75,9 +76,15 @@ print(json.dumps(r))
 '''
 FAKE_PLUTIL = r'''#!/usr/bin/env python3
 import plistlib, sys
-if sys.argv[1:2] != ["-lint"]: sys.exit(2)
-try: plistlib.load(open(sys.argv[2], "rb"))
-except Exception as e: print(e); sys.exit(1)
+a = sys.argv[1:]
+if a[:1] == ["-lint"]:
+    try: plistlib.load(open(a[1], "rb"))
+    except Exception as e: print(e); sys.exit(1)
+elif a[:1] == ["-extract"] and a[2:5] == ["raw", "-o", "-"]:
+    v = plistlib.load(open(a[5], "rb")).get(a[1])
+    if v is None: sys.exit(1)
+    print(v)
+else: sys.exit(2)
 '''
 FAKE_CLAUDE = '#!/bin/sh\necho \'{"is_error": false, "result": "PROBE-OK", "total_cost_usd": 0}\'\n'
 
