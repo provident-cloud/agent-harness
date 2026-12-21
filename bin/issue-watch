@@ -308,7 +308,8 @@ cmd_list() {
 repo_of() {
   local n="$1" f; f="$(plist_for "$n")"
   [ -f "$f" ] || return 1
-  /usr/bin/plutil -extract WorkingDirectory raw -o - "$f" 2>/dev/null
+  # plutil from PATH, as the lint above: a Linux self-check puts a stand-in there.
+  plutil -extract WorkingDirectory raw -o - "$f" 2>/dev/null
 }
 
 cmd_status() {
@@ -319,7 +320,7 @@ cmd_status() {
   printf 'plist      %s\n' "$([ -f "$target" ] && echo "$target" || echo '(not installed)')"
   [ -f "$target" ] || return 0
   repo="$(repo_of "$name" || true)"
-  interval="$(/usr/bin/plutil -extract StartInterval raw -o - "$target" 2>/dev/null || echo '?')"
+  interval="$(plutil -extract StartInterval raw -o - "$target" 2>/dev/null || echo '?')"
   if loaded "$name"; then
     local pid last
     pid="$(launchctl print "$DOMAIN/$(label_for "$name")" 2>/dev/null | sed -n 's/^	pid = //p' | head -1)"
