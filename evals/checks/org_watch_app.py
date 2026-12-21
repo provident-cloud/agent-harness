@@ -5,7 +5,8 @@
             the installation is found; org_watch.app reaches config/harness.yaml
             and config/answers.yaml with every comment kept; check then passes.
 2. tokens   every worker token is for one repo with exactly the worker
-            permissions, and every token minted is revoked; the JWT is signed
+            permissions, plus Commit statuses write only when the App has it,
+            and every token minted is revoked; the JWT is signed
             by the App's key, names the App, and lives 10 minutes at most.
 3. refuse   an App with an extra permission, a higher level, an install on all
             repositories, on an owner org watch does not watch, or missing from
@@ -239,12 +240,21 @@ try:
                                        for c in claims), str(claims[:1]))
     code, out = run("check")
     check("check-ok", code == 0 and "fit for workers" in out, out[-400:])
+    # Optional: allowed, and asked for only when the installation has it.
+    scenario(perms={**GOOD_PERMS, "statuses": "write"})
+    code, out = run("check")
+    worker = [s for s in SEEN if s["path"].endswith("/access_tokens")
+              and (s["body"] or {}).get("repositories")]
+    check("optional-statuses", code == 0 and "fit for workers" in out and len(worker) == 1
+          and worker[0]["body"]["permissions"] == {**GOOD_PERMS, "statuses": "write"},
+          out[-400:] + str(worker))
 
     # ------------------------------------------------------------ 3. refuse
     cases = {
         "extra-permission": dict(perms={**GOOD_PERMS, "administration": "write"}),
         "higher-level": dict(perms={**GOOD_PERMS, "contents": "admin"}),
         "workflows": dict(perms={**GOOD_PERMS, "workflows": "write"}),
+        "statuses-admin": dict(perms={**GOOD_PERMS, "statuses": "admin"}),
         "all-repos": dict(sel="all"),
         "other-owner": dict(owner="someone-else"),
         "not-installed": dict(repos=["acme/other"]),

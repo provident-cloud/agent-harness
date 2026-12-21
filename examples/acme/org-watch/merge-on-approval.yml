@@ -1,0 +1,71 @@
+# Example: approve a worker PR to merge it when the worker's gate is green.
+# Copy it to .github/workflows/ in the product repo, then replace the two
+# values marked REPLACE: the base branch and the worker bot's login.
+#
+# A person approved a PR: merge it when ALL hold, else do nothing (fail closed):
+#   - it is open, not a draft, and targets the base branch;
+#   - its author is the worker bot (AUTHORS);
+#   - the latest commit status "gate" on its head commit is success, and the
+#     worker bot posted it. bin/agent-worker posts it when worker.gate passes,
+#     on the commit it pushed, before it opens the PR. A later push by a person
+#     has no worker status, so it does not merge;
+#   - a person with write access, not its author, approved that head commit,
+#     and nobody's latest review requests changes.
+# It never checks out or runs PR code, and it runs no tests.
+# Give the worker's App no `workflows` permission, so a worker PR cannot change this file.
+#
+# Do not trigger on `status`: GitHub runs that event only from the default branch.
+name: merge-on-approval
+on:
+  pull_request_review:
+    types: [submitted]
+permissions:
+  contents: read
+jobs:
+  merge:
+    # REPLACE: the base branch (worker.base_branch), here and in BASE below.
+    if: github.event.review.state == 'approved' && github.event.pull_request.base.ref == 'next'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      R: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      BASE: next                     # REPLACE: the base branch
+      AUTHORS: "acme-worker[bot]"    # REPLACE: the worker App's bot login, `<app>[bot]`
+    steps:
+      - name: Merge if ready
+        run: |
+          set -euo pipefail
+          pr=$(gh api "repos/$R/pulls/$PR")
+          base=$(jq -r .base.ref <<<"$pr"); state=$(jq -r .state <<<"$pr")
+          draft=$(jq -r .draft <<<"$pr"); head=$(jq -r .head.sha <<<"$pr")
+          author=$(jq -r .user.login <<<"$pr")
+          skip() { echo "not merging #$PR: $1"; exit 0; }
+          [ "$base" = "$BASE" ] || skip "base is $base"
+          [ "$state" = open ] && [ "$draft" = false ] || skip "not an open, ready PR"
+          case " $AUTHORS " in *" $author "*) ;; *) skip "author $author is not the worker";; esac
+          # Statuses come newest first: the first one with context "gate" is the latest.
+          gate=$(gh api "repos/$R/commits/$head/statuses?per_page=100" \
+            -q '[.[] | select(.context == "gate")] | first // {} | "\(.state // "none") \(.creator.login // "none")"')
+          read -r gate_state gate_by <<<"$gate"
+          [ "$gate_state" = success ] || skip "gate status on $head is $gate_state"
+          case " $AUTHORS " in *" $gate_by "*) ;; *) skip "gate status on $head is by $gate_by, not the worker";; esac
+          reviews=$(gh api --paginate "repos/$R/pulls/$PR/reviews" | jq -s 'add // []')
+          # Each person's latest APPROVED or CHANGES_REQUESTED review counts (comments do not).
+          latest=$(jq -c '[.[] | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED")]
+            | group_by(.user.login) | map(sort_by(.submitted_at) | last)' <<<"$reviews")
+          [ "$(jq '[.[] | select(.state == "CHANGES_REQUESTED")] | length' <<<"$latest")" = 0 ] \
+            || skip "a review requests changes"
+          ok=""
+          for u in $(jq -r --arg h "$head" --arg a "$author" \
+              '.[] | select(.state == "APPROVED" and .commit_id == $h and .user.login != $a) | .user.login' <<<"$latest"); do
+            perm=$(gh api "repos/$R/collaborators/$u/permission" -q .permission 2>/dev/null || echo none)
+            case "$perm" in admin|maintain|write) ok="$u"; break;; esac
+          done
+          [ -n "$ok" ] || skip "no approval of $head by a person with write access"
+          echo "merging #$PR: worker gate status success on $head, approved by $ok"
+          gh pr merge "$PR" --repo "$R" --merge --match-head-commit "$head"

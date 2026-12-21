@@ -40,6 +40,9 @@ SHUTDOWN_GRACE = 15  # Leave margin before watch-tick's 20-second KILL.
 RUNNING = "agent:running"
 COMPLETE = "agent:complete"
 NEEDS_HUMAN = "agent:needs-human"
+# The commit status a passed gate posts on the pushed head. A repo can merge on
+# approval when it is green (examples/acme/org-watch/merge-on-approval.yml).
+GATE_STATUS_CONTEXT = "gate"
 LABELS = {
     RUNNING: ("fbca04", "A worker is on this issue now"),
     COMPLETE: ("0e8a16", "The worker opened a PR"),
@@ -185,6 +188,26 @@ def comment(n: str, body: str) -> int | None:
         except Exception:
             status_failed()
     return None
+
+
+def post_gate_status(sha: str, gate: str, seconds: float, cwd: Path) -> str | None:
+    """Post a success status on sha. Return None, or why it was not posted."""
+    description = f"{gate} passed in {seconds:.0f}s on the worker"[:140]
+    try:
+        timeout = time_left(float(os.environ.get("AGENT_WORKER_STATUS_TIMEOUT", "15")))
+        p = run("gh", "api", "-X", "POST", f"repos/{{owner}}/{{repo}}/statuses/{sha}",
+                "-f", "state=success", "-f", f"context={GATE_STATUS_CONTEXT}",
+                "-f", f"description={description}", cwd=cwd, check=False, timeout=timeout)
+        if p.returncode == 0:
+            return None
+        # Name only the HTTP code: never log argv, stderr or bodies.
+        code = re.search(r"HTTP (\d{3})", p.stderr or "")
+        reason = f"HTTP {code[1]}" if code else f"gh exit {p.returncode}"
+    except Exception as exc:
+        reason = type(exc).__name__
+    print(f"agent-worker: gate passed, but its commit status was not posted ({reason})",
+          file=sys.stderr)
+    return reason
 
 
 def park(n: str, tries: dict, tries_file: Path) -> None:
@@ -666,7 +689,8 @@ def main() -> int:
                 status.gate(gate, "failed", time.monotonic() - gate_at)
                 comment(n, "The worker's gate timed out.")
                 return 0
-            status.gate(gate, "failed" if p.returncode else "passed", time.monotonic() - gate_at)
+            gate_seconds = time.monotonic() - gate_at
+            status.gate(gate, "failed" if p.returncode else "passed", gate_seconds)
             if p.returncode:
                 tail = "\n".join(redact(p.stdout).splitlines()[-40:])
                 comment(n, "The worker's gate failed.\n\n" + fenced(tail, 6000))
@@ -680,6 +704,15 @@ def main() -> int:
                 return 0
         outcome = "push failed"
         run("git", "push", "-u", "origin", f"{head}:refs/heads/{branch}", cwd=wt, timeout=300)
+        if gate:
+            # Before the PR exists, so an approval always comes after the status.
+            reason = post_gate_status(head, gate, gate_seconds, wt)
+            if reason is not None:
+                status.phase("gate-status", f"gate passed, but its commit status "
+                             f"`{GATE_STATUS_CONTEXT}` was not posted ({reason}): approve to "
+                             "merge will not fire. The App needs the Commit statuses permission.",
+                             done=False)
+                status.edit()
         outcome = "PR creation failed"
         p = run("gh", "pr", "create", "--base", base, "--head", branch,
                 "--title", redact(pick["title"]),

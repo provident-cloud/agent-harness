@@ -218,6 +218,18 @@ stops the push. With no gate, the worker pushes after Claude commits. With no
 new commit, a failed gate, or a gate timeout, it comments on the issue and stops.
 It never merges. It removes its worktree when the run ends.
 
+When the gate passes, the worker also posts the commit status `gate` (state
+`success`) on the commit it pushed. It posts it before it opens the PR. For this,
+the App needs Commit statuses read and write (see [Set it up](#set-it-up)).
+Without that permission, the worker still opens the PR. It writes the reason to
+stderr and to the status comment. With no gate, it posts no status.
+
+A repo can use that status to merge a worker PR when a person approves it.
+[`examples/acme/org-watch/merge-on-approval.yml`](../examples/acme/org-watch/merge-on-approval.yml)
+is an example workflow. It merges only when the latest `gate` status on the head
+commit is green and the worker bot posted it. It runs no tests, so it uses
+almost no CI time. A person's later push has no worker status, so it does not merge.
+
 If a push succeeds but PR creation fails, the next tick creates the PR for that
 branch. It does not run the agent or count a new try. It reports cost 0.
 If that branch already had a PR that a person closed, the worker skips the
@@ -304,7 +316,9 @@ repo revokes trust at the next tick after the merge. Run `trust` again then.
    On GitHub, an org owner creates an App in the org:
 
    - No webhook. Repository permissions: Contents, Pull requests and Issues
-     **read and write**. Nothing else (Metadata read comes with them).
+     **read and write**. Commit statuses **read and write** is optional: the
+     worker posts its `gate` result with it. Nothing else (Metadata read comes
+     with them).
    - Install it on **selected repositories**: the ones org watch runs.
    - Generate a private key and download it.
 
@@ -399,6 +413,7 @@ Checkouts and worktrees stay for review.
 | Runs skip with `STOP file present` | `off` was run. | `bin/org-watch on`. |
 | `last tick is older than 2x the interval` | launchd is not running the job. | `bin/org-watch install` again; see `var/org-watch/launchd.log`. |
 | `agent:running` stays after a worker stops | The worker stopped before it could report. | The next tick repairs the label and adds a comment. If no tries remain, it adds `agent:needs-human`. |
+| The status comment says the commit status `gate` was not posted (HTTP 403). | The App has no Commit statuses permission, so approve to merge does not fire. | Give the App Commit statuses read and write. Accept the change on the installation. |
 | `another worker is running` | Another run holds `agent-worker.lock` in git's common directory. | Wait for that run to end. |
 
 ## Limits
