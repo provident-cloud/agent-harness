@@ -235,6 +235,25 @@ try:
           and "script @standard (bin/agent-worker)" in p.stdout, p.stderr[-300:])
     p = run(str(ROOT / "bin" / "issue-watch"), "run", "--repo", str(standard_repo))
     check("standard-run-guidance", p.returncode != 0 and "bin/watch-tick <repo>" in p.stderr)
+    # A standard worker writes no watch.log: logs shows launchd.log and its tick rows.
+    p = run(str(ROOT / "bin" / "issue-watch"), "logs", "--name", "standard")
+    check("logs-empty", p.returncode == 0 and "no log yet" in p.stdout + p.stderr,
+          p.stdout[-300:])
+    log_dir = standard_repo / ".claude" / "dev-loop" / "log"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / "launchd.log").write_text("issue #7: try 1, error=False\n")
+    (ROOT / "var").mkdir(exist_ok=True)
+    with open(ROOT / "var" / "usage.jsonl", "a") as f:
+        for row in ({"tool": "watch-tick", "repo": "standard", "outcome": "ran", "exit": 0,
+                     "duration_s": 61.0, "cost_usd": 0.5, "ts": "2026-01-02T03:04:05+00:00"},
+                    {"tool": "watch-tick", "repo": "other", "outcome": "ran", "exit": 0,
+                     "ts": "2026-01-02T03:05:00+00:00"}):
+            f.write(json.dumps(row) + "\n")
+    p = run(str(ROOT / "bin" / "issue-watch"), "logs", "--name", "standard")
+    check("logs-standard-worker", p.returncode == 0
+          and "issue #7: try 1" in p.stdout
+          and "2026-01-02 03:04  ran  exit=0  61s  $0.50" in p.stdout
+          and "03:05" not in p.stdout and "no log yet" not in p.stdout, p.stdout[-500:])
     run(str(ROOT / "bin" / "issue-watch"), "uninstall", "--name", "standard")
 
     # ------------------------------------------------------------ 2. reconcile
