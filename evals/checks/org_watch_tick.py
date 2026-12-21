@@ -33,6 +33,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from uuid import UUID
 from pathlib import Path
 
 TARGET = Path(os.environ.get("HARNESS_EVAL_TARGET") or os.getcwd()).resolve()
@@ -52,6 +54,10 @@ GENV = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t",
 POLL = r'''#!/bin/sh
 env > "$OUT/env.txt"
 gh pr merge 1 >/dev/null 2>&1; echo $? > "$OUT/merge-exit.txt"
+if [ -n "$TEST_HOLD" ]; then
+  touch "$OUT/holding"
+  while [ -d "$OUT" ] && [ ! -e "$OUT/release" ]; do sleep 0.1; done
+fi
 if [ -n "$TEST_PUSH_MAIN" ]; then
   echo x >> pushed.txt && git add pushed.txt && git commit -qm direct && git push -q origin HEAD:main
 fi
@@ -193,6 +199,11 @@ try:
     r = rows()[-1]
     check("runs-and-passes-exit", ran() and code == 3 and r["outcome"] == "ran" and r["exit"] == 3
           and r["cost_usd"] == 0.5, f"{r} {err[-200:]}")
+    start = rows()[0]
+    rid = start.get("run_id") or ""
+    check("budget-ran-has-run-id", len(rows()) == 2 and start.get("outcome") == "started"
+          and start["repo"] == "app" and r.get("outcome") == "ran"
+          and rid == r.get("run_id") and len(rid) == 32 and UUID(rid).version == 4, str(rows()))
     check("env-scrubbed", env and "ghp_secret" not in env and "sk-x" not in env
           and "MY_SECRET" not in env, env[:300])
     check("env-has-policy", "HARNESS_UNATTENDED=1" in env and '"label": "agent-ready"' in env)
@@ -256,6 +267,87 @@ try:
     check("global-usd-cap", not ran() and "global daily budget spent" in rows()[-1]["reason"],
           str(rows()[-1]))
     reset()
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    old = "2000-01-01"
+
+    def seed(outcome, repo="app", ts=day, **fields):
+        with RUNS.open("a") as fh:
+            fh.write(json.dumps(dict(outcome=outcome, repo=repo, ts=ts, **fields)) + "\n")
+
+    # Hold a real tick in its poll while the next tick takes the other slot.
+    config(slots=2)
+    seed("ran", ts=old, cost_usd=0.1)
+    for cost in [4, 6] * 5:
+        seed("ran", ts=old, cost_usd=cost)
+    seed("ran", ts=old, cost_usd=0, exit=0)
+    with ThreadPoolExecutor(1) as pool:
+        first = pool.submit(tick, TEST_COST="0.5", TEST_HOLD="1")
+        try:
+            until = time.monotonic() + 30
+            while not (OUT / "holding").exists() and not first.done() and time.monotonic() < until:
+                time.sleep(0.05)
+            tick(TEST_COST="1")
+            cost_blocked = "daily budget spent ($5.00/$5.00)" in rows()[-1].get("reason", "")
+            for _ in range(3):
+                seed("ran", cost_usd=0.1)
+            tick(TEST_COST="1")
+            count_blocked = "daily runs spent (4/4)" in rows()[-1].get("reason", "")
+        finally:
+            (OUT / "release").touch()
+        code, err = first.result()
+        check("budget-reserves-inflight", code == 0 and cost_blocked and count_blocked, err[-300:])
+    config()
+    reset()
+    seed("ran", repo="other", ts=old, cost_usd=20)
+    seed("started", repo="other", run_id="pending")
+    tick(TEST_COST="1")
+    check("budget-global-reserves-inflight", not ran() and "global daily budget spent ($20.00/"
+          in rows()[-1].get("reason", ""), str(rows()[-1:]))
+    reset()
+    for i in range(4):
+        seed("started", ts=old, run_id=f"old-{i}")
+    seed("started", run_id="orphan")
+    seed("ran", repo="other", cost_usd=19)
+    tick(TEST_COST="1")
+    fallback = "global daily budget spent ($20.00/$20.00)" in rows()[-1].get("reason", "")
+    # Leave room under the global cap for the orphan and a new run.
+    reset()
+    seed("started", run_id="orphan")
+    tick(TEST_COST="4")
+    check("budget-orphan-one-run", fallback and ran() and rows()[-1]["outcome"] == "ran", str(rows()[-1:]))
+    (TMP / "no-agents").mkdir(exist_ok=True)
+    status = subprocess.run([str(ROOT / "bin/org-watch"), "status", "--json"],
+                            env={**os.environ, "HARNESS_ROOT": str(ROOT), "NO_COLOR": "1",
+                                 "HARNESS_LAUNCH_AGENTS_DIR": str(TMP / "no-agents"),
+                                 # Linux has no launchctl; status asks it about the org job.
+                                 "HARNESS_LAUNCHCTL": shutil.which("false") or "false"},
+                            capture_output=True, text=True, timeout=120)
+    try:
+        today = json.loads(status.stdout[status.stdout.index("{"):]).get("today", {})
+    except ValueError:
+        today = {}
+    check("today-runs-ignores-started", status.returncode == 0
+          and today.get("app", {}).get("runs") == 1,
+          f"exit {status.returncode} {today} {status.stdout[-300:]} {status.stderr[-300:]}")
+    reset()
+    seed("started", run_id="stopped")
+    seed("ran", run_id="stopped", terminated=True, cost_usd=None)
+    tick(TEST_COST="4")
+    allowed = ran()
+    tick(TEST_COST="1")
+    check("budget-terminated-one-run", allowed and "daily budget spent ($8.00/$5.00)"
+          in rows()[-1].get("reason", ""), str(rows()[-1:]))
+    reset()
+    seed("ran", cost_usd=5)
+    spent_dir = ROOT / "var" / "watch-slots"
+    spent_dir.mkdir(parents=True, exist_ok=True)
+    with (spent_dir / "slot-0.lock").open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        code, err = tick(TEST_COST="0.1")
+    check("budget-first-look-before-slot", code == 0 and not ran()
+          and rows()[-1]["outcome"] == "skipped" and "daily budget spent" in rows()[-1]["reason"]
+          and not any(r["outcome"] == "started" for r in rows()), str(rows()[-1:]))
+    reset()
     RUNS.write_text("{not json\n")
     code, err = tick(TEST_COST="0.1")
     last = json.loads(RUNS.read_text().splitlines()[-1])
@@ -268,7 +360,7 @@ try:
     with (slot_dir / "slot-0.lock").open("w") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
         code, err = tick(TEST_COST="0.1")
-    check("no-slot-defers", code == 75 and not ran() and rows()[-1]["outcome"] == "deferred",
+    check("no-slot-defers", code == 75 and not ran() and len(rows()) == 1 and rows()[0]["outcome"] == "deferred",
           f"exit {code} {rows()[-1:]}")
 
     # ------------------------------------------------------------ 5. timeout
@@ -289,7 +381,10 @@ try:
     reset()
     code, err = tick(TEST_TERM="1")
     records = rows()
-    check("sigterm-records-ran", code == 143 and len(records) == 1
+    starts = [r for r in records if r.get("outcome") == "started"]
+    records = [r for r in records if r.get("outcome") != "started"]
+    check("sigterm-records-ran", code == 143 and len(records) == 1 and len(starts) == 1
+          and records[0].get("run_id") == starts[0].get("run_id")
           and records[0].get("outcome") == "ran" and records[0].get("terminated") is True
           and records[0].get("exit") == -15 and records[0].get("duration_s", -1) >= 0
           and records[0].get("cost_usd") == 0.75, f"exit {code} {records} {err[-200:]}")
@@ -330,7 +425,7 @@ os.execv(os.environ["TEST_REAL_GIT"], ["git", *sys.argv[1:]])
         reset()
         code, err = tick(TEST_COST="0.1", TEST_FETCH_ERROR=error, TEST_REAL_GIT=shutil.which("git"))
         repo_state = json.loads(STATE.read_text())["repos"]["ID-app"]
-        r = rows()
+        r = [x for x in rows() if x.get("outcome") != "started"]
         fetches = OUT / "post-fetches"
         expected_state = "trusted" if trusted else "pending-approval"
         check(label, code == 0 and repo_state["state"] == expected_state
