@@ -154,11 +154,39 @@ watch-tick warns on every run.
 
 To see the bot's work live, use `bin/local watch-sessions -f`.
 
+The standard worker creates its labels on its first run with an issue to do.
+It uses the Issues write permission that it already has.
+
 ## The standard worker
 
 The standard worker is `bin/agent-worker` in the harness. Each tick picks the
 oldest ready issue from an allowed author. It skips an issue with an open work
-PR or no tries left. With no issue to work on, it exits with cost 0.
+PR, the `agent:needs-human` label, or no tries left. With no issue to work on,
+it exits with cost 0.
+
+### What the issue shows
+
+| Label | Colour | Meaning |
+|---|---|---|
+| `agent:running` | Yellow (`fbca04`) | A worker is on this issue now. |
+| `agent:complete` | Green (`0e8a16`) | The worker opened a PR. |
+| `agent:needs-human` | Red (`d93f0b`) | The worker stopped. A person must act. |
+
+Each try has one status comment. The worker edits that comment in place.
+It shows these phases: started, agent working, agent finished, gate, and end.
+The gate phase appears only when a gate is set. The end shows the PR or the
+reason for the stop.
+
+While the agent works, a heartbeat checks progress every 5 minutes.
+It updates the comment when the counts change. With no change, it updates the
+elapsed time every 15 minutes. The status comment never quotes file paths or
+agent text.
+
+A person can add `agent:needs-human` to hold an issue. The worker skips it.
+Remove that label to release the issue. After the last try, removing the label
+gives the issue one more try.
+
+### How the worker runs
 
 The worker creates its own worktree in a temporary folder outside the checkout.
 Claude edits and commits there. It does not switch the user's checkout. The
@@ -318,6 +346,8 @@ Checkouts and worktrees stay for review.
 | Runs skip with `daily ... spent` | A cap is reached, or a run reported no cost. | Wait for the next day (UTC), or fix the poll script so it writes its cost. |
 | Runs skip with `STOP file present` | `off` was run. | `bin/org-watch on`. |
 | `last tick is older than 2x the interval` | launchd is not running the job. | `bin/org-watch install` again; see `var/org-watch/launchd.log`. |
+| `agent:running` stays after a worker stops | The worker stopped before it could report. | The next tick repairs the label and adds a comment. If no tries remain, it adds `agent:needs-human`. |
+| `another worker is running` | Another run holds `agent-worker.lock` in git's common directory. | Wait for that run to end. |
 
 ## Limits
 
