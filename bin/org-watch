@@ -1409,6 +1409,11 @@ def reconcile_watches(settings: h.OrgWatchSettings, state: dict[str, Any],
 # Breaks a large ask into single-goal issues the standard worker can take.
 ISSUE_SKILL = ".claude/skills/plan-issues/SKILL.md"
 ISSUE_TEMPLATE = ".github/ISSUE_TEMPLATE/agent-task.md"
+# How engineers give the worker an issue. GitHub reads any of these locations.
+CONTRIBUTING = "CONTRIBUTING.md"
+CONTRIBUTING_AT = ("CONTRIBUTING.md", ".github/CONTRIBUTING.md", "docs/CONTRIBUTING.md")
+# Outside TRUST_SURFACE: adding only these asks for no new trust.
+NOT_SURFACE = (ISSUE_TEMPLATE, CONTRIBUTING)
 
 
 def cmd_scaffold(args: argparse.Namespace) -> int:
@@ -1425,8 +1430,12 @@ def cmd_scaffold(args: argparse.Namespace) -> int:
     poll = repo / settings.worker_script
     skill = repo / ISSUE_SKILL
     template = repo / ISSUE_TEMPLATE
+    contributing = next((repo / c for c in CONTRIBUTING_AT if (repo / c).exists()), None)
+    if contributing and "agent worker" not in contributing.read_text().lower():
+        h.warn(f"{contributing.relative_to(repo)} exists and does not mention the agent worker: "
+               f"copy the worker section from {src / 'CONTRIBUTING.md'} into it by hand")
     # Decide before switching: a repo with every file needs no branch at all.
-    if (enable.exists() and skill.exists() and template.exists()
+    if (enable.exists() and skill.exists() and template.exists() and contributing
             and (poll.exists() or not args.custom_poll)):
         h.info("requested files already exist; nothing written")
         return 0
@@ -1462,6 +1471,10 @@ def cmd_scaffold(args: argparse.Namespace) -> int:
         template.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src / "agent-task.md", template)
         wrote.append(ISSUE_TEMPLATE)
+    if contributing is None:
+        text = (src / "CONTRIBUTING.md").read_text()
+        (repo / CONTRIBUTING).write_text(text.replace(".agent/autonomy.yaml", settings.enablement_file))
+        wrote.append(CONTRIBUTING)
     for f in wrote:
         h.ok(f"wrote {f}")
     h.info("")
@@ -1471,7 +1484,7 @@ def cmd_scaffold(args: argparse.Namespace) -> int:
                 else "the enablement file")
         h.info(f"  1. Read {read}. Edit issue_authors, label, limits and worker.")
         if ISSUE_TEMPLATE in wrote:
-            h.info(f"     Review {ISSUE_TEMPLATE} for issues filed by hand.")
+            h.info(f"     Review {ISSUE_TEMPLATE} and {CONTRIBUTING} for engineers.")
         message = "Enable unattended work"
     else:
         h.info(f"  1. Read {', '.join(wrote)}. Tune it for this repo if needed.")
@@ -1479,7 +1492,7 @@ def cmd_scaffold(args: argparse.Namespace) -> int:
     h.info(f"  2. git -C {repo} add -A && git -C {repo} commit -S -m '{message}'")
     h.info("     (-S: key 1 needs a signed commit, with an email linked to your GitHub account)")
     h.info(f"  3. Push {branch}, open a pull request, merge it to the default branch.")
-    if wrote != [ISSUE_TEMPLATE]:
+    if any(f not in NOT_SURFACE for f in wrote):
         h.info(f"  4. bin/org-watch trust --repo {repo.name}   (at a terminal: key 2)")
     if ISSUE_SKILL in wrote:
         h.info(f"     {ISSUE_SKILL} is agent config: on a trusted repo the next tick")

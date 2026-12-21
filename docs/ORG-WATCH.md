@@ -256,6 +256,12 @@ other models and no network tools. One `worker.timeout` (default 1 h) covers the
 agent and the gate together. An issue that asks for several PRs, a plan, or
 another tool stops with `agent:needs-human`.
 
+`bin/org-watch scaffold` also writes `CONTRIBUTING.md`, the guide for
+engineers: one goal per issue, `/plan-issues`, who may post, and the labels.
+GitHub links it from the new-issue page. If the repo already has a
+CONTRIBUTING file (root, `.github/` or `docs/`), scaffold keeps it and warns
+when it does not mention the worker. It and the issue template are not trust surface.
+
 For a single goal, choose **Agent task** when opening a GitHub issue. The
 template uses the same body as `/plan-issues` and leaves the issue unlabeled.
 
