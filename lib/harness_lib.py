@@ -709,7 +709,7 @@ def load_repos() -> list[dict[str, Any]]:
 _GH_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$")
 _GH_REPO = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
 ORG_WATCH_CREDENTIALS = ("github_app",)
-ORG_WATCH_MIN_INTERVAL = 300
+ORG_WATCH_MIN_INTERVAL = 60
 
 
 @dataclass(frozen=True)

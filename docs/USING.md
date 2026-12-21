@@ -263,7 +263,7 @@ bin/issue-watch start|stop|restart --name <w>
 bin/issue-watch uninstall (--repo <path> | --name <w>)
 ```
 
-The watch name defaults to the repo directory name. Minimum interval is 300s.
+The watch name defaults to the repo directory name. Minimum interval is 60s.
 
 **Pause and resume** with a sentinel file, not launchd:
 

@@ -193,7 +193,7 @@ cmd_install() {
      That file is the whole contract. Create it and chmod +x, then retry."
   [ -f "$TEMPLATE" ] || die "missing template: $TEMPLATE"
   case "$interval" in ''|*[!0-9]*) die "--interval must be seconds" ;; esac
-  [ "$interval" -ge 300 ] || die "--interval below 300s; ThrottleInterval would drop fires anyway"
+  [ "$interval" -ge 60 ] || die "--interval below 60s; ThrottleInterval would drop fires anyway"
 
   local path_value; path_value="$(build_path)"
 

@@ -89,9 +89,11 @@
   <true/>
 
   <!-- A hard floor on spawn frequency: no combination of settings or manual
-       kickstarts can bill more than one run per five minutes. -->
+       kickstarts can start more than one tick per minute. A tick that finds
+       nothing to do costs no agent run. Billing is capped by the daily runs
+       and USD caps (watch-tick), not by this floor. -->
   <key>ThrottleInterval</key>
-  <integer>300</integer>
+  <integer>60</integer>
 
   <!-- ProcessType is deliberately UNSET (= Standard). "Background" applies the
        Darwin background classification, which throttles CPU and I/O and is
