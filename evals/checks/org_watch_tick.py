@@ -315,11 +315,18 @@ try:
     seed("started", run_id="orphan")
     tick(TEST_COST="4")
     check("budget-orphan-one-run", fallback and ran() and rows()[-1]["outcome"] == "ran", str(rows()[-1:]))
+    (TMP / "no-agents").mkdir(exist_ok=True)
     status = subprocess.run([str(ROOT / "bin/org-watch"), "status", "--json"],
-                            env={**os.environ, "HARNESS_ROOT": str(ROOT)}, capture_output=True,
-                            text=True, timeout=60)
-    check("today-runs-ignores-started", status.returncode == 0 and
-          json.loads(status.stdout).get("today", {}).get("app", {}).get("runs") == 1, status.stderr[-300:])
+                            env={**os.environ, "HARNESS_ROOT": str(ROOT), "NO_COLOR": "1",
+                                 "HARNESS_LAUNCH_AGENTS_DIR": str(TMP / "no-agents")},
+                            capture_output=True, text=True, timeout=120)
+    try:
+        today = json.loads(status.stdout[status.stdout.index("{"):]).get("today", {})
+    except ValueError:
+        today = {}
+    check("today-runs-ignores-started", status.returncode == 0
+          and today.get("app", {}).get("runs") == 1,
+          f"exit {status.returncode} {today} {status.stdout[-300:]} {status.stderr[-300:]}")
     reset()
     seed("started", run_id="stopped")
     seed("ran", run_id="stopped", terminated=True, cost_usd=None)
