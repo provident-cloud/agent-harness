@@ -64,9 +64,12 @@ workflows. Find:
 Quote the lines you found each one in. If you cannot find one, say so. Do not
 guess.
 
-## 4. Draft the two files
+## 4. Draft the files
 
-If the enablement file and poll script are both there already, skip to step 5.
+The scaffold writes what is missing: the enablement file, the poll script (with
+`--custom-poll`) and the issue skill `.claude/skills/plan-issues/SKILL.md`. If
+all of them are there already, it writes nothing and stays on the current
+branch: skip to step 5.
 
 The scaffold needs a clean working tree. If the tree is not clean, stop and
 tell the user. Do not stash their work.
@@ -75,8 +78,15 @@ tell the user. Do not stash their work.
 "$H/bin/org-watch" scaffold --repo <checkout>
 ```
 
-It makes the branch `agent/enable-autonomy` and writes the example files.
-Adapt the poll script (`.claude/dev-loop/poll`) to step 3:
+It makes the branch `agent/enable-autonomy` and writes the example files. If
+that branch exists already, it stops: ask the user whether to merge or delete
+it, or pass `--branch <name>`.
+
+The issue skill lets engineers break a large ask into single-goal issues the
+standard worker can do. Read it with the user; tune it for this repo if needed.
+
+If you scaffolded a poll script (`--custom-poll`), adapt it
+(`.claude/dev-loop/poll`) to step 3:
 
 - Start each run from the integration branch (`git fetch` and branch from
   `origin/<integration>`).
@@ -111,6 +121,9 @@ Give a short list:
    Say this plainly when the two differ.
 4. The next tick clones the repo into quarantine. Then a person runs
    `bin/org-watch trust --repo <name>` at a terminal.
+5. If the repo was trusted already, the new skill file changes its trust
+   surface: the next tick after the merge revokes trust. Run trust again then,
+   on each machine that watches it.
 
 If org watch is off (`bin/org-watch watch list` shows it), say that nothing
 runs until it is on.

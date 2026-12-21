@@ -12,7 +12,10 @@
                 every managed watch.
 
 4. scaffold     default selects the standard worker; --custom-poll writes a script
-                policy and an executable example that idles without cost.
+                policy and an executable example that idles without cost. It
+                writes the plan-issues skill when missing and keeps a tuned copy;
+                with nothing to write it does not switch branches; an existing
+                branch is refused.
 
 The fake binaries live under the harness's var/ (gitignored): issue-watch
 refuses a claude under the system temp dir, as it must for a real install.
@@ -311,6 +314,30 @@ try:
     check("scaffold-custom-poll", p.returncode == 0 and os.access(poll, os.X_OK)
           and pol.worker_kind == "script" and "Read the enablement file and poll." in p.stderr,
           p.stderr[-300:])
+    # The issue skill: written when missing, kept when present, no branch when nothing to do.
+    skill = sc / ".claude" / "skills" / "plan-issues" / "SKILL.md"
+    template = (TARGET / "examples/acme/org-watch/plan-issues/SKILL.md").read_text()
+    check("scaffold-writes-issue-skill", skill.exists() and "plan-issues" in skill.read_text()
+          and "disable-model-invocation: true" in template
+          and "revokes trust" in p.stderr, p.stderr[-300:])
+    g(sc, "add", "."); g(sc, "commit", "-qm", "enable")
+    p = run(str(ROOT / "bin" / "org-watch"), "scaffold", "--repo", str(sc), "--custom-poll")
+    check("scaffold-noop-stays-on-branch", p.returncode == 0 and "nothing written" in p.stderr
+          and g(sc, "branch", "--show-current") == "agent/enable-autonomy", p.stderr[-300:])
+    g(sc, "switch", "-q", "main"); g(sc, "merge", "-q", "agent/enable-autonomy")
+    g(sc, "rm", "-q", str(skill.relative_to(sc)))
+    g(sc, "commit", "-qm", "drop skill")
+    p = run(str(ROOT / "bin" / "org-watch"), "scaffold", "--repo", str(sc))
+    check("scaffold-existing-branch-refused", p.returncode != 0 and "already exists" in p.stderr
+          and g(sc, "branch", "--show-current") == "main", p.stderr[-300:])
+    p = run(str(ROOT / "bin" / "org-watch"), "scaffold", "--repo", str(sc), "--branch", "agent/skill")
+    check("scaffold-skill-only", p.returncode == 0 and skill.exists()
+          and g(sc, "status", "--porcelain") == "?? .claude/skills/"
+          and "Read .claude/skills/plan-issues/SKILL.md." in p.stderr, p.stderr[-300:])
+    skill.write_text("tuned\n"); g(sc, "add", "."); g(sc, "commit", "-qm", "tuned")
+    p = run(str(ROOT / "bin" / "org-watch"), "scaffold", "--repo", str(sc), "--branch", "agent/x")
+    check("scaffold-keeps-tuned-skill", p.returncode == 0 and skill.read_text() == "tuned\n"
+          and g(sc, "branch", "--show-current") == "agent/skill", p.stderr[-300:])
     cost = TMP / "cost.json"
     (FAKEBIN / "gh-empty").mkdir()
     (FAKEBIN / "gh-empty" / "gh").write_text("#!/bin/sh\necho '[]'\n")
