@@ -13,6 +13,11 @@ Gate timeouts stop the process group, comment on the issue and exit 0.
 Each tick first closes listed issues whose `agent/issue-N` PR merged into the
 base. An issue waits until every `Depends on #N` issue is done.
 Each newly listed issue that is not picked gets one "queued" comment.
+
+Parallel runs: HARNESS_WORKER_LANE (0-3) picks the worker lock, so one worker
+runs per lane. A run claims its issue (`agent-claims/issue-N.lock`, held until
+exit) and then checks again that it is free. Only one run at a time does the
+housekeeping (close, repair, waiting and queued comments).
 """
 import fcntl
 import json
@@ -216,15 +221,50 @@ def post_gate_status(sha: str, gate: str, seconds: float, cwd: Path) -> str | No
     return reason
 
 
-def park(n: str, tries: dict, tries_file: Path) -> None:
-    parked = tries.setdefault("_parked", [])
-    if n not in parked:
-        parked.append(n)
-    tries_file.write_text(json.dumps(tries))
+class Tries:
+    """agent-tries.json, shared by every worker of the repo.
+
+    `data` is this run's view. Each write takes `agent-tries.lock`, re-reads the
+    file, applies the change and replaces the file atomically, so two workers
+    never lose each other's writes.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.data = self._read()
+
+    def _read(self) -> dict:
+        return json.loads(self.path.read_text()) if self.path.exists() else {}
+
+    def reload(self) -> None:
+        self.data = self._read()  # os.replace makes every read see one whole file
+
+    def get(self, key: str, default=None):
+        return self.data.get(key, default)
+
+    def update(self, change) -> None:
+        with self.path.with_name("agent-tries.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = self._read()
+            change(data)
+            tmp = self.path.with_name(f".agent-tries.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(data))
+            os.replace(tmp, self.path)
+            self.data = data
 
 
-def take_lock(common: Path):
-    fh = (common / "agent-worker.lock").open("a")
+def park(n: str, tries: Tries) -> None:
+    def change(t: dict) -> None:
+        parked = t.setdefault("_parked", [])
+        if n not in parked:
+            parked.append(n)
+    tries.update(change)
+
+
+def try_lock(path: Path):
+    """An open, exclusively locked file, or None when another process holds it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = path.open("a")
     try:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return fh
@@ -233,7 +273,51 @@ def take_lock(common: Path):
         return None
 
 
-def repair_stale(tries: dict, tries_file: Path, maximum: int) -> None:
+def worker_lane() -> int:
+    """HARNESS_WORKER_LANE: 0 (default) to MAX_LANE. Each lane runs one worker at a time."""
+    lane = os.environ.get("HARNESS_WORKER_LANE", "0")
+    if not re.fullmatch(r"\d", lane) or int(lane) > MAX_LANE:
+        raise ValueError(f"HARNESS_WORKER_LANE must be 0 to {MAX_LANE}")
+    return int(lane)
+
+
+def take_lock(common: Path, lane: int = 0):
+    # Lane 0 keeps the old name, so one lane behaves as before.
+    return try_lock(common / ("agent-worker.lock" if lane == 0
+                              else f"agent-worker-lane{lane}.lock"))
+
+
+def claim_path(common: Path, n: str) -> Path:
+    return common / "agent-claims" / f"issue-{n}.lock"
+
+
+def claim_held(common: Path, n: str) -> bool:
+    """True while a live run holds the claim on issue n."""
+    fh = try_lock(claim_path(common, n))
+    if fh is None:
+        return True
+    fh.close()
+    return False
+
+
+def recheck(n: str, branch: str, recover: bool, tries: Tries, maximum: int) -> str | None:
+    """Why a just-claimed issue is no longer free, or None.
+
+    The walk used snapshots; another lane may have run the issue since then.
+    """
+    tries.reload()
+    if gh("pr", "list", "--state", "open", "--head", branch, "--limit", "1", "--json", "number"):
+        return "it has an open PR"
+    if recover:
+        return None
+    if tries.get(n, 0) >= maximum:
+        return "its tries are used"
+    if run("git", "ls-remote", "--heads", "origin", f"refs/heads/{branch}", timeout=300).stdout.strip():
+        return "its branch was pushed"
+    return None
+
+
+def repair_stale(tries: Tries, maximum: int, common: Path) -> None:
     p = _status_gh("issue", "list", "--label", RUNNING, "--state", "all", "--limit", "100",
                    "--json", "number")
     if p is None:
@@ -241,11 +325,13 @@ def repair_stale(tries: dict, tries_file: Path, maximum: int) -> None:
     try:
         for issue in json.loads(p.stdout):
             n = str(issue["number"])
+            if claim_held(common, n):
+                continue  # A live run in another lane: not stale.
             k = tries.get(n, 0)
             ensure_labels()  # A stale issue is picked for repair, even with no new work.
             changed = labels(n, (NEEDS_HUMAN,) if k >= maximum else (), (RUNNING,), force=True)
             if k >= maximum and changed:
-                park(n, tries, tries_file)
+                park(n, tries)
             comment(n, "The previous worker run on this issue stopped without a report "
                     f"(killed, crashed or timed out). {k} of {maximum} tries used.")
     except Exception:
@@ -257,6 +343,7 @@ DEPENDS_LINE = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*\s*depends\s+on\b\s*[*_:]*\s*(
 NO_DEPS = {"", "#", "none", "-"}
 CLOSE_CAP = 10  # Most issues closed in one tick.
 QUEUED_CAP = 10  # Most "queued" comments in one tick.
+MAX_LANE = 3  # Lanes 0-3: at most four workers in one repo.
 
 
 def parse_depends(body: str | None) -> list[int] | None:
@@ -339,20 +426,18 @@ def wait_reason(unmet: list | None, base: str) -> tuple[list[str], list[str]]:
     return key, parts
 
 
-def announce_wait(n: str, unmet: list | None, base: str, tries: dict, tries_file: Path) -> None:
+def announce_wait(n: str, unmet: list | None, base: str, tries: Tries) -> None:
     """Comment once per set of unmet dependencies; say it again only when the set changes."""
     key, parts = wait_reason(unmet, base)
     print(f"issue #{n}: waiting: {', '.join(key)}")
-    waiting = tries.setdefault("_waiting", {})
-    if waiting.get(n) == key:
+    if tries.get("_waiting", {}).get(n) == key:
         return
     if comment(n, f"**Agent worker** — waiting: {'; '.join(parts)}.") is not None:
-        waiting[n] = key
-        tries_file.write_text(json.dumps(tries))
+        tries.update(lambda t: t.setdefault("_waiting", {}).__setitem__(n, key))
 
 
-def announce_queued(later: list, ahead: int, base: str, maximum: int, tries: dict,
-                    tries_file: Path, busy: set, pushed: set, merged: dict,
+def announce_queued(later: list, ahead: int, base: str, maximum: int, tries: Tries,
+                    busy: set, pushed: set, merged: dict,
                     dep_states: dict) -> None:
     """Comment once on each new issue that the walk did not reach. Never fails the tick.
 
@@ -360,7 +445,6 @@ def announce_queued(later: list, ahead: int, base: str, maximum: int, tries: dic
     before them (the pick and the waiting ones). A failed comment is not
     recorded, so the next tick tries it again; it also stops this pass.
     """
-    queued = tries.get("_queued", {})
     posted = 0
     for issue in later:
         n = str(issue["number"])
@@ -369,7 +453,7 @@ def announce_queued(later: list, ahead: int, base: str, maximum: int, tries: dic
                 or branch in busy or branch in pushed or merged.get((branch, base))
                 or (tries.get(n, 0) >= maximum and n not in tries.get("_parked", []))):
             continue
-        if n in queued or n in tries.get("_waiting", {}) or posted >= QUEUED_CAP:
+        if n in tries.get("_queued", {}) or n in tries.get("_waiting", {}) or posted >= QUEUED_CAP:
             ahead += 1  # Counted without new API calls.
             continue
         if merged_prs(branch, None, merged) != []:
@@ -395,11 +479,11 @@ def announce_queued(later: list, ahead: int, base: str, maximum: int, tries: dic
             return
         posted += 1
         print(f"issue #{n}: queued" + (f"; waiting: {', '.join(key)}" if key else ""))
-        tries.setdefault("_queued", {})[n] = key
-        queued = tries["_queued"]
-        if key:
-            tries.setdefault("_waiting", {})[n] = key  # announce_wait stays quiet on this set.
-        tries_file.write_text(json.dumps(tries))
+        def change(t: dict, n: str = n, key: list = key) -> None:
+            t.setdefault("_queued", {})[n] = key
+            if key:
+                t.setdefault("_waiting", {})[n] = key  # announce_wait stays quiet on this set.
+        tries.update(change)
 
 
 def close_merged(issues: list, base: str, merged: dict) -> set[str]:
@@ -438,8 +522,8 @@ def close_merged(issues: list, base: str, merged: dict) -> set[str]:
 
 
 class Status:
-    def __init__(self, n: str, tries: dict, tries_file: Path, maximum: int):
-        self.n, self.tries, self.tries_file, self.maximum = n, tries, tries_file, maximum
+    def __init__(self, n: str, tries: Tries, maximum: int):
+        self.n, self.tries, self.maximum = n, tries, maximum
         self.k = tries.get(n, 0)
         self.id = None
         self.phases: dict[str, str] = {}
@@ -566,7 +650,7 @@ class Status:
                          (RUNNING, NEEDS_HUMAN) if self.succeeded else (RUNNING,), force=True)
         # A failed label write is not a person's removal granting another try.
         if human and changed:
-            park(self.n, self.tries, self.tries_file)
+            park(self.n, self.tries)
         if term_at is not None:
             outcome = "worker terminated"
         if not self.succeeded:
@@ -708,29 +792,33 @@ def main() -> int:
                 or any(c.isspace() for c in gate)):
             raise ValueError("worker gate must be a relative path without '..', leading '-' or whitespace")
         common = Path(run("git", "rev-parse", "--git-common-dir").stdout.strip()).resolve()
-        worker_lock = take_lock(common)  # Keep the file open (and locked) for this whole run.
+        lane = worker_lane()
+        worker_lock = take_lock(common, lane)  # Keep the file open (and locked) for this whole run.
         if worker_lock is None:
             print("another worker is running")
             cost = 0
             return 0
-        tries_file = common / "agent-tries.json"
-        tries = json.loads(tries_file.read_text()) if tries_file.exists() else {}
+        tries = Tries(common / "agent-tries.json")
         maximum = policy["max_tries_per_issue"]
-        repair_stale(tries, tries_file, maximum)
+        # One worker at a time closes, repairs and comments; the others only pick.
+        house = try_lock(common / "agent-housekeeping.lock")
+        if house is None:
+            print("housekeeping: another worker is doing it")
+        else:
+            repair_stale(tries, maximum, common)
         issues = []
         for author in policy["issue_authors"]:
             issues += gh("issue", "list", "--state", "open", "--label", policy["label"],
                          "--author", author, "--limit", "1000",
                          "--json", "number,title,createdAt,labels,body")
         merged: dict = {}  # (head, base or None) -> merged PRs, for this tick only
-        closed = close_merged(issues, base, merged)
+        closed = close_merged(issues, base, merged) if house else set()
         issues = [i for i in issues if str(i["number"]) not in closed]
         listed = {str(i["number"]) for i in issues}
         for record in ("_waiting", "_queued"):
-            notes = tries.get(record, {})
-            if any(n not in listed for n in notes):
-                tries[record] = {n: v for n, v in notes.items() if n in listed}
-                tries_file.write_text(json.dumps(tries))
+            if house and any(n not in listed for n in tries.get(record, {})):
+                tries.update(lambda t, record=record: t.__setitem__(
+                    record, {n: v for n, v in t.get(record, {}).items() if n in listed}))
         dep_states: dict[int, str] = {}
         busy = {pr["headRefName"] for pr in gh("pr", "list", "--state", "open",
                                              "--limit", "1000", "--json", "body,headRefName")}
@@ -747,9 +835,11 @@ def main() -> int:
             if NEEDS_HUMAN in {label["name"] for label in issue.get("labels", [])}:
                 continue
             if n in tries.get("_parked", []):
-                tries[n] = maximum - 1
-                tries["_parked"].remove(n)
-                tries_file.write_text(json.dumps(tries))
+                def unpark(t: dict, n: str = n) -> None:
+                    if n in t.get("_parked", []):
+                        t[n] = maximum - 1
+                        t["_parked"].remove(n)
+                tries.update(unpark)
             if branch in busy:
                 continue
             if branch in pushed:
@@ -757,9 +847,9 @@ def main() -> int:
                 if gh("pr", "list", "--state", "all", "--head", branch,
                       "--limit", "1", "--json", "number"):
                     continue
-                pick, recover = issue, True
-                break
-            if tries.get(n, 0) < maximum:
+            elif tries.get(n, 0) >= maximum:
+                continue
+            else:
                 # A merged PR (into any base) means the work is done. Its branch is
                 # often deleted, so the pushed-branch check above cannot see it.
                 if merged.get((branch, base)) or merged_prs(branch, None, merged) != []:
@@ -771,17 +861,32 @@ def main() -> int:
                     if (state := dep_state(d, base, merged, dep_states)) != "done"]
                 if unmet != []:
                     waited += 1
-                    announce_wait(n, unmet, base, tries, tries_file)
+                    if house:
+                        announce_wait(n, unmet, base, tries)
+                    else:
+                        print(f"issue #{n}: waiting")
                     continue
-                pick = issue
-                break
-        if pick is not None:
+            # The claim is held until this process exits; another lane skips the issue.
+            claim = try_lock(claim_path(common, n))
+            if claim is None:
+                print(f"issue #{n}: skipped; another worker has it")
+                continue
+            why = recheck(n, branch, branch in pushed, tries, maximum)
+            if why is not None:
+                claim.close()
+                print(f"issue #{n}: skipped after the claim; {why}")
+                continue
+            pick, recover = issue, branch in pushed
+            break
+        if pick is not None and house:
             try:
                 announce_queued(order[order.index(pick) + 1:], waited + 1, base, maximum,
-                                tries, tries_file, busy, pushed, merged, dep_states)
+                                tries, busy, pushed, merged, dep_states)
             except Exception as exc:
                 print(f"agent-worker: queued comments stopped ({type(exc).__name__})",
                       file=sys.stderr)
+        if house is not None:
+            house.close()
         if pick is None:
             print("nothing to do")
             cost = 0
@@ -789,10 +894,10 @@ def main() -> int:
 
         n = str(pick["number"])
         branch = f"agent/issue-{n}"
-        if tries.get("_waiting", {}).pop(n, None) is not None:
-            tries_file.write_text(json.dumps(tries))
+        if n in tries.get("_waiting", {}):
+            tries.update(lambda t: t.get("_waiting", {}).pop(n, None))
         if recover:
-            status = Status(n, tries, tries_file, maximum)
+            status = Status(n, tries, maximum)
             status.recover = True
             ensure_labels()
             cost = 0  # no agent run, no try counted
@@ -802,13 +907,16 @@ def main() -> int:
             status.succeeded = True
             print(f"issue #{n}: opened the missing PR for {branch}")
             return 0
-        status = Status(n, tries, tries_file, maximum)
+        status = Status(n, tries, maximum)
         ensure_labels()
         previous_tries = tries.get(n, 0)
         claude_timeout = agent_limit(deadline, gate)
-        tries[n] = previous_tries + 1
-        tries_file.write_text(json.dumps(tries))
-        status.k = tries[n]
+        def count_try(t: dict) -> None:
+            nonlocal previous_tries
+            previous_tries = t.get(n, 0)
+            t[n] = previous_tries + 1
+        tries.update(count_try)
+        status.k = tries.get(n)
         status.start(base, claude_timeout)
         run("git", "fetch", "origin", base, timeout=300)
         # A caller's TMPDIR may point inside its checkout. Keep our work outside it.
@@ -865,7 +973,7 @@ def main() -> int:
             # TERM goes straight to the final report; its deadline is already running.
             if term_at is None:
                 status.agent_end(cost)
-        print(redact(f"issue #{n}: try {tries[n]}, error={result.get('is_error')}"))
+        print(redact(f"issue #{n}: try {status.k}, error={result.get('is_error')}"))
         if p.returncode or result.get("is_error"):
             print(redact(p.stderr)[-1500:], file=sys.stderr)
             return 1
@@ -949,8 +1057,8 @@ def main() -> int:
         return 0
     except ShortAgentBudget:
         if status.k != previous_tries:  # Setup spent the remaining agent budget.
-            status.k = tries[n] = previous_tries
-            tries_file.write_text(json.dumps(tries))
+            status.k = previous_tries
+            tries.update(lambda t: t.__setitem__(n, previous_tries))
         cost = 0
         status.non_retryable = True
         outcome = "worker.timeout is too short for the agent" + (

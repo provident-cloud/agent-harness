@@ -111,6 +111,13 @@ elif a[:2] == ["issue", "list"]:
 elif a[:2] == ["pr", "list"] and opt("--state") == "merged":
     if os.environ.get("TEST_MERGED_FAIL"):
         sys.exit(1)
+    race = os.environ.get("TEST_RACE_PUSH")
+    if race and "--head" in a and opt("--head") == race and not (out / "raced").exists():
+        # Another lane pushes the branch after this run's snapshot, before its claim.
+        (out / "raced").write_text("")
+        import subprocess
+        subprocess.run([os.environ["TEST_REAL_GIT"], "push", "-q", "origin",
+                        f"origin/next:refs/heads/{race}"], check=True, capture_output=True)
     found = [p for p in fixture.get("merged", [])
              if ("--head" not in a or p["headRefName"] == opt("--head"))
              and ("--base" not in a or p["baseRefName"] == opt("--base"))]
@@ -126,9 +133,9 @@ elif a[:2] == ["issue", "close"]:
     if os.environ.get("TEST_CLOSE_FAIL"):
         sys.exit(1)
 elif a[:2] == ["pr", "list"] and "--head" in a:
-    assert opt("--state") == "all"
-    print(json.dumps([p for p in fixture["prs"] + fixture.get("closed", [])
-                      if p["headRefName"] == opt("--head")]))
+    assert opt("--state") in ("all", "open")
+    found = fixture["prs"] + (fixture.get("closed", []) if opt("--state") == "all" else [])
+    print(json.dumps([p for p in found if p["headRefName"] == opt("--head")]))
 elif a[:2] == ["pr", "list"]:
     assert opt("--state") == "open"
     print(json.dumps(fixture["prs"]))
@@ -1299,6 +1306,93 @@ try:
         p = tick(TEST_MERGED_FAIL="1")
         check("merged-list-fails-closed", p.returncode == 0 and not calls("issue", "close")
               and not rows("claude") and cost() == 0 and clean(), p.stderr)
+    def hold(path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fh = path.open("a")
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh
+
+    def claim_file(n: int) -> Path:
+        return TRIES.parent / "agent-claims" / f"issue-{n}.lock"
+
+    with case("claim-held-skipped"):
+        setup("claim-held-skipped", issues=[issue(1), issue(2)])
+        with hold(claim_file(1)):
+            p = tick()
+        check("claim-held-skipped", p.returncode == 0 and agent_branches() == ["agent/issue-2"]
+              and "issue #1: skipped; another worker has it" in p.stdout
+              and try_counts(tries()) == {"2": 1} and pushed(2) and clean(), p.stderr)
+
+    with case("claim-recheck"):
+        setup("claim-recheck", issues=[issue(1), issue(2)])
+        p = tick(TEST_RACE_PUSH="agent/issue-1")
+        check("claim-recheck", p.returncode == 0 and (OUT / "raced").exists()
+              and agent_branches() == ["agent/issue-2"]
+              and "issue #1: skipped after the claim; its branch was pushed" in p.stdout
+              and try_counts(tries()) == {"2": 1}
+              and clean(), p.stdout + p.stderr)
+
+    with case("repair-skips-live"):
+        setup("repair-skips-live", issues=[], running=[{"number": 1}])
+        TRIES.write_text(json.dumps({"1": 1}))
+        with hold(claim_file(1)):
+            p = tick()
+        check("repair-skips-live", p.returncode == 0 and not edits() and not posts()
+              and "nothing to do" in p.stdout and clean(), p.stderr)
+
+    with case("housekeeping-once"):
+        setup("housekeeping-once", issues=[issue(1), issue(2), issue(4)],
+              merged=[merged_pr(1)], running=[{"number": 3}])
+        with hold(TRIES.parent / "agent-housekeeping.lock"):
+            p = tick()
+        check("housekeeping-once", p.returncode == 0
+              and "housekeeping: another worker is doing it" in p.stdout
+              and not calls("issue", "close") and not calls("issue", "list", "--label", "agent:running")
+              and not any(b.startswith("**Agent worker** — queued") for b in posts())
+              and agent_branches() == ["agent/issue-2"] and pushed(2) and clean(), p.stderr)
+
+    with case("lane-invalid"):
+        setup("lane-invalid")
+        p = tick(HARNESS_WORKER_LANE="4")
+        check("lane-invalid", p.returncode == 1 and "HARNESS_WORKER_LANE" in p.stderr
+              and not rows("claude") and clean(), p.stderr)
+
+    with case("lane-own-lock"):
+        setup("lane-own-lock")
+        with hold(TRIES.parent / "agent-worker.lock"):
+            p = tick(HARNESS_WORKER_LANE="1")
+        check("lane-own-lock", p.returncode == 0 and agent_branches() == ["agent/issue-1"]
+              and pushed(1) and clean(), p.stderr)
+
+    with case("parallel-distinct-issues"):
+        setup("parallel-distinct-issues", issues=[issue(1), issue(2)])
+        with worker(mode="slow-commit") as first:
+            wait_for(lambda: len(rows("claude")) == 1)
+            with worker(mode="slow-commit", HARNESS_WORKER_LANE="1") as second:
+                out2, err2 = second.communicate(timeout=90)
+            out1, err1 = first.communicate(timeout=90)
+        check("parallel-distinct-issues", first.returncode == 0 and second.returncode == 0
+              and sorted(agent_branches()) == ["agent/issue-1", "agent/issue-2"]
+              and "issue #1: skipped; another worker has it" in out2
+              and pushed(1) and pushed(2) and try_counts(tries()) == {"1": 1, "2": 1}
+              and clean(), err1 + err2)
+
+    with case("tries-no-lost-update"):
+        setup("tries-no-lost-update", issues=[])
+        TRIES.write_text(json.dumps({"_parked": ["9"]}))
+        hammer = (
+            "import importlib.machinery, sys\n"
+            "w = importlib.machinery.SourceFileLoader('w', sys.argv[1]).load_module()\n"
+            "t = w.Tries(__import__('pathlib').Path(sys.argv[2]))\n"
+            "for _ in range(60):\n"
+            "    t.update(lambda d: d.__setitem__(sys.argv[3], d.get(sys.argv[3], 0) + 1))\n")
+        procs = [subprocess.Popen([WORKER_PYTHON, "-c", hammer, str(TARGET / "bin/agent-worker"),
+                                   str(TRIES), f"w{i}"], env=GENV) for i in range(4)]
+        codes = [p.wait(timeout=60) for p in procs]
+        data = tries()
+        check("tries-no-lost-update", codes == [0] * 4
+              and data == {"_parked": ["9"], "w0": 60, "w1": 60, "w2": 60, "w3": 60}
+              and not list(TRIES.parent.glob(".agent-tries.*.tmp")), str(data))
 except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as exc:
     check("fixture-or-worker", False, str(exc))
 finally:
