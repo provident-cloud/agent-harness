@@ -318,7 +318,9 @@ try:
     (TMP / "no-agents").mkdir(exist_ok=True)
     status = subprocess.run([str(ROOT / "bin/org-watch"), "status", "--json"],
                             env={**os.environ, "HARNESS_ROOT": str(ROOT), "NO_COLOR": "1",
-                                 "HARNESS_LAUNCH_AGENTS_DIR": str(TMP / "no-agents")},
+                                 "HARNESS_LAUNCH_AGENTS_DIR": str(TMP / "no-agents"),
+                                 # Linux has no launchctl; status asks it about the org job.
+                                 "HARNESS_LAUNCHCTL": shutil.which("false") or "false"},
                             capture_output=True, text=True, timeout=120)
     try:
         today = json.loads(status.stdout[status.stdout.index("{"):]).get("today", {})
