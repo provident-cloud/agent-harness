@@ -119,13 +119,14 @@ watch running beside the new one). Install unloads the old job, waits until
 launchd confirms it is gone, then deletes its plist; if it will not unload,
 install stops and changes nothing.
 
-**The MCP servers run on mcp 2.x** (`mcp>=2.3,<3`). Nothing you call changed:
+**The MCP servers run on mcp 2.x** (`mcp>=2.4,<3`). Nothing you call changed:
 same tools, same schemas, same messages, checked by `mcp-replay`. The first
 session after you pull is a few seconds slower while `uv` resolves the new
 SDK. On the classic `initialize` handshake (what every client used with the
 old servers) the only differences are display-only: no empty `experimental`
 capability, and an empty `serverInfo.version` (mcp 1.x put its own package
-version there).
+version there). Since mcp 2.4 the tool schemas have no `title` keys; clients
+show the tool and argument names instead.
 
 One real difference for **clients on the 2026-07-28 protocol**: the spec makes
 log messages a per-request opt-in, so the index-progress lines

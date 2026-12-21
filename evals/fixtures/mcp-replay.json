@@ -357,7 +357,6 @@
             "adapter": {
               "default": "",
               "description": "Which agent CLI runs the task: 'codex' or 'claude'. Default: config/harness.yaml delegate.adapter (codex if unset).",
-              "title": "Adapter",
               "type": "string"
             },
             "mode": {
@@ -367,30 +366,25 @@
                 "edit",
                 "review"
               ],
-              "title": "Mode",
               "type": "string"
             },
             "model": {
               "default": "",
               "description": "A delegate model alias, e.g. 'frontier-default' (the CLI's own default). Never a concrete model name and never a local harness alias. Default: config/harness.yaml delegate.model. A pair the adapter cannot run is refused with the aliases that work.",
-              "title": "Model",
               "type": "string"
             },
             "repo": {
               "description": "Name of the target repo exactly as listed in config/repos.yaml. The session is confined to that checkout. Delegating repo B while you work repo A is the intended split.",
-              "title": "Repo",
               "type": "string"
             },
             "role": {
               "default": "",
               "description": "Optional free-form label for what this task is (e.g. 'builder', 'reviewer'). Recorded in the usage journal and on the task's trace span; changes nothing about how the task runs. Default: the mode.",
               "maxLength": 64,
-              "title": "Role",
               "type": "string"
             },
             "task": {
               "description": "The complete task brief: goal, constraints, and how to verify. The delegate sees nothing of the parent conversation, so include everything it needs -- contract details, file hints, acceptance criteria.",
-              "title": "Task",
               "type": "string"
             },
             "timeout_s": {
@@ -398,7 +392,6 @@
               "description": "Seconds to allow the session before abandoning it.",
               "maximum": 3600,
               "minimum": 60,
-              "title": "Timeout S",
               "type": "integer"
             }
           },
@@ -406,21 +399,18 @@
             "task",
             "repo"
           ],
-          "title": "delegateArguments",
           "type": "object"
         },
         "name": "delegate",
         "outputSchema": {
           "properties": {
             "result": {
-              "title": "Result",
               "type": "string"
             }
           },
           "required": [
             "result"
           ],
-          "title": "delegateOutput",
           "type": "object"
         }
       },
@@ -434,19 +424,16 @@
           "properties": {
             "prompt": {
               "description": "Follow-up instruction for that session: corrections, next step, or a request to finish something it left incomplete.",
-              "title": "Prompt",
               "type": "string"
             },
             "thread_id": {
               "description": "The threadId returned by a previous delegate call.",
-              "title": "Thread Id",
               "type": "string"
             },
             "timeout_s": {
               "default": 1200,
               "maximum": 3600,
               "minimum": 60,
-              "title": "Timeout S",
               "type": "integer"
             }
           },
@@ -454,21 +441,18 @@
             "thread_id",
             "prompt"
           ],
-          "title": "delegate_replyArguments",
           "type": "object"
         },
         "name": "delegate_reply",
         "outputSchema": {
           "properties": {
             "result": {
-              "title": "Result",
               "type": "string"
             }
           },
           "required": [
             "result"
           ],
-          "title": "delegate_replyOutput",
           "type": "object"
         }
       }
@@ -648,15 +632,13 @@
                 }
               ],
               "default": null,
-              "description": "What the brief must answer, e.g. 'why does the auth test fail' or 'which public APIs changed'. Sharpens the summary considerably.",
-              "title": "Focus"
+              "description": "What the brief must answer, e.g. 'why does the auth test fail' or 'which public APIs changed'. Sharpens the summary considerably."
             },
             "max_words": {
               "default": 400,
               "description": "Approximate word budget for the brief.",
               "maximum": 2000,
               "minimum": 50,
-              "title": "Max Words",
               "type": "integer"
             },
             "path": {
@@ -669,8 +651,7 @@
                 }
               ],
               "default": null,
-              "description": "File to read and compress instead of inline `text`.",
-              "title": "Path"
+              "description": "File to read and compress instead of inline `text`."
             },
             "text": {
               "anyOf": [
@@ -682,25 +663,21 @@
                 }
               ],
               "default": null,
-              "description": "Raw material to compress. Use this or `path`.",
-              "title": "Text"
+              "description": "Raw material to compress. Use this or `path`."
             }
           },
-          "title": "compress_contextArguments",
           "type": "object"
         },
         "name": "compress_context",
         "outputSchema": {
           "properties": {
             "result": {
-              "title": "Result",
               "type": "string"
             }
           },
           "required": [
             "result"
           ],
-          "title": "compress_contextOutput",
           "type": "object"
         }
       },
@@ -714,7 +691,6 @@
           "properties": {
             "context": {
               "description": "Everything the writer needs: the diff, the commit log, the issue text, the function under test. More context, better draft.",
-              "title": "Context",
               "type": "string"
             },
             "kind": {
@@ -725,7 +701,6 @@
                 "changelog",
                 "test"
               ],
-              "title": "Kind",
               "type": "string"
             },
             "style": {
@@ -738,29 +713,25 @@
                 }
               ],
               "default": null,
-              "description": "Project conventions to follow, e.g. 'conventional commits', 'pytest, no mocks', 'past tense, ticket id in subject'.",
-              "title": "Style"
+              "description": "Project conventions to follow, e.g. 'conventional commits', 'pytest, no mocks', 'past tense, ticket id in subject'."
             }
           },
           "required": [
             "kind",
             "context"
           ],
-          "title": "draftArguments",
           "type": "object"
         },
         "name": "draft",
         "outputSchema": {
           "properties": {
             "result": {
-              "title": "Result",
               "type": "string"
             }
           },
           "required": [
             "result"
           ],
-          "title": "draftOutput",
           "type": "object"
         }
       },
@@ -777,12 +748,10 @@
               "description": "Maximum citations to return.",
               "maximum": 50,
               "minimum": 1,
-              "title": "Limit",
               "type": "integer"
             },
             "query": {
               "description": "What you are looking for, in words or as an identifier: 'where do we refresh the auth token', 'RetryPolicy', 'callers of publish_event'.",
-              "title": "Query",
               "type": "string"
             },
             "repo": {
@@ -795,28 +764,24 @@
                 }
               ],
               "default": null,
-              "description": "Restrict to one repo by directory name. Omit to search all.",
-              "title": "Repo"
+              "description": "Restrict to one repo by directory name. Omit to search all."
             }
           },
           "required": [
             "query"
           ],
-          "title": "workspace_searchArguments",
           "type": "object"
         },
         "name": "workspace_search",
         "outputSchema": {
           "properties": {
             "result": {
-              "title": "Result",
               "type": "string"
             }
           },
           "required": [
             "result"
           ],
-          "title": "workspace_searchOutput",
           "type": "object"
         }
       }

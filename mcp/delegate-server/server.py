@@ -3,8 +3,9 @@
 # requires-python = ">=3.11"
 # # mcp 2.x: FastMCP became mcp.server.mcpserver.MCPServer. Ported and checked
 # # on 2.3.0 against a recording made on 1.30.0 (evals/checks/mcp_replay.py).
+# # Floor 2.4: it drops the `title` keys from tool schemas; re-recorded on 2.4.0.
 # # The <3 ceiling is deliberate: the last major bump is what broke this file.
-# dependencies = ["mcp>=2.3,<3", "pyyaml"]
+# dependencies = ["mcp>=2.4,<3", "pyyaml"]
 # ///
 """Delegate MCP server: hand a scoped task to a frontier agent CLI session.
 
