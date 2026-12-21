@@ -12,6 +12,7 @@ AGENT_WORKER_CLAUDE_TIMEOUT overrides the Claude limit in seconds (tests only).
 Gate timeouts stop the process group, comment on the issue and exit 0.
 Each tick first closes listed issues whose `agent/issue-N` PR merged into the
 base. An issue waits until every `Depends on #N` issue is done.
+Each newly listed issue that is not picked gets one "queued" comment.
 """
 import fcntl
 import json
@@ -132,8 +133,9 @@ def time_left(timeout: float) -> float:
         0.0, term_at + SHUTDOWN_GRACE - time.monotonic()))
 
 
-def _status_gh(*args: str, input: str | None = None,
-               force: bool = False) -> subprocess.CompletedProcess | None:
+def _status_gh(*args: str, input: str | None = None, force: bool = False,
+               count: bool = True) -> subprocess.CompletedProcess | None:
+    """Run one status call. count=False: a failure does not trip the breaker."""
     if status_failures >= 2 and not force:
         return None
     try:
@@ -145,7 +147,8 @@ def _status_gh(*args: str, input: str | None = None,
             return p
     except Exception:
         pass
-    status_failed()  # Never log argv, stderr, or bodies from a failed status call.
+    if count:
+        status_failed()  # Never log argv, stderr, or bodies from a failed status call.
     return None
 
 
@@ -181,14 +184,15 @@ def labels(n: str, add: tuple = (), remove: tuple = (), force: bool = False) -> 
     return False
 
 
-def comment(n: str, body: str) -> int | None:
+def comment(n: str, body: str, count: bool = True) -> int | None:
     p = _status_gh("api", "--method", "POST", f"repos/{{owner}}/{{repo}}/issues/{n}/comments",
-                   "--input", "-", input=json.dumps({"body": body_text(body)}))
+                   "--input", "-", input=json.dumps({"body": body_text(body)}), count=count)
     if p is not None:
         try:
             return int(json.loads(p.stdout)["id"])
         except Exception:
-            status_failed()
+            if count:
+                status_failed()
     return None
 
 
@@ -252,6 +256,7 @@ def repair_stale(tries: dict, tries_file: Path, maximum: int) -> None:
 DEPENDS_LINE = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*\s*depends\s+on\b\s*[*_:]*\s*(.*)$", re.I)
 NO_DEPS = {"", "#", "none", "-"}
 CLOSE_CAP = 10  # Most issues closed in one tick.
+QUEUED_CAP = 10  # Most "queued" comments in one tick.
 
 
 def parse_depends(body: str | None) -> list[int] | None:
@@ -309,8 +314,8 @@ def dep_state(d: int, base: str, merged: dict, states: dict) -> str:
     return states[d]
 
 
-def announce_wait(n: str, unmet: list | None, base: str, tries: dict, tries_file: Path) -> None:
-    """Comment once per set of unmet dependencies; say it again only when the set changes."""
+def wait_reason(unmet: list | None, base: str) -> tuple[list[str], list[str]]:
+    """The `_waiting` key and the reason parts for a set of unmet dependencies."""
     if unmet is None:
         key = ["invalid"]
         parts = ["the `Depends on` line names something that is not an issue in this repo. "
@@ -331,12 +336,69 @@ def announce_wait(n: str, unmet: list | None, base: str, tries: dict, tries_file
         if closed:
             parts.append(f"{', '.join(closed)} {'was' if len(closed) == 1 else 'were'} "
                          "closed, but not as completed")
+    return key, parts
+
+
+def announce_wait(n: str, unmet: list | None, base: str, tries: dict, tries_file: Path) -> None:
+    """Comment once per set of unmet dependencies; say it again only when the set changes."""
+    key, parts = wait_reason(unmet, base)
     print(f"issue #{n}: waiting: {', '.join(key)}")
     waiting = tries.setdefault("_waiting", {})
     if waiting.get(n) == key:
         return
     if comment(n, f"**Agent worker** — waiting: {'; '.join(parts)}.") is not None:
         waiting[n] = key
+        tries_file.write_text(json.dumps(tries))
+
+
+def announce_queued(later: list, ahead: int, base: str, maximum: int, tries: dict,
+                    tries_file: Path, busy: set, pushed: set, merged: dict,
+                    dep_states: dict) -> None:
+    """Comment once on each new issue that the walk did not reach. Never fails the tick.
+
+    later: the issues after the pick, oldest first. ahead: the pending issues
+    before them (the pick and the waiting ones). A failed comment is not
+    recorded, so the next tick tries it again; it also stops this pass.
+    """
+    queued = tries.get("_queued", {})
+    posted = 0
+    for issue in later:
+        n = str(issue["number"])
+        branch = f"agent/issue-{n}"
+        if (NEEDS_HUMAN in {label["name"] for label in issue.get("labels", [])}
+                or branch in busy or branch in pushed or merged.get((branch, base))
+                or (tries.get(n, 0) >= maximum and n not in tries.get("_parked", []))):
+            continue
+        if n in queued or n in tries.get("_waiting", {}) or posted >= QUEUED_CAP:
+            ahead += 1  # Counted without new API calls.
+            continue
+        if merged_prs(branch, None, merged) != []:
+            continue  # Merged (into any base), or gh failed: not pending.
+        deps = parse_depends(issue.get("body"))
+        unmet = None if deps is None else [
+            (d, state) for d in deps
+            if (state := dep_state(d, base, merged, dep_states)) != "done"]
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+        text = ("**Agent worker** — queued. The worker takes labeled issues one at a time, "
+                f"oldest first. At {now} UTC, "
+                + ("no issues are" if ahead == 0 else "1 issue is" if ahead == 1
+                   else f"{ahead} issues are") + " ahead of this one.")
+        key: list[str] = []
+        if unmet != []:
+            key, parts = wait_reason(unmet, base)
+            text += f"\n\nIt cannot start yet: {'; '.join(parts)}."
+        ahead += 1
+        # count=False: an optional comment must not disable the status comments.
+        if comment(n, text, count=False) is None:
+            print(f"agent-worker: could not post the queued comment on issue #{n}",
+                  file=sys.stderr)
+            return
+        posted += 1
+        print(f"issue #{n}: queued" + (f"; waiting: {', '.join(key)}" if key else ""))
+        tries.setdefault("_queued", {})[n] = key
+        queued = tries["_queued"]
+        if key:
+            tries.setdefault("_waiting", {})[n] = key  # announce_wait stays quiet on this set.
         tries_file.write_text(json.dumps(tries))
 
 
@@ -663,11 +725,12 @@ def main() -> int:
         merged: dict = {}  # (head, base or None) -> merged PRs, for this tick only
         closed = close_merged(issues, base, merged)
         issues = [i for i in issues if str(i["number"]) not in closed]
-        waiting = tries.get("_waiting", {})
         listed = {str(i["number"]) for i in issues}
-        if any(n not in listed for n in waiting):
-            tries["_waiting"] = {n: v for n, v in waiting.items() if n in listed}
-            tries_file.write_text(json.dumps(tries))
+        for record in ("_waiting", "_queued"):
+            notes = tries.get(record, {})
+            if any(n not in listed for n in notes):
+                tries[record] = {n: v for n, v in notes.items() if n in listed}
+                tries_file.write_text(json.dumps(tries))
         dep_states: dict[int, str] = {}
         busy = {pr["headRefName"] for pr in gh("pr", "list", "--state", "open",
                                              "--limit", "1000", "--json", "body,headRefName")}
@@ -676,7 +739,9 @@ def main() -> int:
             "git", "ls-remote", "--heads", "origin", "refs/heads/agent/issue-*",
             timeout=300).stdout.splitlines() if "refs/heads/" in line}
         pick, recover = None, False
-        for issue in sorted(issues, key=lambda i: i["createdAt"]):
+        order = sorted(issues, key=lambda i: i["createdAt"])
+        waited = 0  # Waiting issues before the pick: they count as ahead in the queue.
+        for issue in order:
             n = str(issue["number"])
             branch = f"agent/issue-{n}"
             if NEEDS_HUMAN in {label["name"] for label in issue.get("labels", [])}:
@@ -705,10 +770,18 @@ def main() -> int:
                     (d, state) for d in deps
                     if (state := dep_state(d, base, merged, dep_states)) != "done"]
                 if unmet != []:
+                    waited += 1
                     announce_wait(n, unmet, base, tries, tries_file)
                     continue
                 pick = issue
                 break
+        if pick is not None:
+            try:
+                announce_queued(order[order.index(pick) + 1:], waited + 1, base, maximum,
+                                tries, tries_file, busy, pushed, merged, dep_states)
+            except Exception as exc:
+                print(f"agent-worker: queued comments stopped ({type(exc).__name__})",
+                      file=sys.stderr)
         if pick is None:
             print("nothing to do")
             cost = 0

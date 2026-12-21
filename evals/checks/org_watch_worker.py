@@ -97,6 +97,8 @@ elif a[:1] == ["api"]:
     assert method in ("POST", "PATCH") and any(re.fullmatch(pattern, arg) for arg in a)
     assert isinstance(json.loads(stdin)["body"], str)
     body = json.loads(stdin)["body"]
+    if os.environ.get("TEST_QUEUED_FAIL") and body.startswith("**Agent worker** — queued"):
+        sys.exit(1)
     if method == "PATCH" and "agent working" in body and "1 commits" in body and "worker terminated" not in body:
         time.sleep(float(os.environ.get("TEST_SLOW_PATCH", "0")))
     print(json.dumps({"id": 99} if method == "POST" else {}))
@@ -505,7 +507,7 @@ try:
         setup("happy-path", issues=[issue(2), issue(1)])
         p = tick()
         agents, prs = rows("claude"), calls("pr", "create")
-        check("no-deadline", "agent time limit 45 minutes" in posts()[0]
+        check("no-deadline", any("agent time limit 45 minutes" in b for b in posts())
               and p.stderr.count("HARNESS_WORKER_DEADLINE") == 1, p.stderr)
         check("happy-path", p.returncode == 0 and len(agents) == 1 and len(prs) == 1
               and Path(agents[0]["cwd"]) != REPO and not Path(agents[0]["cwd"]).is_relative_to(REPO)
@@ -1140,6 +1142,120 @@ try:
         p = tick(TEST_API_FAIL="1")
         check("dep-wait-comment-fails", p.returncode == 0 and agent_branches() == ["agent/issue-2"]
               and "1" not in tries().get("_waiting", {}) and clean(), p.stderr)
+
+    # Queued: one comment on each new issue that the walk did not reach.
+    def queued() -> dict[str, list[str]]:
+        found: dict[str, list[str]] = {}
+        for r in api_rows("POST"):
+            body = json.loads(r["stdin"])["body"]
+            if body.startswith("**Agent worker** — queued."):
+                n = next(re.fullmatch(r"repos/\{owner\}/\{repo\}/issues/(\d+)/comments", a)[1]
+                         for a in r["argv"] if a.startswith("repos/"))
+                found.setdefault(n, []).append(body)
+        return found
+
+    def set_issues(issues: list) -> None:
+        fixture = json.loads((OUT / "fixture.json").read_text())
+        fixture["issues"] = issues
+        (OUT / "fixture.json").write_text(json.dumps(fixture))
+
+    with case("queued"):
+        setup("queued", issues=[issue(3), issue(1), issue(2)])
+        p = tick(mode="nothing")
+        q = queued()
+        check("queued", p.returncode == 0 and agent_branches() == ["agent/issue-1"]
+              and sorted(q) == ["2", "3"] and all(len(v) == 1 for v in q.values())
+              and "1 issue is ahead of this one" in q["2"][0]
+              and "2 issues are ahead of this one" in q["3"][0]
+              and "one at a time, oldest first" in q["2"][0]
+              and re.search(r"At \d{4}-\d\d-\d\d \d\d:\d\d UTC", q["2"][0])
+              and "cannot start" not in q["2"][0]
+              and tries()["_queued"] == {"2": [], "3": []}
+              and "_waiting" not in tries() and clean(), f"{q} {p.stderr}")
+        before = len(rows("gh"))
+        p = tick(mode="nothing")
+        check("queued-once", p.returncode == 0 and len(queued()["2"]) == 1
+              and len(queued()["3"]) == 1 and not any(
+                  r["argv"][:2] in (["issue", "view"],) or "--head" in r["argv"]
+                  and option(r["argv"], "--head") in ("agent/issue-2", "agent/issue-3")
+                  for r in rows("gh")[before:]), p.stderr)
+        set_issues([issue(1), issue(3)])
+        p = tick(mode="nothing")
+        check("queued-pruned", p.returncode == 0 and tries()["_queued"] == {"3": []}, p.stderr)
+        set_issues([issue(1), issue(2), issue(3)])
+        p = tick(mode="nothing")
+        check("queued-relabeled", p.returncode == 0 and len(queued()["2"]) == 2
+              and len(queued()["3"]) == 1, p.stderr)
+
+    with case("queued-dep"):
+        setup("queued-dep", issues=[issue(1), issue(2, body="Depends on #5")],
+              states={"5": {"state": "OPEN"}, "6": {"state": "OPEN"}})
+        p = tick()
+        text = queued().get("2", [""])[0]
+        check("queued-dep", p.returncode == 0 and agent_branches() == ["agent/issue-1"]
+              and "1 issue is ahead" in text
+              and "It cannot start yet: #5 is not done yet (needs its `agent/issue-5` PR "
+                  "merged into `next`, or the issue closed as completed)." in text
+              and tries()["_queued"] == {"2": ["#5 open"]}
+              and tries()["_waiting"] == {"2": ["#5 open"]} and not waits(), f"{text!r} {p.stderr}")
+        fixture = json.loads((OUT / "fixture.json").read_text())
+        fixture["prs"] = [{"headRefName": "agent/issue-1", "body": "Fixes #1"}]
+        (OUT / "fixture.json").write_text(json.dumps(fixture))
+        p = tick()
+        check("queued-dep-no-repeat", p.returncode == 0 and agent_branches() == ["agent/issue-1"]
+              and not waits() and len(queued()["2"]) == 1, p.stderr)
+        fixture["issues"][1]["body"] = "Depends on #5, #6"
+        (OUT / "fixture.json").write_text(json.dumps(fixture))
+        p = tick()
+        check("queued-dep-changed", p.returncode == 0 and len(waits()) == 1
+              and "#5, #6 are not done yet" in waits()[0] and len(queued()["2"]) == 1
+              and tries()["_waiting"] == {"2": ["#5 open", "#6 open"]}, p.stderr)
+
+    with case("queued-dep-invalid"):
+        setup("queued-dep-invalid", issues=[issue(1), issue(2, body="Depends on acme/app#5 @acme-maintainer")])
+        p = tick()
+        text = queued().get("2", [""])[0]
+        check("queued-dep-invalid", p.returncode == 0 and "It cannot start yet: the `Depends on` "
+              "line names something that is not an issue in this repo" in text
+              and "@acme" not in text and tries()["_queued"] == {"2": ["invalid"]}
+              and tries()["_waiting"] == {"2": ["invalid"]}, f"{text!r} {p.stderr}")
+
+    with case("queued-skips"):
+        setup("queued-skips", issues=[issue(1), issue(2, labels=("agent:needs-human",)),
+                                      issue(3), issue(4), issue(5)],
+              prs=[{"headRefName": "agent/issue-3", "body": "Fixes #3"}],
+              merged=[merged_pr(4, base="main")])
+        TRIES.write_text(json.dumps({"5": 2}))
+        p = tick(mode="nothing")
+        check("queued-skips", p.returncode == 0 and agent_branches() == ["agent/issue-1"]
+              and not queued() and "_queued" not in tries(), f"{queued()} {p.stderr}")
+
+    with case("queued-cap"):
+        setup("queued-cap", issues=[issue(n) for n in range(1, 14)])
+        p = tick(mode="nothing")
+        first = sorted(queued(), key=int)
+        p2 = tick(mode="nothing")
+        q = queued()
+        check("queued-cap", p.returncode == 0 and p2.returncode == 0
+              and first == [str(n) for n in range(2, 12)]
+              and sorted(q, key=int) == [str(n) for n in range(2, 14)]
+              and all(len(v) == 1 for v in q.values())
+              and "11 issues are ahead" in q["12"][0] and "12 issues are ahead" in q["13"][0],
+              f"{first} {sorted(q)}")
+
+    with case("queued-comment-fails"):
+        setup("queued-comment-fails", issues=[issue(1), issue(2), issue(3)])
+        p = tick(mode="nothing", TEST_QUEUED_FAIL="1")
+        status = [b for b in posts() if b.startswith("**Agent worker** — try 1 of 2")]
+        check("queued-comment-fails", p.returncode == 0 and agent_branches() == ["agent/issue-1"]
+              and len([r for r in api_rows("POST") if "queued" in r["stdin"]]) == 1
+              and "_queued" not in tries() and len(status) == 1
+              and any("agent made no change" in b for b in patches())
+              and label_edit(add=("agent:running",)) and label_edit(remove=("agent:running",))
+              and clean(), p.stderr)
+        p = tick(mode="nothing")
+        check("queued-comment-retried", p.returncode == 0 and sorted(queued()) == ["2", "3"]
+              and tries()["_queued"] == {"2": [], "3": []}, p.stderr)
 
     # Auto-close: a merged worker PR closes its issue, and the issue is not picked again.
     with case("close-merged"):

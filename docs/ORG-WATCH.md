@@ -198,6 +198,14 @@ oldest issue. It comments once on the waiting issue with the reason. It
 comments again only when the reason changes. It keeps that record in
 `agent-tries.json` under `_waiting`.
 
+**Queued.** Each tick, the worker comments once on each new ready issue that it
+did not pick and that has no comment yet. The comment starts with `**Agent
+worker** — queued.` It gives the number of issues ahead and the time in UTC. If
+the issue waits for a dependency, it names it, and the waiting comment does not
+repeat that reason. The worker posts at most 10 of these comments in one tick
+and keeps the record under `_queued`. When `watch-tick` skips the worker (daily
+limit, busy slot), no comment comes until the next tick that runs.
+
 ### What the issue shows
 
 | Label | Colour | Meaning |
