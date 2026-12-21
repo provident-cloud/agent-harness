@@ -32,6 +32,8 @@ FAKEBIN, SEED = TMP / "fakebin", TMP / "seed"
 GENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 GENV.pop("CARGO_TARGET_DIR", None)
 GENV.pop("HARNESS_BUILD_CACHE_DIR", None)
+GENV.pop("HARNESS_GATE_SLOTS", None)
+GENV.pop("HARNESS_GATE_SLOTS_DIR", None)
 GENV.pop("HARNESS_WORKER_DEADLINE", None)
 GENV.pop("AGENT_WORKER_CLAUDE_TIMEOUT", None)
 GENV.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
@@ -574,6 +576,8 @@ try:
               and Path(gates[0]["argv"][0]).resolve() == Path(agents[0]["cwd"]) / "scripts/gate.sh"
               and pushed() and calls("pr", "create") and clean() and cost() == 0.25, p.stderr)
         allowed = agents[0]["argv"][agents[0]["argv"].index("--allowedTools") + 1] if agents else ""
+        check("gate-no-semaphore-without-env", p.returncode == 0 and pushed() and len(gates) == 1
+              and json.loads(COST.read_text())["gate_wait_s"] == 0, p.stderr)
         check("agent-tools", "Bash(scripts/gate.sh:*)" in allowed
               and "Bash(git push" not in allowed and "Bash(gh pr" not in allowed
               and "Bash(git:*)" not in allowed and "Bash(gh:*)" not in allowed, allowed)
@@ -603,6 +607,44 @@ try:
                                sent[0]["description"])
               and sent[0]["cwd"] == agents[0]["cwd"]
               and not any("not posted" in b for b in patches()), str(sent))
+
+    with case("gate-waits-for-slot"):
+        setup("gate-waits-for-slot")
+        with (OUT / "gate-0.lock").open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with worker(gate="scripts/gate.sh", HARNESS_GATE_SLOTS_DIR=str(OUT),
+                        HARNESS_GATE_SLOTS="1") as proc:
+                wait_for(lambda: any("waiting for a gate slot" in text for text in patches()), 45)
+                blocked = not rows("gate")
+                fcntl.flock(held, fcntl.LOCK_UN)
+                _, err = proc.communicate(timeout=45)
+        check("gate-waits-for-slot", proc.returncode == 0 and blocked and len(rows("gate")) == 1
+              and pushed() and cost() == 0.25 and json.loads(COST.read_text())["gate_wait_s"] >= 5
+              and "Bash(scripts/gate.sh:*)" in " ".join(rows("claude")[0]["argv"]), err)
+
+    with case("gate-slot-starved-no-try"):
+        setup("gate-slot-starved-no-try")
+        TRIES.write_text(json.dumps({"1": 1}))
+        with (OUT / "gate-0.lock").open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            p = tick(gate="scripts/gate.sh", AGENT_WORKER_CLAUDE_TIMEOUT="30",
+                     # TAIL + GATE_MIN_WAIT_LEFT + 15 s: about 15 s of waiting.
+                     HARNESS_WORKER_DEADLINE=str(time.time() + 10 * 60 + 15),
+                     HARNESS_GATE_SLOTS_DIR=str(OUT), HARNESS_GATE_SLOTS="1")
+        check("gate-slot-starved-no-try", p.returncode == 0 and tries()["1"] == 1
+              and not rows("gate") and not pushed() and not calls("pr", "create")
+              and cost() == 0.25 and stopped() and never_added("agent:needs-human")
+              and "no gate slot free in time" in patches()[-1] and clean(), p.stderr)
+
+    with case("gate-short-time-runs"):
+        # An agent that used all its time leaves a bit less than GATE_RESERVE:
+        # a free slot must still run the gate, not abort and roll the try back.
+        setup("gate-short-time-runs")
+        p = tick(gate="scripts/gate.sh", AGENT_WORKER_CLAUDE_TIMEOUT="30",
+                 HARNESS_WORKER_DEADLINE=str(time.time() + 15 * 60),
+                 HARNESS_GATE_SLOTS_DIR=str(OUT), HARNESS_GATE_SLOTS="1")
+        check("gate-short-time-runs", p.returncode == 0 and len(rows("gate")) == 1 and pushed()
+              and calls("pr", "create") and tries()["1"] == 1 and clean(), p.stderr)
 
     with case("gate-edit-gate"):
         setup("gate-edit-gate")

@@ -720,6 +720,8 @@ class OrgWatchLimits:
     max_new_repos_per_tick: int = 2
     max_managed_watches: int = 1
     max_concurrent_ticks: int = 1
+    max_concurrent_gates: int = 1
+    admit_load_per_core: float = 0.0
     max_tries_per_issue: int = 3
     daily_usd_per_repo: float = 10.0
     daily_usd_global: float = 40.0
@@ -889,8 +891,16 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
     if lanes > MAX_WORKER_LANES:
         raise _ow_fail("limits.max_parallel_workers_per_repo",
                        f"must be at most {MAX_WORKER_LANES}, not {lanes}")
+    gates = _ow_int(limits, "max_concurrent_gates", d.max_concurrent_gates, 1,
+                    "limits.max_concurrent_gates")
+    if gates > 8:
+        raise _ow_fail("limits.max_concurrent_gates", "must be at most 8")
+    load = limits.get("admit_load_per_core", d.admit_load_per_core)
+    if isinstance(load, bool) or not isinstance(load, (float, int)) or not 0 <= load <= 4:
+        raise _ow_fail("limits.admit_load_per_core", "must be a number from 0 to 4")
     lim = OrgWatchLimits(
         max_parallel_workers_per_repo=lanes,
+        max_concurrent_gates=gates, admit_load_per_core=float(load),
         **{k: _ow_int(limits, k, getattr(d, k), 1, f"limits.{k}")
            for k in ("max_new_repos_per_tick", "max_managed_watches", "max_concurrent_ticks",
                      "max_tries_per_issue", "daily_runs_per_repo")},

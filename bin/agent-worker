@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -274,6 +275,32 @@ def try_lock(path: Path):
     except BlockingIOError:
         fh.close()
         return None
+
+
+GATE_MIN_WAIT_LEFT = 5 * 60  # Stop waiting for a gate slot when less gate time is left.
+
+
+def wait_for_gate(directory: Path, count: int, deadline: float, status):
+    """A locked gate slot, or None when none came free in time.
+
+    Always one try at once: the agent's limit leaves about GATE_RESERVE for the
+    gate, so a test against GATE_RESERVE alone would starve an agent that used
+    all its time. Then wait while at least GATE_MIN_WAIT_LEFT is left.
+    """
+    waiting = False
+    while True:
+        for i in range(count):
+            slot = try_lock(directory / f"gate-{i}.lock")
+            if slot is not None:
+                return slot
+        left = deadline - time.time() - TAIL - GATE_MIN_WAIT_LEFT
+        if left <= 0:
+            return None
+        if not waiting:
+            status.phase("gate", "waiting for a gate slot", done=False)
+            status.edit()
+            waiting = True
+        time.sleep(min(5, left))
 
 
 def worker_lane() -> int:
@@ -788,6 +815,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _on_term)
     tmp = None
     cost = None
+    gate_wait_s = 0.0
     status = None
     outcome = "worker stopped before the agent ran"
     try:
@@ -952,6 +980,11 @@ def main() -> int:
                   "If you cannot fix it, say why in your final message.")
         allowed = ("Read Edit Write Glob Grep Bash(git add:*) Bash(git commit:*) "
                    "Bash(git status:*) Bash(git diff:*) Bash(git log:*) Bash(gh issue view:*)")
+        slot_dir = os.environ.get("HARNESS_GATE_SLOTS_DIR")
+        slot_count = os.environ.get("HARNESS_GATE_SLOTS")
+        semaphore = slot_dir is not None and slot_count is not None
+        # The agent still runs the gate itself to test its fix; those runs are
+        # outside the semaphore. Only the worker's final gate takes a slot.
         if gate:
             prompt += f" Run the gate as exactly `{gate}` from the current directory (never cd, never pipe)."
             allowed += f" Bash({gate}:*)"
@@ -1019,17 +1052,36 @@ def main() -> int:
                 return 0
             # Run the executable directly; no shell, cd prefix or pipeline.
             outcome = "gate failed"
-            gate_timeout = GATE_TIMEOUT if deadline is None else min(
-                GATE_TIMEOUT, deadline - time.time() - TAIL)
-            if gate_timeout <= 0:
-                outcome = "gate timed out"
-                comment(n, "The worker had no time left to run the gate.")
-                return 0
-            status.gate(gate, "running", timeout=gate_timeout)
-            gate_at = time.monotonic()
+            slot = None
+            if semaphore:
+                count = int(slot_count)
+                if not 1 <= count <= 8:
+                    raise ValueError("HARNESS_GATE_SLOTS must be from 1 to 8")
+                wait_start = time.monotonic()
+                wait_deadline = deadline or (time.time() + GATE_TIMEOUT + TAIL)
+                try:
+                    slot = wait_for_gate(Path(slot_dir), count, wait_deadline, status)
+                finally:
+                    gate_wait_s = round(time.monotonic() - wait_start, 3)
+            gate_end = deadline - TAIL if deadline is not None else math.inf
             try:
-                p = run_child(str(wt / gate), cwd=wt, env=gate_env(wt),
-                              timeout=gate_timeout, combine_output=True)
+                with slot or nullcontext():
+                    gate_timeout = min(GATE_TIMEOUT, gate_end - time.time())
+                    if gate_timeout > 0 and (not semaphore or slot is not None):
+                        status.gate(gate, "running", timeout=gate_timeout)
+                        gate_timeout = min(GATE_TIMEOUT, gate_end - time.time())
+                    if semaphore and slot is None:
+                        tries.update(lambda t: t.__setitem__(n, previous_tries))
+                        status.k = previous_tries
+                        outcome = "no gate slot free in time"
+                        return 0
+                    if gate_timeout <= 0:
+                        outcome = "gate timed out"
+                        comment(n, "The worker had no time left to run the gate.")
+                        return 0
+                    gate_at = time.monotonic()
+                    p = run_child(str(wt / gate), cwd=wt, env=gate_env(wt),
+                                  timeout=gate_timeout, combine_output=True)
             except subprocess.TimeoutExpired:
                 outcome = "gate timed out"
                 status.gate(gate, "failed", time.monotonic() - gate_at)
@@ -1087,7 +1139,7 @@ def main() -> int:
         finalizing = True
         try:
             if cost is not None:
-                cost_file.write_text(json.dumps({"cost_usd": cost}))
+                cost_file.write_text(json.dumps({"cost_usd": cost, "gate_wait_s": gate_wait_s}))
         finally:
             try:
                 if status is not None:
