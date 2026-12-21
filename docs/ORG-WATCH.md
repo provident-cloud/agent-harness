@@ -161,8 +161,42 @@ It uses the Issues write permission that it already has.
 
 The standard worker is `bin/agent-worker` in the harness. Each tick picks the
 oldest ready issue from an allowed author. It skips an issue with an open work
-PR, the `agent:needs-human` label, or no tries left. With no issue to work on,
-it exits with cost 0.
+PR, a merged work PR, the `agent:needs-human` label, no tries left, or a
+`Depends on` issue that is not done. With no issue to work on, it exits with
+cost 0.
+
+### Dependencies and auto-close
+
+**Auto-close.** At the start of each tick, the worker looks at the ready issues
+it lists. If the `agent/issue-N` PR of an issue is merged into the base branch,
+the worker closes the issue as completed. It comments `Done: PR #P merged into
+<base>.` and removes `agent:running` and `agent:needs-human`. It keeps
+`agent:complete`. GitHub closes `Fixes #N` only on a merge into the default
+branch, so this is necessary when the base is another branch. The worker closes
+at most 10 issues in one tick. A failed close does not stop the tick. The worker
+never takes an issue whose work PR is merged into any branch, even if the close
+failed.
+
+**Depends on.** The worker reads the `Depends on` lines in the issue body.
+It takes the issue only when each issue on those lines is done:
+
+| `Depends on #D` is... | Done? |
+|---|---|
+| `agent/issue-D` PR merged into the base branch | Yes |
+| #D closed as completed | Yes |
+| #D open, or its PR merged into another branch | No: the issue waits |
+| #D closed as not planned or as a duplicate | No: a person must edit the line |
+| #D missing, or `gh` fails | No (fail closed) |
+
+The line takes `#N` refs, separated by commas, spaces or "and". Markdown and a
+list dash are allowed (`- **Depends on:** #12, #15`). An empty line, `Depends on
+#`, `none` or `-` means no dependencies. Any other text on the line, such as
+`owner/repo#N`, a URL or words, stops the issue (fail closed).
+
+A waiting issue uses no try and gets no label. The worker goes on to the next
+oldest issue. It comments once on the waiting issue with the reason. It
+comments again only when the reason changes. It keeps that record in
+`agent-tries.json` under `_waiting`.
 
 ### What the issue shows
 
@@ -274,12 +308,16 @@ number>` in the repo. `bin/org-watch scaffold` writes that skill to
 - shows every title and body in full, and posts nothing before approval;
 - posts as the user, and only drafts if that login is not in `issue_authors`
   or the repo does not use the standard worker with a gate;
-- removes the label from the source issue first, creates the children without
-  the label, then labels only those with no dependency.
+- removes the label from the source issue first, creates all children without
+  the label, then labels all of them.
 
-The worker does not know about order. Add the label to the next wave by hand:
-add it to a dependent issue only after the PRs it depends on are merged into the
-base branch. `agent:complete` means only that a PR is open.
+You can label a whole plan at once. Put `Depends on #N` in each issue that needs
+the code of another issue. The worker waits until each of those issues is done:
+its `agent/issue-N` PR is merged into the base branch, or a person closed it as
+completed. `agent:complete` means only that a PR is open. After a merge into the
+base branch, the worker closes the issue. See
+[Dependencies and auto-close](#dependencies-and-auto-close) for the rules and
+the fail-closed cases.
 
 The skill file is in the trust surface (`.claude/*`). Adding it to a trusted
 repo revokes trust at the next tick after the merge. Run `trust` again then.

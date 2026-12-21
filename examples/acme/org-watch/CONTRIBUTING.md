@@ -12,8 +12,7 @@ the daily limits) are in `.agent/autonomy.yaml`.
 ### Write one goal per issue
 
 The worker reads only the issue's title and body. It can edit files, commit and
-run the gate. It cannot use other tools or models, open more than one PR, or
-wait for another PR to merge. One run (agent and gate together) has a time
+run the gate. It cannot use other tools or models, or open more than one PR. One run (agent and gate together) has a time
 limit, so keep an issue to about 30 minutes of work.
 
 - **Small ask:** open a new issue and choose **Agent task**. Fill in every
@@ -44,9 +43,11 @@ post it.
 | `agent:needs-human` | the worker, or a person | Stopped. A person must act. |
 
 - The worker takes the **oldest** labeled issue first.
-- **One wave at a time.** If an issue says `Depends on #N`, add the ready label
-  only after the PR for #N is **merged into the base branch**. `agent:complete`
-  means only that a PR is open, not that it is merged.
+- **Depends on.** If an issue needs the code of #N, write `Depends on #N`.
+  You can label it now. The worker waits until the PR for #N is **merged into
+  the base branch**, or #N is closed as completed. Use only `#N` refs on that
+  line: other text stops the issue.
+- After a worker PR merges into the base branch, the worker closes its issue.
 - **Hold an issue:** add `agent:needs-human`. **Release it:** remove that label.
   After the last try, removing it gives one more try.
 

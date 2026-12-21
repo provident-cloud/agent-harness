@@ -22,5 +22,5 @@ labels: []
 <!-- Say what belongs in another issue. Omit orders about tools, models, PR count or when to stop. -->
 
 Depends on #
-<!-- Add the prerequisite issue number, or remove this line if there is none. -->
-<!-- Add the ready label only after all prerequisite PRs have merged into the base branch. -->
+<!-- Add the prerequisite issue numbers (#12, #15), or leave this line empty. -->
+<!-- The worker waits until each one is merged into the base branch or closed as completed. -->

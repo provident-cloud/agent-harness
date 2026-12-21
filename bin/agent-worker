@@ -10,6 +10,8 @@ HARNESS_WORKER_DEADLINE (Unix epoch seconds).
 Tries stay in git's common directory; the user's checkout stays untouched.
 AGENT_WORKER_CLAUDE_TIMEOUT overrides the Claude limit in seconds (tests only).
 Gate timeouts stop the process group, comment on the issue and exit 0.
+Each tick first closes listed issues whose `agent/issue-N` PR merged into the
+base. An issue waits until every `Depends on #N` issue is done.
 """
 import fcntl
 import json
@@ -221,6 +223,133 @@ def repair_stale(tries: dict, tries_file: Path, maximum: int) -> None:
                     f"(killed, crashed or timed out). {k} of {maximum} tries used.")
     except Exception:
         status_failed()
+
+
+# A `Depends on` line: optional list dash and markdown emphasis, then the refs.
+DEPENDS_LINE = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*\s*depends\s+on\b\s*[*_:]*\s*(.*)$", re.I)
+NO_DEPS = {"", "#", "none", "-"}
+CLOSE_CAP = 10  # Most issues closed in one tick.
+
+
+def parse_depends(body: str | None) -> list[int] | None:
+    """Return the `#N` refs on `Depends on` lines, or None if a line has anything else."""
+    deps: set[int] = set()
+    for line in re.sub(r"<!--.*?-->", "", body or "", flags=re.S).splitlines():
+        m = DEPENDS_LINE.match(line)
+        if m is None:
+            continue
+        rest = m[1].strip().strip("*_").strip().rstrip(".").strip()
+        if rest.lower() in NO_DEPS:
+            continue
+        for token in re.split(r"[,\s]+", rest):
+            if token in ("", "#") or token.lower() in ("and", "&"):
+                continue
+            ref = re.fullmatch(r"#(\d+)", token)
+            if ref is None:
+                return None  # Another repo, a URL or free text: fail closed.
+            deps.add(int(ref[1]))
+    return sorted(deps)
+
+
+def merged_prs(head: str, base: str | None, cache: dict) -> list | None:
+    """Merged same-repo PRs from `head` (into `base`, if given). None if gh failed."""
+    key = (head, base)
+    if key not in cache:
+        args = ["pr", "list", "--state", "merged", "--head", head]
+        if base is not None:
+            args += ["--base", base]
+        try:
+            cache[key] = [pr for pr in gh(*args, "--limit", "10", "--json",
+                                          "number,isCrossRepository")
+                          if not pr.get("isCrossRepository")]
+        except Exception:
+            print(f"agent-worker: could not list merged PRs for {head}", file=sys.stderr)
+            cache[key] = None
+    return cache[key]
+
+
+def dep_state(d: int, base: str, merged: dict, states: dict) -> str:
+    """'done', 'open' or 'closed' (closed, but not as completed). Errors count as open."""
+    if d not in states:
+        if merged_prs(f"agent/issue-{d}", base, merged):
+            states[d] = "done"
+        else:
+            try:
+                info = gh("issue", "view", str(d), "--json", "state,stateReason")
+                closed = str(info.get("state", "")).upper() == "CLOSED"
+                completed = str(info.get("stateReason") or "").upper() == "COMPLETED"
+                states[d] = ("done" if completed else "closed") if closed else "open"
+            except Exception:
+                print(f"agent-worker: could not read issue #{d}; it counts as not done",
+                      file=sys.stderr)
+                states[d] = "open"
+    return states[d]
+
+
+def announce_wait(n: str, unmet: list | None, base: str, tries: dict, tries_file: Path) -> None:
+    """Comment once per set of unmet dependencies; say it again only when the set changes."""
+    if unmet is None:
+        key = ["invalid"]
+        parts = ["the `Depends on` line names something that is not an issue in this repo. "
+                 "Use only `#N` refs, separated by commas"]
+    else:
+        key = [f"#{d} {state}" for d, state in unmet]
+        waiting_on = [f"#{d}" for d, state in unmet if state == "open"]
+        closed = [f"#{d}" for d, state in unmet if state == "closed"]
+        parts = []
+        if len(waiting_on) == 1:
+            d = waiting_on[0][1:]
+            parts.append(f"{waiting_on[0]} is not done yet (needs its `agent/issue-{d}` PR "
+                         f"merged into `{base}`, or the issue closed as completed)")
+        elif waiting_on:
+            parts.append(f"{', '.join(waiting_on)} are not done yet (each needs its "
+                         f"`agent/issue-N` PR merged into `{base}`, or the issue closed "
+                         "as completed)")
+        if closed:
+            parts.append(f"{', '.join(closed)} {'was' if len(closed) == 1 else 'were'} "
+                         "closed, but not as completed")
+    print(f"issue #{n}: waiting: {', '.join(key)}")
+    waiting = tries.setdefault("_waiting", {})
+    if waiting.get(n) == key:
+        return
+    if comment(n, f"**Agent worker** — waiting: {'; '.join(parts)}.") is not None:
+        waiting[n] = key
+        tries_file.write_text(json.dumps(tries))
+
+
+def close_merged(issues: list, base: str, merged: dict) -> set[str]:
+    """Close listed issues whose worker PR merged into base. Never fails the tick."""
+    try:
+        prs = gh("pr", "list", "--state", "merged", "--base", base, "--limit", "100",
+                 "--json", "number,headRefName,baseRefName,isCrossRepository")
+    except Exception:
+        print("agent-worker: could not list merged PRs; no issue closed", file=sys.stderr)
+        return set()
+    done: dict[str, int] = {}
+    for pr in prs:
+        m = re.fullmatch(r"agent/issue-(\d+)", str(pr.get("headRefName", "")))
+        if m and not pr.get("isCrossRepository") and pr.get("baseRefName", base) == base:
+            done.setdefault(m[1], pr["number"])
+            merged.setdefault((m[0], base), []).append(pr)  # Positives only: the list is capped.
+    closed, attempts = set(), 0
+    for issue in sorted(issues, key=lambda i: i["createdAt"]):
+        n = str(issue["number"])
+        if n not in done:
+            continue
+        if attempts >= CLOSE_CAP:
+            break
+        attempts += 1
+        if _status_gh("issue", "close", n, "--reason", "completed") is None:
+            print(f"agent-worker: could not close issue #{n}", file=sys.stderr)
+            continue
+        closed.add(n)
+        print(f"issue #{n}: closed as completed; PR #{done[n]} merged into {base}")
+        comment(n, f"Done: PR #{done[n]} merged into `{base}`.")
+        names = {label["name"] for label in issue.get("labels", [])}
+        stale = tuple(name for name in (RUNNING, NEEDS_HUMAN) if name in names)
+        if stale and ensure_labels():
+            labels(n, remove=stale)
+    return closed
 
 
 class Status:
@@ -506,7 +635,17 @@ def main() -> int:
         issues = []
         for author in policy["issue_authors"]:
             issues += gh("issue", "list", "--state", "open", "--label", policy["label"],
-                         "--author", author, "--limit", "1000", "--json", "number,title,createdAt,labels")
+                         "--author", author, "--limit", "1000",
+                         "--json", "number,title,createdAt,labels,body")
+        merged: dict = {}  # (head, base or None) -> merged PRs, for this tick only
+        closed = close_merged(issues, base, merged)
+        issues = [i for i in issues if str(i["number"]) not in closed]
+        waiting = tries.get("_waiting", {})
+        listed = {str(i["number"]) for i in issues}
+        if any(n not in listed for n in waiting):
+            tries["_waiting"] = {n: v for n, v in waiting.items() if n in listed}
+            tries_file.write_text(json.dumps(tries))
+        dep_states: dict[int, str] = {}
         busy = {pr["headRefName"] for pr in gh("pr", "list", "--state", "open",
                                              "--limit", "1000", "--json", "body,headRefName")}
         # A pushed branch with no PR: an earlier run pushed, then PR creation failed.
@@ -533,6 +672,18 @@ def main() -> int:
                 pick, recover = issue, True
                 break
             if tries.get(n, 0) < maximum:
+                # A merged PR (into any base) means the work is done. Its branch is
+                # often deleted, so the pushed-branch check above cannot see it.
+                if merged.get((branch, base)) or merged_prs(branch, None, merged) != []:
+                    print(f"issue #{n}: skipped; its {branch} PR is merged (or gh failed)")
+                    continue
+                deps = parse_depends(issue.get("body"))
+                unmet = None if deps is None else [
+                    (d, state) for d in deps
+                    if (state := dep_state(d, base, merged, dep_states)) != "done"]
+                if unmet != []:
+                    announce_wait(n, unmet, base, tries, tries_file)
+                    continue
                 pick = issue
                 break
         if pick is None:
@@ -542,6 +693,8 @@ def main() -> int:
 
         n = str(pick["number"])
         branch = f"agent/issue-{n}"
+        if tries.get("_waiting", {}).pop(n, None) is not None:
+            tries_file.write_text(json.dumps(tries))
         if recover:
             status = Status(n, tries, tries_file, maximum)
             status.recover = True
