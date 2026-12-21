@@ -82,12 +82,13 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         FAILS.append(name)
 
 
-def config(enabled: bool = True, slots: int = 1) -> None:
+def config(enabled: bool = True, slots: int = 1, lanes: int = 1) -> None:
     (ROOT / "config" / "harness.yaml").write_text(
         f"version: 1\ntier: 32gb\nworkspace_root: {WS}\norg_watch:\n"
         f"  enabled: {str(enabled).lower()}\n  owners: [acme]\n  approvers: [alice]\n"
         f"  quarantine_dir: '{TMP / 'q'}'\n  limits:\n    max_concurrent_ticks: {slots}\n"
-        "    daily_usd_per_repo: 10\n    daily_usd_global: 20\n    daily_runs_per_repo: 12\n")
+        "    daily_usd_per_repo: 10\n    daily_usd_global: 20\n    daily_runs_per_repo: 12\n"
+        f"    max_parallel_workers_per_repo: {lanes}\n")
 
 
 def state(**over) -> None:
@@ -340,6 +341,7 @@ import json, os, sys
 from pathlib import Path
 Path(os.environ["OUT"], "standard.json").write_text(json.dumps({
     "cwd": os.getcwd(), "argv": sys.argv, "base": os.environ["HARNESS_BASE_BRANCH"],
+    "lane": os.environ.get("HARNESS_WORKER_LANE"),
     "policy": json.loads(os.environ["HARNESS_POLICY"])}))
 Path(os.environ["HARNESS_COST_FILE"]).write_text('{"cost_usd": 0.25}')
 ''')
@@ -352,6 +354,30 @@ Path(os.environ["HARNESS_COST_FILE"]).write_text('{"cost_usd": 0.25}')
           and result.get("policy") == standard_policy and rows()[-1].get("worker") == "standard"
           and rows()[-1].get("cost_usd") == 0.25, f"{result} {err[-300:]}")
     check("standard-base-defaults-to-trusted", result.get("base") == "main", str(result))
+    check("lane-zero-by-default", result.get("lane") == "0" and "lane" not in rows()[-1],
+          f"{result} {rows()[-1:]}")
+    standard()
+    code, err = tick(HARNESS_WORKER_LANE="1")
+    check("lanes-cap-defers", code == 75 and not (OUT / "standard.json").exists()
+          and rows()[-1].get("outcome") == "deferred" and rows()[-1].get("lane") == 1
+          and "lane 1 is off" in rows()[-1].get("reason", ""), f"{rows()[-1:]} {err[-300:]}")
+    config(lanes=2)
+    standard()
+    code, err = tick(HARNESS_WORKER_LANE="1")
+    result = json.loads((OUT / "standard.json").read_text()) if (OUT / "standard.json").exists() else {}
+    check("lane-runs-under-cap", code == 0 and result.get("lane") == "1"
+          and rows()[-1].get("outcome") == "ran" and rows()[-1].get("lane") == 1,
+          f"{result} {rows()[-1:]} {err[-300:]}")
+    state(key1={"ok": True, "policy": {**standard_policy, "max_parallel_workers": 1}})
+    reset()
+    code, err = tick(HARNESS_WORKER_LANE="1")
+    check("repo-lowers-lanes", code == 75 and not (OUT / "standard.json").exists()
+          and "1 worker lane(s)" in rows()[-1].get("reason", ""), f"{rows()[-1:]} {err[-300:]}")
+    standard()
+    code, err = tick(HARNESS_WORKER_LANE="4")
+    check("lane-invalid-refused", code == 1 and not (OUT / "standard.json").exists()
+          and "HARNESS_WORKER_LANE must be 0 to 3" in rows()[-1].get("reason", ""), err[-300:])
+    config()
     poll.unlink()
     standard({"kind": "standard", "base_branch": "release", "gate": "scripts/gate.sh"})
     code, err = tick()

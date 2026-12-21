@@ -49,7 +49,10 @@ The run itself:
     HARNESS_COST_FILE: the script MUST write {"cost_usd": N} there every run,
     0 included. No file means the cost is unknown, and unknown is spent;
   * HARNESS_WORKER_DEADLINE: Unix epoch seconds when the group gets TERM.
-    KILL follows if the group does not stop.
+    KILL follows if the group does not stop;
+  * HARNESS_WORKER_LANE: this job's lane (0-3), from the launchd job. Lane N
+    runs only while N < the repo's worker lanes (h.worker_lanes); a lane above
+    that is deferred. Each lane is its own tick, journal row (`lane`) and slot.
 
 UNPROTECTED BRANCHES. A repo trusted under allow_unprotected_branches has no
 branch rule to stop a direct push. So the default branch head is fetched
@@ -84,6 +87,7 @@ import github_app as ga  # noqa: E402
 import harness_lib as h  # noqa: E402
 
 EXIT_DEFERRED = 75
+LANE = 0  # HARNESS_WORKER_LANE; set in main(), added to every journal row when > 0.
 SECRET_ENV = re.compile(r"(TOKEN|API_KEY|SECRET|PASSWORD|CREDENTIAL)", re.I)
 KEEP_ENV = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "TERM",
             "DEVLOOP_REPO", "HARNESS_ROOT", "CODEX_HOME", "XDG_CONFIG_HOME", "NO_COLOR"}
@@ -347,6 +351,8 @@ def runs_path() -> Path:
 def record(**row: Any) -> None:
     """One row in runs.jsonl (raises: the budget depends on it) and the usage journal."""
     row.setdefault("ts", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    if LANE:
+        row.setdefault("lane", LANE)
     path = runs_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as fh:
@@ -562,6 +568,12 @@ def main(argv: list[str]) -> int:
         return 2
     repo = Path(argv[0]).expanduser().resolve()
     name = repo.name
+    global LANE
+    lane = os.environ.get("HARNESS_WORKER_LANE", "0")
+    if lane not in [str(i) for i in range(h.MAX_WORKER_LANES)]:
+        return skip(name, f"HARNESS_WORKER_LANE must be 0 to {h.MAX_WORKER_LANES - 1}, "
+                          f"not {lane!r}", 1)
+    LANE = int(lane)
     try:
         settings = h.org_watch_settings()
     except h.HarnessError as exc:
@@ -597,6 +609,12 @@ def main(argv: list[str]) -> int:
     base = worker["base_branch"] or str(rec.get("branch") or "")
     if standard and not base:
         return skip(name, "standard worker, but no base branch: the trusted branch is unknown", 1)
+    if LANE and not standard:
+        return skip(name, "extra lanes run only the standard worker", 1)
+    lanes = h.worker_lanes(settings, policy)
+    if LANE >= lanes:
+        return skip(name, f"lane {LANE} is off: the repo has {lanes} worker lane(s) "
+                          "(limits.max_parallel_workers_per_repo)", EXIT_DEFERRED)
 
     # 3. budget
     problem = budget_problem(name, policy, settings)
@@ -667,14 +685,15 @@ def main(argv: list[str]) -> int:
             started = time.monotonic()
             env["HARNESS_WORKER_DEADLINE"] = str(time.time() + timeout)
             env["HARNESS_BASE_BRANCH"] = base
+            env["HARNESS_WORKER_LANE"] = str(LANE)
             proc = subprocess.Popen([str(target)], cwd=str(repo),
                                     env=env,
                                     start_new_session=True)
             # So `bin/org-watch off` can find and kill this run's process group: it
             # is a session of its own, so unloading the launchd job does not end it.
-            running = org_dir() / "running" / f"{name}.json"
+            running = org_dir() / "running" / (f"{name}+lane{LANE}.json" if LANE else f"{name}.json")
             running.parent.mkdir(parents=True, exist_ok=True)
-            running.write_text(json.dumps({"pid": proc.pid, "repo": name,
+            running.write_text(json.dumps({"pid": proc.pid, "repo": name, "lane": LANE,
                                            "lstart": process_start(proc.pid)}))
             timed_out = False
             try:

@@ -82,6 +82,10 @@ refused("limits-typo", {**ON, "limits": {"daily_usd": 5}}, "org_watch.limits has
 refused("limits-negative", {**ON, "limits": {"daily_usd_global": -1}}, "org_watch.limits.daily_usd_global")
 refused("limits-zero-slots", {**ON, "limits": {"max_concurrent_ticks": 0}},
         "org_watch.limits.max_concurrent_ticks must be an integer >= 1")
+refused("limits-lanes-too-many", {**ON, "limits": {"max_parallel_workers_per_repo": 5}},
+        "org_watch.limits.max_parallel_workers_per_repo must be at most 4")
+refused("limits-lanes-zero", {**ON, "limits": {"max_parallel_workers_per_repo": 0}},
+        "org_watch.limits.max_parallel_workers_per_repo must be an integer >= 1")
 refused("not-a-mapping", ["acme"], "`org_watch:` must be a mapping")
 refused("enablement-escapes", {**ON, "enablement_file": "../x"}, "org_watch.enablement_file")
 
@@ -93,6 +97,25 @@ full = h.parse_org_watch({
 check("full-parses", full.enabled and full.interval == 600 and full.worker_script == "ops/poll"
       and full.worker_interval == 3600 and full.limits.max_concurrent_ticks == 2
       and full.limits.daily_usd_per_repo == 2.5 and full.limits.max_managed_watches == 1)
+one = h.parse_org_watch(ON)
+two = h.parse_org_watch({**ON, "limits": {"max_parallel_workers_per_repo": 2}})
+check("parallel-default-1", one.limits.max_parallel_workers_per_repo == 1
+      and h.worker_lanes(one, {}) == 1)
+check("worker-lanes", h.worker_lanes(two, {}) == 2 and h.worker_lanes(two, {"max_parallel_workers": 1}) == 1
+      and h.worker_lanes(two, {"max_parallel_workers": 0}) == 1
+      and h.worker_lanes(two, {"max_parallel_workers": 9}) == 2
+      and h.worker_lanes(two, {"max_parallel_workers": True}) == 1)
+ENABLE = {"version": 1, "enabled": True, "issue_authors": ["alice"], "label": "agent-ready"}
+try:
+    h.parse_enablement({**ENABLE, "limits": {"max_parallel_workers": 2}}, one)
+    raised = ""
+except h.HarnessError as exc:
+    raised = str(exc)
+check("policy-cannot-raise-parallel", "above the harness cap of 1" in raised, raised)
+check("policy-parallel-absent-not-stored",
+      "max_parallel_workers" not in h.parse_enablement(ENABLE, two).to_dict())
+check("policy-parallel-stored", h.parse_enablement({**ENABLE, "limits": {"max_parallel_workers": 1}},
+                                                   two).to_dict()["max_parallel_workers"] == 1)
 check("approver-case-insensitive", full.is_approver("alice") and full.is_approver("BOB-2")
       and not full.is_approver("mallory"))
 check("safety-not-configurable", not any(k in h.OrgWatchSettings.__dataclass_fields__

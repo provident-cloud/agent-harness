@@ -1242,7 +1242,10 @@ def cmd_status(args: argparse.Namespace) -> int:
     runs = today_runs()
     if "?" in runs:
         h.warn("  runs.jsonl has unreadable lines: every budget counts as spent")
-    alive = {rec.get("repo"): rec for _f, rec, ok in running_workers() if ok}
+    alive: dict[str, list[dict[str, Any]]] = {}
+    for _f, rec, ok in running_workers():
+        if ok:
+            alive.setdefault(str(rec.get("repo")), []).append(rec)
     watches = {f.stem.removeprefix(WATCH_PREFIX) for f in managed_plists()}
     rows = []
     for rec in sorted(state["repos"].values(), key=lambda r: r.get("full_name", "")):
@@ -1256,8 +1259,13 @@ def cmd_status(args: argparse.Namespace) -> int:
             flags.append("key1")
         if name in watches:
             flags.append("watch " + ("loaded" if loaded(WATCH_PREFIX + name) else "not loaded"))
-        if name in alive:
-            flags.append(f"RUNNING pid {alive[name]['pid']}")
+        lanes = sorted(split_lane(w)[1] for w in watches if split_lane(w)[0] == name
+                       and split_lane(w)[1])
+        if lanes:
+            flags.append("lanes " + ",".join(["0", *map(str, lanes)]))
+        for run in sorted(alive.get(name, []), key=lambda r: int(r.get("lane") or 0)):
+            flags.append(f"RUNNING pid {run['pid']}"
+                         + (f" (lane {run['lane']})" if run.get("lane") else ""))
         t = runs.get(name)
         spend = (f"{t['runs']} run(s) ${t['usd']:.2f}" + (" +unknown" if t.get("unknown") else "")
                  if t else "")
@@ -1348,10 +1356,19 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     return 0
 
 
+def split_lane(watch: str) -> tuple[str, int]:
+    """'app+lane2' -> ('app', 2); 'app' -> ('app', 0)."""
+    base, sep, lane = watch.rpartition("+lane")
+    return (base, int(lane)) if sep and lane.isdigit() else (watch, 0)
+
+
 def reconcile_watches(settings: h.OrgWatchSettings, state: dict[str, Any],
                       dry_run: bool) -> dict[str, str]:
-    """Each trusted repo has a managed watch, up to the cap; no other repo has one."""
-    have = {f.stem.removeprefix(WATCH_PREFIX): f for f in managed_plists()}
+    """Each trusted repo has a managed watch, up to the cap; no other repo has one.
+    A standard-worker repo also has one extra lane job per worker lane above 1."""
+    every = {f.stem.removeprefix(WATCH_PREFIX): f for f in managed_plists()}
+    have = {n: f for n, f in every.items() if not split_lane(n)[1]}
+    lanes_have = {n for n in every if split_lane(n)[1]}
     want = {r["name"]: r for r in state["repos"].values()
             if r.get("state") == "trusted" and not r.get("suspended")}
     out: dict[str, str] = {}
@@ -1402,6 +1419,59 @@ def reconcile_watches(settings: h.OrgWatchSettings, state: dict[str, Any],
         (h.ok if ok else h.warn)(f"{name}: {'watch installed' if ok else 'watch install failed'}"
                                  + ("" if ok else f" -- {(p.stderr or '').strip()[-300:]}"))
         h.log_usage(tool="org-watch", event="watch", repo=name, ok=ok,
+                    detail=(p.stderr or "")[-300:])
+    out.update(reconcile_lanes(settings, want, set(have) | {n for n, v in out.items()
+                                                           if v == "installed"},
+                               lanes_have, dry_run))
+    return out
+
+
+def reconcile_lanes(settings: h.OrgWatchSettings, want: dict[str, dict[str, Any]],
+                    watched: set[str], lanes_have: set[str], dry_run: bool) -> dict[str, str]:
+    """Lane N (1-3) of a repo exists while the repo has a watch, runs the standard
+    worker, and N < h.worker_lanes. Every other lane job is removed. Lanes do not
+    count against max_managed_watches: max_concurrent_ticks bounds the runs."""
+    out: dict[str, str] = {}
+    issue_watch = str(h.harness_root() / "bin" / "issue-watch")
+    wanted: dict[str, tuple[dict[str, Any], int]] = {}
+    for name in watched:
+        rec = want.get(name)
+        if rec is None:
+            continue
+        policy = (rec.get("key1") or {}).get("policy") or {}
+        try:
+            if h.worker_of(policy)["kind"] != "standard":
+                continue
+        except h.HarnessError:
+            continue
+        for lane in range(1, h.worker_lanes(settings, policy)):
+            wanted[f"{name}+lane{lane}"] = (rec, lane)
+    for watch in sorted(lanes_have - set(wanted)):
+        out[watch] = "would-remove" if dry_run else "removed"
+        if dry_run:
+            continue
+        p = subprocess.run([issue_watch, "uninstall", "--name", watch],
+                           capture_output=True, text=True, timeout=120)
+        ok = p.returncode == 0
+        (h.ok if ok else h.warn)(f"{watch}: {'removed' if ok else 'could not remove'} "
+                                 "the lane (above the repo's worker lanes, or no watch)")
+        h.log_usage(tool="org-watch", event="unwatch", repo=split_lane(watch)[0],
+                    lane=split_lane(watch)[1], ok=ok, detail=(p.stderr or "")[-300:])
+    for watch, (rec, lane) in sorted(wanted.items()):
+        if watch in lanes_have:
+            continue
+        if dry_run:
+            out[watch] = "would-install"
+            continue
+        p = subprocess.run([issue_watch, "install", "--repo", rec["path"], "--managed-by",
+                            "org-watch", "--script", "@standard", "--lane", str(lane),
+                            "--interval", str(settings.worker_interval), "--name", rec["name"]],
+                           capture_output=True, text=True, timeout=300)
+        ok = p.returncode == 0
+        out[watch] = "installed" if ok else "install-failed"
+        (h.ok if ok else h.warn)(f"{watch}: {'lane installed' if ok else 'lane install failed'}"
+                                 + ("" if ok else f" -- {(p.stderr or '').strip()[-300:]}"))
+        h.log_usage(tool="org-watch", event="watch", repo=rec["name"], lane=lane, ok=ok,
                     detail=(p.stderr or "")[-300:])
     return out
 

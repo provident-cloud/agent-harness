@@ -61,12 +61,14 @@
     <string>en_US.UTF-8</string>
     <key>DEVLOOP_REPO</key>
     <string>__REPO_ROOT__</string>
+    <!-- Empty, or HARNESS_WORKER_LANE for an extra lane (install - -lane N). -->
+    __EXTRA_ENV__
   </dict>
 
   <key>StandardOutPath</key>
-  <string>__REPO_ROOT__/.claude/dev-loop/log/launchd.log</string>
+  <string>__REPO_ROOT__/.claude/dev-loop/log/__LOG_FILE__</string>
   <key>StandardErrorPath</key>
-  <string>__REPO_ROOT__/.claude/dev-loop/log/launchd.log</string>
+  <string>__REPO_ROOT__/.claude/dev-loop/log/__LOG_FILE__</string>
 
   <!-- Periodic, not a daemon. A fixed period is what "check every so often"
        means; StartCalendarInterval would buy wall-clock pinning that nothing
