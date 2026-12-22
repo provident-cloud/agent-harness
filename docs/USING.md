@@ -304,6 +304,22 @@ always headless:
 that its parent holds, and arrives only when it exits. There is no terminal UI to
 attach to. But each CLI writes a transcript as it goes, and you can read that:
 
+**The live screen** is `bin/agents`: repos, then the agents in each repo, then one
+agent's log. It shows all sessions, also the interactive ones.
+
+```sh
+bin/agents            # full screen: enter opens, esc goes back, / filters, ? shows keys
+bin/agents --once     # one plain table
+bin/agents --json     # the same, for a script
+```
+
+`busy`, `idle` and `waiting` are what Claude says about its session. `active` and
+`quiet` are a guess from the last write (2 minutes); a long build is also `quiet`.
+`no agent` is a worker run with no agent process now: setup, or the final gate.
+It is read-only, and it takes no lock, so it can stay open.
+
+**Or as text**, one command at a time:
+
 ```sh
 bin/local watch-sessions          # what runs now: who started it, task, cwd, transcript, last 5 steps
 bin/local watch-sessions -f       # stream every session's steps live; picks up new ones; Ctrl-C stops

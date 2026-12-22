@@ -9,6 +9,9 @@ and `lsof` on PATH, and a temporary home with Claude and Codex transcripts.
              own session file names, not the older id in argv. A session file
              that is corrupt, or is from an earlier process, is ignored.
 3. hostile   escape sequences in a transcript do not reach the terminal.
+4. snapshot  lib/agent_sessions.Collector, which bin/agents draws: worker runs
+             and lanes, stale run markers, the real repo of a linked worktree,
+             a half-written or replaced transcript. It never takes a file lock.
 
 Target tree: $HARNESS_EVAL_TARGET (bin/eval sets it), else the cwd.
 Exit 0 pass, 1 fail.
@@ -257,6 +260,114 @@ def check_hostile(tmp: Path) -> None:
     expect("ared b c d evil" in out and "[red]e f" in out, "hostile: the readable text stays", out)
 
 
+def git(*args: str, cwd: Path) -> None:
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                    "-c", "commit.gpgsign=false", *args], cwd=cwd, check=True, capture_output=True)
+
+
+def marker(m: Machine, name: str, pid: int, repo: str, lane: int, ago: int) -> Path:
+    d = m.tmp / "root/var/org-watch/running"
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / name
+    f.write_text(json.dumps({"pid": pid, "repo": repo, "lane": lane,
+                             "lstart": datetime.fromtimestamp(m.now - ago).strftime(FMT)}))
+    return f
+
+
+def check_snapshot(tmp: Path) -> None:
+    sys.path.insert(0, str(TARGET / "lib"))
+    import fcntl
+
+    import agent_sessions as s
+
+    def no_lock(*_: object) -> None:
+        raise AssertionError("the snapshot took a lock")
+
+    fcntl.flock = fcntl.lockf = no_lock
+    m = ordinary(tmp)
+    os.environ.update(HOME=m.env()["HOME"], PATH=m.env()["PATH"])
+    for key in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+        os.environ.pop(key, None)
+
+    # Two lanes of one repo: lane 1 has an agent in a linked worktree, lane 0 has none now.
+    main_tree, tree = m.tmp / "widget", m.tmp / "agent-worker-x/wt"
+    main_tree.mkdir()
+    git("init", "-q", cwd=main_tree)
+    git("commit", "-q", "--allow-empty", "-m", "x", cwd=main_tree)
+    git("worktree", "add", "-q", "--detach", str(tree), cwd=main_tree)
+    m.proc(99000020, TICK, 600, "python bin/agent-worker")
+    m.proc(99000021, 99000020, 590, "claude -p Fix issue 7", tree)
+    m.proc(99000030, TICK, 300, "python bin/agent-worker")
+    m.proc(99000040, 1, 200, "claude -p by hand", tree)
+    # The desktop app: a path with spaces, known only from Claude's session file.
+    m.proc(99000050, 1, 100, "/Lib/App Support/claude.app/claude --args-from-env", m.tmp / "desk")
+    m.session_file(99000050, NEW, status="waiting")
+    # Codex's launcher and the binary it starts are one agent.
+    m.proc(99000060, 1, 80, "node /opt/codex exec --json -", m.tmp / "pair")
+    m.proc(99000061, 99000060, 80, "/opt/vendor/codex exec --json -", m.tmp / "pair")
+    marker(m, "widget+lane1.json", 99000020, "widget", 1, 600)
+    marker(m, "widget.json", 99000030, "widget", 0, 300)
+    stale = marker(m, "gone.json", 99000099, "gone", 0, 50)
+    reused = marker(m, "reused.json", 99000010, "reused", 0, 50)
+
+    c = s.Collector(m.tmp / "root")
+    by = {a.pid: a for a in c.snapshot()}
+    expect((by[99000021].repo, by[99000021].started_by) == ("widget", "watch lane 1"),
+           "snapshot: an agent belongs to its worker run", by[99000021])
+    expect(99000020 not in by, "snapshot: a run with an agent has one row")
+    expect((by[99000030].kind, by[99000030].state, by[99000030].started_by) ==
+           ("-", s.NO_AGENT, "watch lane 0"), "snapshot: a run with no agent keeps a row", by[99000030])
+    expect(by[99000040].repo == "widget", "snapshot: a linked worktree shows its real repo", by[99000040])
+    expect(by[TYPED].repo == "rocket", "snapshot: outside git, the folder name", by[TYPED])
+    expect(99000099 not in by and TICK not in by and stale.exists() and reused.exists(),
+           "snapshot: a stale marker is ignored and not removed")
+    expect(99000050 in by and by[99000050].state == "waiting" and not by[99000050].headless,
+           "snapshot: a session that only the session file shows", by.get(99000050))
+    expect(99000060 in by and 99000061 not in by, "snapshot: codex and its child are one agent")
+    expect((by[WATCHED].step, by[WATCHED].task, by[WATCHED].state) ==
+           ("» The timeout is not reset.", "Fix the anvil", "active"), "snapshot: step, task and state",
+           by[WATCHED])
+
+    log = by[WATCHED].transcript
+    os.utime(log, (m.now - 900, m.now - 900))
+
+    def step(pid: int = WATCHED) -> tuple[str, str]:
+        a = next(a for a in c.snapshot() if a.pid == pid)
+        return a.step, a.state
+
+    expect(step()[1] == "quiet", "snapshot: an old last write is quiet")
+    row = json.dumps(ran("make lint"))
+    with log.open("a") as fh:
+        fh.write(row[:20])
+    expect(step()[0] == "» The timeout is not reset.", "snapshot: half a line waits")
+    with log.open("a") as fh:
+        fh.write(row[20:] + "\n[1]\n" + json.dumps({"type": "assistant", "message": "odd"}) + "\n")
+    expect(step()[0] == "⚙ Bash: make lint", "snapshot: the whole line is read, odd rows are skipped", step())
+    log.write_text(json.dumps(said("Short")) + "\n")
+    expect(step()[0] == "» Short", "snapshot: a transcript that got shorter is read again", step())
+    big = {"type": "user", "message": {"content": "<x>" + "y" * 300_000}}
+    log.write_text(json.dumps(said("Before the big row")) + "\n" + json.dumps(big) + "\n")
+    expect(s.Collector(m.tmp / "root").snapshot() and
+           s.Tail(log, "claude").poll() == ["» Before the big row"], "snapshot: looks past one very large row")
+
+    m.session_file(TYPED, NEW)
+    m.claude_log(m.tmp / "rocket", NEW, [said("After clear")])
+    expect(step(TYPED)[0] == "» After clear", "snapshot: moves to the new transcript after /clear")
+
+    (m.tmp / "root/var/org-watch/running/widget.json").write_text("{")
+    expect(any(a.pid == 99000030 for a in c.snapshot()), "snapshot: a half-written marker keeps the run")
+    del m.procs[WATCHED]
+    m.flush()
+    expect(all(a.pid != WATCHED for a in c.snapshot()), "snapshot: an exited agent leaves the list")
+    m.procs.clear()
+    m.flush()
+    try:
+        c.snapshot()
+        expect(False, "snapshot: an empty ps is an error, not an empty list")
+    except RuntimeError:
+        expect(True, "snapshot: an empty ps is an error, not an empty list")
+
+
 def main() -> int:
     for check in CHECKS:
         with tempfile.TemporaryDirectory(prefix="agent-sessions-") as tmp:
@@ -265,7 +376,7 @@ def main() -> int:
     return 1 if failures else 0
 
 
-CHECKS = [check_golden, check_clear, check_follow_clear, check_hostile]
+CHECKS = [check_golden, check_clear, check_follow_clear, check_hostile, check_snapshot]
 
 if __name__ == "__main__":
     raise SystemExit(main())
