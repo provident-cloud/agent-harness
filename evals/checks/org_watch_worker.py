@@ -41,6 +41,7 @@ GENV.pop("HARNESS_GATE_SLOTS", None)
 GENV.pop("HARNESS_GATE_SLOTS_DIR", None)
 GENV.pop("HARNESS_WORKER_DEADLINE", None)
 GENV.pop("AGENT_WORKER_CLAUDE_TIMEOUT", None)
+GENV.pop("AGENT_WORKER_GATE_TIMEOUT", None)
 GENV.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
             UV_CACHE_DIR=str(TMP / "uv-cache"),
             GIT_AUTHOR_NAME="acme", GIT_AUTHOR_EMAIL="acme@example.com",
@@ -308,13 +309,27 @@ if mode in ("commit", "commit-dirty", "edit-gate-dirty", "leak-commit", "slow-co
     Path("work.txt").write_text("fixed the acme issue\n")
     git("add", "work.txt")
     git("commit", "-qm", "Fix the acme issue")
-if mode.startswith("resolve"):
+second = len((Path(os.environ["OUT"]) / "claude.jsonl").read_text().splitlines()) > 1
+if mode == "own-gate-hang":  # as Claude Code: a shell in its own process group
+    gate = subprocess.Popen(["/bin/sh", "-c", "eval scripts/gate.sh; exit $?"], start_new_session=True)
+    code = gate.wait(timeout=60)
+    (Path(os.environ["OUT"]) / "own-gate.json").write_text(json.dumps(code))
+if mode.startswith("resolve") and second:  # after a red gate
+    if mode == "resolve-fix-crash":
+        print("not JSON")
+        sys.exit(3)
+    if mode == "resolve-fix":
+        Path("work.txt").write_text("acme base and PR, fixed\n")
+        git("commit", "-qam", "Fix the acme merge")
+elif mode.startswith("resolve"):
     text = Path("work.txt").read_text()
     assert "<<<<<<< HEAD" in text and git("rev-parse", "MERGE_HEAD")
     if mode == "resolve-drop":
         git("merge", "--abort")
     if mode != "resolve-markers":
         Path("work.txt").write_text("acme base and PR\n")
+    if mode.startswith("resolve-fix"):
+        Path("work.txt").write_text("acme red merge\n")
     if mode == "resolve-edit-gate":
         g = Path("scripts/gate.sh")
         g.write_text(g.read_text() + "# loosened\n")
@@ -322,8 +337,8 @@ if mode.startswith("resolve"):
     git("commit", "-qm", "Drop") if mode == "resolve-drop" else git("commit", "-q", "--no-edit")
 if mode == "resolve-race":
     git("push", "-q", "origin", "origin/person:refs/heads/agent/issue-1")
-if mode == "resolve-slow":
-    time.sleep(4)
+if mode in ("resolve-slow", "resolve-slower"):
+    time.sleep(4 if mode == "resolve-slow" else 20)
 if mode == "commit-dirty":
     Path("extra.txt").write_text("acme uncommitted file\n")
 if mode == "slow-commit":
@@ -360,6 +375,8 @@ with (Path(os.environ["OUT"]) / "gate.jsonl").open("a") as f:
                         "head": git("rev-parse", "HEAD").stdout.strip()}) + "\n")
 if os.environ.get("TEST_GATE_HANG"):
     import time
+    child = subprocess.Popen(["sleep", "300"])
+    (Path(os.environ["OUT"]) / "grandchild.pid").write_text(str(child.pid))
     time.sleep(300)
 if os.environ.get("TEST_GATE_DIRTY"):
     Path("work.txt").write_text("acme gate changed the tree\n")
@@ -1001,6 +1018,14 @@ try:
               and any("worker.timeout is too short for the agent plus the gate" in b for b in posts())
               and label_edit(add=("agent:needs-human",)) and not try_counts(tries())
               and "1" in tries()["_parked"] and clean(), p.stderr)
+
+    with case("agent-gate-hangs"):
+        setup("agent-gate-hangs")
+        p = tick("own-gate-hang", "scripts/gate.sh", TEST_GATE_HANG="1", AGENT_WORKER_GATE_TIMEOUT="3")
+        check("agent-gate-hangs", p.returncode == 0 and (OUT / "own-gate.json").exists()
+              and json.loads((OUT / "own-gate.json").read_text()) != 0 and grandchild_dead()
+              and "stopped a gate run of the agent" in p.stderr and cost() == 0.25 and clean(),
+              p.stderr)
 
     with case("claude-timeout"):
         setup("claude-timeout")
@@ -1759,6 +1784,8 @@ try:
             ("no-commit", "nothing", {}, "agent did not finish the merge", True, 1),
             ("edit-gate", "resolve-edit-gate", {}, "gate edited", True, 1),
             ("gate-fails", "resolve", {"TEST_GATE_FAIL": "1"}, "gate failed", False, 1),
+            ("gate-hangs", "resolve", {"TEST_GATE_HANG": "1", "AGENT_WORKER_GATE_TIMEOUT": "3"},
+             "gate timed out", False, 1),
             ("agent-error", "is_error", {}, "agent failed", False, 1),
             ("merged-during", "resolve", {"TEST_PR_MERGED": "1"}, "is not open now", False, 0)):
         with case(f"conflict-{name}"):
@@ -1769,7 +1796,11 @@ try:
                   and tries()["_conflicts"] == {"1": used} and "1" not in try_counts(tries())
                   and (tries().get("_parked", []) == (["1"] if person else []))
                   and label_edit(add=("agent:needs-human",) if person else (),
-                                 remove=("agent:running",)) and clean() and cost() == 0.25,
+                                 remove=("agent:running",)) and clean()
+                  and cost() == (0.5 if name == "gate-fails" else 0.25)
+                  and len(rows("claude")) == len(rows("gate")) + (name not in (
+                      "gate-fails", "gate-hangs", "merged-during"))
+                  and (name != "gate-hangs" or grandchild_dead()),
                   f"{p.stderr} {patches()[-1:]} {tries()}")
 
     for name, mode, env in (("race-agent", "resolve-race", {}),
@@ -1780,6 +1811,38 @@ try:
             check(f"conflict-{name}", p.returncode == 0 and remote() == git(BARE, "rev-parse", "person")
                   and "got a new commit" in patches()[-1] and tries()["_conflicts"] == {"1": 0}
                   and not pr_comments() and never_added("agent:needs-human") and clean(), p.stderr)
+
+    red = {"TEST_GATE_FAIL_FILE": "work.txt=red"}
+    with case("conflict-red-then-fixed"):
+        old = conflict("conflict-red-then-fixed")
+        path = OUT / "run.json"
+        p = resolve("resolve-fix", HARNESS_RUN_STATUS_FILE=str(path), TEST_RUN_STATUS=str(path),
+                    HARNESS_GATE_SLOTS_DIR=str(OUT), HARNESS_GATE_SLOTS="1", **red)
+        agents, gates = rows("claude"), rows("gate")
+        check("conflict-red-then-fixed", p.returncode == 0 and len(agents) == len(gates) == 2
+              and gates[0]["head"] == agents[1]["start"] and gates[1]["head"] == remote() != old
+              and git(BARE, "show", "agent/issue-1:work.txt") == "acme base and PR, fixed"
+              and "gate line 49" in agents[1]["argv"][1] and "gate line 5\n" not in agents[1]["argv"][1]
+              and cost() == 0.5 and tries()["_conflicts"] == {} and len(commit_statuses()) == 1
+              and not any("gate failed" in b for b in posts())
+              and "The first gate run failed" in pr_comments()[0] and clean(), p.stderr)
+        check("conflict-agent-has-no-gate", not any(
+            "Bash(scripts/gate.sh" in arg for a in agents for arg in a["argv"]), str(agents))
+
+    with case("conflict-red-short-time"):
+        old = conflict("conflict-red-short-time")
+        # Time for the first agent (5 min + 20 min held back), and not for a second one.
+        p = resolve("resolve-slower", TEST_GATE_FAIL="1",
+                    HARNESS_WORKER_DEADLINE=str(time.time() + 25 * 60 + 18))
+        check("conflict-red-short-time", p.returncode == 0 and len(rows("claude")) == 1
+              and remote() == old and cost() == 0.25 and "gate failed" in patches()[-1]
+              and any("The worker's gate failed" in b for b in posts()) and clean(), p.stderr)
+
+    with case("conflict-fix-no-cost"):
+        old = conflict("conflict-fix-no-cost")
+        p = resolve("resolve-fix-crash", **red)
+        check("conflict-fix-no-cost", p.returncode == 1 and len(rows("claude")) == 2
+              and not COST.exists() and remote() == old and clean(), p.stderr)
 
     with case("conflict-no-cost"):
         old = conflict("conflict-no-cost")
