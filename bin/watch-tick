@@ -754,6 +754,9 @@ def main(argv: list[str]) -> int:
             timeout = min(settings.worker_timeout,
                           int(os.environ.get("HARNESS_WATCH_TICK_TIMEOUT", settings.worker_timeout)))
             env = worker_env(policy, cost_file, shim_dir, identity)
+            env.pop("HARNESS_WORKER_RESOLVE_CONFLICTS", None)
+            if settings.worker_resolve_conflicts:
+                env["HARNESS_WORKER_RESOLVE_CONFLICTS"] = "1"
             env.pop("HARNESS_BUILD_CACHE_DIR", None)
             if settings.worker_shared_build_cache:
                 cache = h.harness_root() / "var" / "build-cache" / name / f"lane-{LANE}"
