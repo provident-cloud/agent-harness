@@ -7,6 +7,9 @@
 
 watch-tick supplies HARNESS_POLICY, HARNESS_COST_FILE, HARNESS_BASE_BRANCH and
 HARNESS_WORKER_DEADLINE (Unix epoch seconds).
+The cost is 0 until the agent starts, so a failure before that (a network fault,
+for example) spends no dollars. From the launch until the agent reports its cost,
+the cost is unknown: no cost file is written, and watch-tick counts the day as spent.
 Tries stay in git's common directory; the user's checkout stays untouched.
 AGENT_WORKER_CLAUDE_TIMEOUT overrides the Claude limit in seconds (tests only).
 Gate timeouts stop the process group, comment on the issue and exit 0.
@@ -889,7 +892,9 @@ class Job:
 
     def __init__(self):
         self.tmp: Path | None = None
-        self.cost: float | None = None
+        # 0 until run_agent launches the agent, then None (unknown) until it reports.
+        # Only run_agent changes it: nothing may set it back to 0 after a launch.
+        self.cost: float | None = 0
         self.gate_wait_s = self.gate_seconds = 0.0
         self.status: Status | None = None
         self.outcome = "worker stopped before the agent ran"
@@ -934,6 +939,8 @@ def run_agent(job: Job, wt: Path, base: str, prompt: str, gate: str,
     status.local("agent")
     status.agent_start(wt, base)
     try:
+        # Before the launch, not after: a failed launch or a TERM during it is unknown.
+        job.cost = None
         # Base-branch project settings and MCP config have not had key-2 review.
         p = run_child("claude", "-p", prompt, "--output-format", "json", "--permission-mode",
                       "acceptEdits", "--allowedTools", allowed,
@@ -1134,7 +1141,6 @@ def resolve_conflict(job: Job, issue: dict, pr: dict, target: str, base: str, ga
     branch, old = pr["headRefName"], pr["headRefOid"]
     status = job.status = Status(n, tries, maximum, pr=number)
     ensure_labels()
-    job.cost = 0  # Until the agent starts.
     claude_timeout = agent_limit(deadline, gate)
     status.count_try()
     status.start(base, claude_timeout)
@@ -1163,7 +1169,6 @@ def resolve_conflict(job: Job, issue: dict, pr: dict, target: str, base: str, ga
         "--no-edit`. Do not abort the merge, create worktrees or switch branches. Do NOT push; the "
         "worker does that. If the two sides cannot both hold, do not commit: say why in your final "
         "message. Else say in it how you resolved each file.")
-    job.cost = None
     message = run_agent(job, wt, base, prompt, gate, deadline, claude_timeout, " Bash(git rm:*)")
     if message is None:
         return 1
@@ -1218,13 +1223,14 @@ def main() -> int:
     if path := os.environ.pop("HARNESS_RUN_STATUS_FILE", ""):
         run_status_file = Path(path)
     job = Job()
+    cost_file: Path | None = None
     try:
+        cost_file = Path(os.environ["HARNESS_COST_FILE"])  # First: every later failure reports.
         deadline = worker_deadline()
         base = os.environ.get("HARNESS_BASE_BRANCH", "")
         if not base.strip():
             raise ValueError("HARNESS_BASE_BRANCH is required")
         policy = json.loads(os.environ["HARNESS_POLICY"])
-        cost_file = Path(os.environ["HARNESS_COST_FILE"])
         gate = policy.get("worker", {}).get("gate", "")
         if (not isinstance(gate, str) or len(gate) > 200 or ".." in gate
                 or Path(gate).is_absolute() or gate.startswith("-")
@@ -1235,7 +1241,6 @@ def main() -> int:
         worker_lock = take_lock(common, lane)  # Keep the file open (and locked) for this whole run.
         if worker_lock is None:
             print("another worker is running")
-            job.cost = 0
             return 0
         report_phase("select")
         tries = Tries(common / "agent-tries.json")
@@ -1334,7 +1339,6 @@ def main() -> int:
             return resolve_conflict(job, issue, pr, target, base, gate, deadline, tries, maximum)
         if pick is None:
             print("nothing to do")
-            job.cost = 0
             return 0
 
         n = str(pick["number"])
@@ -1343,9 +1347,8 @@ def main() -> int:
             tries.update(lambda t: t.get("_waiting", {}).pop(n, None))
         if recover:
             status = job.status = Status(n, tries, maximum)
-            status.recover = True
+            status.recover = True  # no agent run, no try counted
             ensure_labels()
-            job.cost = 0  # no agent run, no try counted
             status.local("push")
             job.outcome = "PR creation failed"
             run("gh", "pr", "create", "--base", base, "--head", branch,
@@ -1395,7 +1398,6 @@ def main() -> int:
     except ShortAgentBudget:
         status = job.status
         status.give_back()  # Setup spent the remaining agent budget.
-        job.cost = 0
         status.non_retryable = True
         job.outcome = "worker.timeout is too short for the agent" + (
             " plus the gate" if gate else "") + " and final reporting"
@@ -1410,7 +1412,7 @@ def main() -> int:
     finally:
         finalizing = True
         try:
-            if job.cost is not None:
+            if cost_file is not None and job.cost is not None:
                 cost_file.write_text(json.dumps({"cost_usd": job.cost,
                                                  "gate_wait_s": job.gate_wait_s}))
         finally:

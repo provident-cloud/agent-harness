@@ -122,7 +122,10 @@ writes a line to `var/org-watch/runs.jsonl`.
 2. The repo is trusted, not suspended, and key 1 still holds.
 3. The daily caps are not spent: runs per repo, dollars per repo, dollars for
    all repos together. A run that reports no cost spends the day. An idle run
-   (exit 0, cost 0) does not count against the runs cap.
+   (exit 0, cost 0) does not count against the runs cap. If the standard worker
+   fails before its agent starts (for example, `gh` cannot connect), it reports
+   cost 0. That run still counts against the runs cap. From the agent's launch
+   until the agent reports, the cost is unknown.
 4. A slot is free (`limits.max_concurrent_ticks`). If not, the run is deferred.
    Slot 0 always passes the load check. For extra slots, set
    `limits.admit_load_per_core` from 0 to 4.0. The default, 0, disables the
