@@ -10,8 +10,8 @@ toolkit gives that routine work to smaller AI models that run on the team's own
 computers, at no cost. The expensive assistant then uses its time on the hard
 decisions. The toolkit sets itself up for the size of each computer. It shows
 what each task cost, so nothing becomes expensive without notice. A team can also
-let it fix simple issues without supervision. It cannot start until two people
-approve it, and it never merges its own work.
+let it fix simple issues without supervision. It cannot start before two
+separate approvals by a person, and it never merges its own work.
 
 ## Architecture outline
 
@@ -75,7 +75,7 @@ No code on screen. Captions show the narration. No voice.
 | 2 | Problem | 5–20 s | A large coin stack drains as small task cards (log, search, note) go into a big "AI" box | "AI coding assistants are powerful, but each task costs money. Much of their time goes to routine work: they read long logs, search for code, and write notes." |
 | 3 | Idea | 20–30 s | The cards split: routine cards go to a small "local" box, one hard card stays with the big box | "Agent Harness sends that routine work to small AI models on the team's own computers. They cost nothing to run." |
 | 4 | Architecture | 30–55 s | Parts appear one at a time, arrows animate: Developer → Main assistant → Harness → Local models; dashed arrow Harness → Cloud backup; Harness → Cost log | "The developer works with the main assistant as usual. When a task is routine, the assistant gives it to the harness. The harness runs it on a local model. If that model is not available, a backup model in the cloud does the work. Every task goes into a cost log." |
-| 5 | Safety | 55–63 s | Two keys turn; a gate opens; "never merges" badge | "Teams can let it fix simple issues without supervision. It starts only after two people approve, and a person always merges the work." |
+| 5 | Safety | 55–63 s | Two keys turn; a gate opens; "never merges" badge | "Teams can let it fix simple issues without supervision. It starts only after two separate approvals, and a person always merges the work." |
 | 6 | Result | 63–72 s | Three big stats appear: "Routine work: free", "Every cost visible", "Same setup on any Mac" | "The result: the expensive assistant spends its time on the hard problems, and the team sees what each task cost." |
 | 7 | Close | 72–78 s | Title, one-line tagline | "Agent Harness. Use expensive AI only where it is necessary." |
 
