@@ -42,7 +42,7 @@ is the changelog. Beyond the original design:
   green PRs only in repos named in `worker.auto_merge` (off by default). Extra workers per repo
   run in lanes (`limits.max_parallel_workers_per_repo`), each its own launchd job.
   `limits.max_concurrent_gates` caps the workers' final gate runs across repos.
-  The agent's own gate runs during its turn take no slot, on purpose: a wait there
+  The agent's own gate runs on a new issue take no slot, on purpose: a wait there
   uses the agent's time and looks like a gate failure. Each run reserves budget with
   a `started` row under `budget.lock`. Details: `docs/ORG-WATCH.md`.
 - **Model choice per job** (`bin/bench`): scores candidates for each offload job on

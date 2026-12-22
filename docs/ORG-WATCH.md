@@ -286,8 +286,8 @@ On a ref lock race they wait two seconds and try again, up to three attempts
 in total. Other fetch errors fail on the first attempt.
 Set `limits.max_concurrent_gates` from 1 to 8. The default is 1. Standard
 workers in all repos share these slots. Only the worker's own gate run takes a
-slot. The agent can still run the gate to test its fix; those runs do not take
-a slot.
+slot. On a new issue the agent can still run the gate to test its fix; those
+runs do not take a slot. In a conflict run the agent does not run the gate.
 Watch-tick passes the count in `HARNESS_GATE_SLOTS` and the lock directory in
 `HARNESS_GATE_SLOTS_DIR` (`var/gate-slots` under the harness root). Manual
 runs without these variables skip the semaphore.
@@ -328,9 +328,12 @@ each tick. It takes a PR when all of these are true:
 
 A PR in conflict goes before new issues. The worker merges the base into the PR
 branch in a temporary worktree. The agent resolves the conflicts and commits.
-It gets the same tools as for an issue, plus `git rm`. Before the gate, the
-worker checks that the result contains both sides and has no conflict markers.
-The gate must pass. Then the worker pushes to the same PR, posts the `gate`
+It gets the same tools as for an issue, plus `git rm`, but not the gate. Before
+the gate, the worker checks that the result contains both sides and has no
+conflict markers. Then the worker runs the gate. If the gate is red, a second
+agent gets the end of its output and one chance to fix the merge, and the worker
+runs the gate once more. No gate slot is held while an agent works. The cost of
+the run is the sum of both agents. The gate must pass. Then the worker pushes to the same PR, posts the `gate`
 status, and comments on the PR with the files and the agent's summary. It never
 forces a push. It merges the PR only when [auto-merge](#auto-merge) is on.
 
@@ -340,7 +343,7 @@ only an approval of the latest commit, so an old approval does not merge it.
 | Result | What happens |
 |---|---|
 | The agent does not commit the merge, or changes the gate | `agent:needs-human` at once |
-| Gate fails, a side or a marker problem, agent error, timeout | Another try, up to `max_tries_per_issue` |
+| Gate fails twice or times out, a side or a marker problem, agent error, timeout | Another try, up to `max_tries_per_issue` |
 | Someone pushes to the PR or closes it during the run, or no gate slot is free | Nothing is pushed. No try is used. The agent cost counts. |
 
 Conflict tries have their own count (`_conflicts` in `agent-tries.json`). A
@@ -469,9 +472,14 @@ runs in an interactive session.
 The agent and gate share the tick's deadline. The worker keeps five minutes for
 the push, PR, and final report. If a gate is set, it also holds back 15 minutes
 from the agent. The gate can use time the agent leaves over. The agent runs for
-at most 90 minutes and the gate for at most 45. The default `worker.timeout` (1 h)
+at most 90 minutes and the gate for at most 30. The default `worker.timeout` (1 h)
 gives the agent less: set 10800 for the full time and a wait for a gate slot. If fewer than five minutes remain for the agent, the worker
 does not start it: it comments and adds `agent:needs-human`, with no try used.
+
+A gate run that the agent starts on a new issue has the same 30-minute limit.
+The worker finds the gate among the agent's processes and stops its whole process
+group, so no build or test process stays. The agent then continues and sees that
+the gate was stopped.
 
 The worker resets the worktree to HEAD and removes all uncommitted files before
 the gate runs. The gate runs PR code, like CI. Its environment has no App token
