@@ -208,3 +208,11 @@ checks:
       output format or returned nothing; a quote that is not in the source
       passes; or a run without a judge reports unscored facts as passed.
     timeout: 600
+
+  - id: agent-sessions
+    run: uv run --quiet --with pyyaml python -I "$HARNESS_ROOT/evals/checks/agent_sessions.py"
+    trap: >
+      The agent list shows the wrong transcript (after /clear, or from an
+      earlier process with the same pid), or prints terminal commands that
+      came from a transcript.
+    timeout: 120
