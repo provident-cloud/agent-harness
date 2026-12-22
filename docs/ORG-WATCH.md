@@ -373,11 +373,42 @@ A person can add `agent:needs-human` to hold an issue. The worker skips it.
 Remove that label to release the issue. After the last try, removing the label
 gives the issue one more try.
 
+**To help an agent that got stuck:** reply on the issue with more information,
+then remove `agent:needs-human`. In that order: the removal is the only signal
+to start, and a comment alone never starts a run. See
+[Issue comments](#issue-comments).
+
 Some stops do not use up the tries first: they add `agent:needs-human` at once,
-because a retry with the same issue text gives the same result. These are: no
+because a retry without new information gives the same result. These are: no
 new commit (the agent could not or would not do the issue), a change to the
 gate, and a gate that changes the tree. An agent error, a failed gate or a
 timeout gets another try.
+
+### Issue comments
+
+At the start of a run, the worker reads the comments on the issue and puts them
+in the agent's prompt. It does this for a new issue and for a conflict in its PR.
+
+| Comment | In the prompt |
+|---|---|
+| From a person with write access | Yes, marked as newer guidance than the issue body. |
+| The worker's last failure report | Yes, marked as output, not as instructions. |
+| From a person without write access, or another bot | No. Only a count. |
+| Write access could not be confirmed | No. A count, and the reason on stderr. |
+| The worker's status, queued and waiting comments | No. |
+
+- The worker asks GitHub for the role each author has now (admin, maintain or
+  write). It does not use `author_association`: `MEMBER` means only a member of
+  the organization. The check needs only Metadata read, which every App has.
+- Limits: 8,000 characters for one comment, 24,000 for all, and 20 authors
+  checked. The newest stay. The prompt says what was cut or left out.
+- The status comment shows how many comments the agent got and how many were
+  left out.
+- If the worker cannot read the comments, the agent does not start. The run
+  fails with a message on stderr, uses no try and costs 0. A later tick tries again.
+- A running agent does not see new comments. Comments on the PR are not read.
+- The prompt tells the agent not to run `gh issue view --comments`. This is
+  guidance, not a block: the agent's tool rules still allow the command.
 
 ### How the worker runs
 
@@ -451,7 +482,7 @@ with that in mind. The repo's trust fingerprint does not cover harness code.
 ### Writing issues for the worker
 
 One issue gives one goal, one branch and one PR. The agent reads only its own
-issue. It has file tools, git commit and the gate. It has no MCP servers, no
+issue and the [comments](#issue-comments) of people with write access. It has file tools, git commit and the gate. It has no MCP servers, no
 other models and no network tools. One `worker.timeout` (default 1 h) covers the
 agent and the gate together. An issue that asks for several PRs, a plan, or
 another tool stops with `agent:needs-human`.
