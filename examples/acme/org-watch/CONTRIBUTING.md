@@ -59,4 +59,5 @@ post it.
 
 The worker comments on the issue with the reason. A run with no commit, or a
 change to the gate, goes to `agent:needs-human` at once. A failed gate or an
-error gets another try. Fix the issue text, then remove `agent:needs-human`.
+error gets another try. Fix the issue text, or reply with more information (write
+access needed), then remove `agent:needs-human`. A comment alone starts nothing.

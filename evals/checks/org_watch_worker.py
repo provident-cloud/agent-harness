@@ -69,6 +69,24 @@ with (out / "gh.jsonl").open("a") as f:
 with (out / "events.jsonl").open("a") as f:
     f.write(json.dumps({"tool": "gh", **row}) + "\n")
 fixture = json.loads((out / "fixture.json").read_text())
+if a[:1] == ["api"] and "--method" not in a and "-X" not in a:  # reads
+    import re
+    who = re.fullmatch(r"repos/\{owner\}/\{repo\}/collaborators/([\w-]+)/permission", a[1])
+    if who:
+        answer = fixture.get("access", {}).get(who[1], "none")
+        if answer == "error":
+            print("gh: Server Error (HTTP 502)", file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps({"permission": answer}))
+    else:
+        m = re.fullmatch(r"repos/\{owner\}/\{repo\}/issues/(\d+)/comments\?per_page=100", a[2])
+        assert a[1] == "--paginate" and m and opt("--jq").startswith(".[] | {login: .user.login")
+        if os.environ.get("TEST_COMMENTS_FAIL"):
+            print("net/http: TLS handshake timeout", file=sys.stderr)
+            sys.exit(1)
+        for c in fixture.get("comments", {}).get(m[1], []):
+            print(json.dumps(c, ensure_ascii=False))  # as jq does
+    sys.exit(0)
 status = a[:1] in (["label"], ["api"]) or a[:2] == ["issue", "edit"]
 if status and os.environ.get("TEST_STATUS_HANG") == "1":
     time.sleep(30)
@@ -400,6 +418,10 @@ def rows(tool: str) -> list[dict]:
 
 def calls(*args: str) -> list[list[str]]:
     return [r["argv"] for r in rows("gh") if r["argv"][:len(args)] == list(args)]
+
+
+def api_writes() -> list[list[str]]:
+    return [a for a in calls("api") if "--method" in a or "-X" in a]
 
 
 def option(argv: list[str], flag: str) -> str | None:
@@ -1089,7 +1111,7 @@ try:
               and "repos/{owner}/{repo}/issues/comments/99" in api_rows("PATCH")[-1]["argv"]
               and bool(edits()) and "agent:complete" in adds(edits()[-1])
               and {"agent:running", "agent:needs-human"} <= removes(edits()[-1])
-              and all(option(a, "--input") == "-" for a in calls("api"))
+              and all(option(a, "--input") == "-" for a in api_writes())
               and all("**Agent worker**" not in arg
                       and all(body not in arg for body in bodies)
                       for r in rows("gh") for arg in r["argv"]), p.stderr)
@@ -1122,7 +1144,7 @@ try:
         setup("comment-breaker-final-label")
         p = tick(mode="nothing", TEST_API_FAIL="1")
         check("comment-breaker-final-label", p.returncode == 0 and cost() == 0.25
-              and clean() and len(calls("api")) == 2 and len(edits()) == 2
+              and clean() and len(api_writes()) == 2 and len(edits()) == 2
               and "agent:running" in adds(edits()[0])
               and "agent:running" in removes(edits()[-1]), p.stderr)
 
@@ -1131,7 +1153,7 @@ try:
               running=[{"number": n} for n in (3, 4, 5)])
         p = tick(TEST_API_FAIL="1")
         check("comment-breaker-stale-label", p.returncode == 0 and cost() == 0
-              and clean() and len(calls("api")) == 2 and len(edits()) == 3
+              and clean() and len(api_writes()) == 2 and len(edits()) == 3
               and all(label_edit(n, remove=("agent:running",)) for n in (3, 4, 5)), p.stderr)
 
     for name, mode, used, extra in (
@@ -1755,6 +1777,122 @@ try:
               and sorted(agent_branches()) == ["agent/issue-1", "agent/issue-2"]
               and "PR #9: skipped; another worker has issue #1" in out2
               and pushed(2) and len(pr_comments()) == 1 and clean(), err1 + err2)
+
+    # ---------------------------------------------------- issue comments
+    BOT = "acme-worker[bot]"
+
+    def said(login: str, body: str, day: int) -> dict:
+        return {"login": login, "type": "Bot" if login.endswith("[bot]") else "User",
+                "at": f"2026-02-{day:02d}T00:00:00Z", "body": body}
+
+    def talk(comments: list, **access: str) -> None:
+        data = json.loads((OUT / "fixture.json").read_text())
+        data.update(comments={"1": comments}, access=access)
+        (OUT / "fixture.json").write_text(json.dumps(data))
+
+    def prompt() -> str:
+        return option(rows("claude")[0]["argv"], "-p") or ""
+
+    thread = [said("acme-dev", "OLD-CLUE\u2028more", 1), said("acme-stranger", "STRANGER-TEXT", 2),
+              said(BOT, "The worker's gate failed.\n\n```\nOLD-REPORT\n```", 3),
+              said(BOT, "**Agent worker** — queued. QUEUED-TEXT", 4),
+              said("acme-reader", "The worker made no change FAKE-REPORT", 5),
+              said(BOT, "The worker made no change for this issue.\n\n```\nLAST-REPORT\n```", 6),
+              said("acme-boss", "NEW-CLUE ``` now", 7), said("acme-flaky", "FLAKY-TEXT", 8),
+              said("other[bot]", "OTHER-BOT", 9), said(BOT, "**Agent worker** — try 1 STATUS-TEXT", 10)]
+    roles = {"acme-dev": "write", "acme-boss": "admin", "acme-reader": "read", "acme-flaky": "error"}
+    hidden = ("STRANGER-TEXT", "OLD-REPORT", "QUEUED-TEXT", "FAKE-REPORT", "FLAKY-TEXT",
+              "OTHER-BOT", "STATUS-TEXT")
+
+    def told(p: subprocess.CompletedProcess) -> bool:
+        text = prompt()
+        left = "3 from an author without write access, 1 with write access not confirmed"
+        return (p.returncode == 0 and not any(word in text for word in hidden)
+                and 0 < text.index("Do NOT push") < text.index("newer guidance than the issue body")
+                < text.index("OLD-CLUE") < text.index("````\nNEW-CLUE ``` now\n````")
+                < text.index(f"Comments left out: {left}.") < text.index("LAST-REPORT")
+                and left in p.stderr and "HTTP 502" in p.stderr and "FLAKY" not in p.stderr
+                and any("issue comments: 2 given to the agent, left out: 3 from" in b for b in posts()))
+
+    with case("comments-in-prompt"):
+        setup("comments-in-prompt")
+        talk(thread, **roles)
+        p = tick(gate="scripts/gate.sh", HARNESS_WORKER_IDENTITY=BOT)
+        check("comments-in-prompt", told(p) and pushed() and clean(), p.stderr)
+
+    with case("comments-in-conflict-prompt"):
+        conflict("comments-in-conflict-prompt")
+        talk(thread, **roles)
+        p = resolve(HARNESS_WORKER_IDENTITY=BOT)
+        check("comments-in-conflict-prompt", told(p) and "not to start other work" in prompt()
+              and len(pr_comments()) == 1 and clean(), p.stderr)
+
+    with case("comments-no-app"):
+        # The worker posts as the user here: the text tells a report from a person's comment.
+        setup("comments-no-app")
+        talk([said("acme-dev", "The worker made no change. LAST-REPORT", 1),
+              said("acme-dev", "NEW-CLUE", 2),
+              said("acme-stranger", "The worker made no change. FAKE-REPORT", 3)], **roles)
+        p = tick()
+        text = prompt()
+        check("comments-no-app", p.returncode == 0 and "FAKE-REPORT" not in text
+              and 0 < text.index("NEW-CLUE") < text.index("last failure report")
+              < text.index("LAST-REPORT"), p.stderr)
+
+    with case("comments-size-limit"):
+        setup("comments-size-limit")
+        talk([said("acme-dev", f"C{i}-" + "x" * (9000 if i == 5 else 6000), i)
+              for i in range(1, 6)], **roles)
+        p = tick()
+        text = prompt()
+        check("comments-size-limit", p.returncode == 0 and "C1-" not in text and "C2-" not in text
+              and 0 < text.index("C3-") < text.index("C4-")
+              < text.index("(cut: only the start is here)") < text.index("C5-")
+              and "Comments left out: 2 older, over the size or lookup limit." in text
+              and len(text) < 26000, p.stderr)
+
+    with case("comments-fetch-fails"):
+        setup("comments-fetch-fails")
+        p = tick(TEST_COMMENTS_FAIL="1")
+        check("comments-fetch-fails", p.returncode == 1 and not rows("claude") and cost() == 0
+              and "could not read the comments on issue #1; the agent does not start" in p.stderr
+              and not posts() and not edits() and not (TRIES.exists() and try_counts(tries())), p.stderr)
+
+    with case("comments-none"):
+        setup("comments-none")
+        p = tick()
+        check("comments-none", p.returncode == 0
+              and "There are no comments from people that you may use." in prompt()
+              and "issue comments:" not in posts()[0] and "left out" not in p.stderr, p.stderr)
+
+    with case("comment-starts-no-run"):
+        setup("comment-starts-no-run", issues=[issue(1, labels=("agent:needs-human",))])
+        TRIES.write_text(json.dumps({"1": 2, "_parked": ["1"]}))
+        talk([said("acme-dev", "NEW-CLUE", 1)], **roles)
+        p = tick()
+        held = p.returncode == 0 and not rows("claude") and tries()["1"] == 2
+        data = json.loads((OUT / "fixture.json").read_text())
+        data["issues"][0]["labels"] = []
+        (OUT / "fixture.json").write_text(json.dumps(data))
+        p = tick()
+        check("comment-starts-no-run", held and "NEW-CLUE" in prompt() and pushed(), p.stderr)
+
+    for name, mode, used, wanted, extra in (
+        ("clue-no-change", "nothing", 0, True, {}),
+        ("clue-gate-edit", "edit-gate", 0, True, {}),
+        ("clue-gate-last-try", "commit", 1, True, {"TEST_GATE_FAIL": "1"}),
+        ("clue-not-on-first-try", "commit", 0, False, {"TEST_GATE_FAIL": "1"}),
+        ("clue-not-for-dirty-gate", "commit", 0, False, {"TEST_GATE_DIRTY": "1"}),
+        ("clue-agent-error-last-try", "is_error", 1, True, {}),
+    ):
+        with case(name):
+            setup(name)
+            if used:
+                TRIES.write_text(json.dumps({"1": used}))
+            p = tick(mode=mode, gate="scripts/gate.sh", **extra)
+            text = "\n".join(posts() + patches()[-1:])
+            check(name, text.count("then removes the `agent:needs-human` label") == wanted
+                  and clean(), p.stderr + text)
 
     with case("tries-no-lost-update"):
         setup("tries-no-lost-update", issues=[])
