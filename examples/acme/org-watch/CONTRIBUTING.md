@@ -4,7 +4,8 @@
 
 This repo has an unattended agent worker. It takes one labeled issue at a time,
 makes one branch, changes the code, runs the gate, and opens one pull request.
-It never merges. A person reviews and merges every PR.
+A person reviews and merges every PR, unless the harness has `auto_merge` on for
+this repo. Then the worker merges its own PR when the gate passes.
 
 The rules for this repo (who may post, the label, the base branch, the gate and
 the daily limits) are in `.agent/autonomy.yaml`.
@@ -51,7 +52,8 @@ post it.
 - After a worker PR merges into the base branch, the worker closes its issue.
 - If a worker PR conflicts with the base branch, the worker can merge the base in
   and push the result to the same PR (when the harness has `resolve_conflicts`
-  on). Review the new commit. To stop it, hold the issue.
+  on). Review the new commit. To stop it, hold the issue. A hold also stops an
+  auto-merge.
 - **Hold an issue:** add `agent:needs-human`. **Release it:** remove that label.
   After the last try, removing it gives one more try.
 

@@ -49,6 +49,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 import harness_lib as h  # noqa: E402
 import github_app as ga  # noqa: E402
+from trust_surface import trusted_path  # noqa: E402
 
 # gh repo list pages internally up to --limit. A list that comes back AT the
 # limit may be cut short, and is treated as a failure.
@@ -738,23 +739,6 @@ def cmd_verify(args: argparse.Namespace) -> int:
 # Key 2: a person on this machine trusts the repo's agent config
 # --------------------------------------------------------------------------
 
-# Files that decide what an agent or a build does in the repo. Their git blob
-# ids (and modes) at the default branch's head make the trust fingerprint: any
-# change to any of them revokes trust until an approver looks again. fnmatch
-# `*` also matches `/`, so `*/CLAUDE.md` is any depth and `.claude/*` the tree.
-TRUST_SURFACE = (
-    "CLAUDE.md", "*/CLAUDE.md", "CLAUDE.local.md", "*/CLAUDE.local.md",
-    "AGENTS.md", "*/AGENTS.md",
-    ".claude/*", ".codex/*", ".agent/*", ".mcp.json", ".envrc",
-    ".githooks/*", ".husky/*", ".gitattributes", ".gitmodules",
-    ".devcontainer/*", ".vscode/*",
-    "Makefile", "*/Makefile", "*.mk", "justfile", "Taskfile.yml",
-    "package.json", "*/package.json", "Package.swift", "*/Package.swift", "project.yml",
-    "Cargo.toml", "*/Cargo.toml", "build.rs", "*/build.rs",
-    "pyproject.toml", "setup.py", "Brewfile", "scripts/*",
-)
-
-
 def surface(settings: h.OrgWatchSettings, repo: Path, ref: str) -> tuple[str, list[str]]:
     """(sha256 fingerprint, matched paths) of the trust surface at ``ref``.
 
@@ -764,16 +748,13 @@ def surface(settings: h.OrgWatchSettings, repo: Path, ref: str) -> tuple[str, li
     p = git("ls-tree", "-r", "-z", "--full-tree", ref, cwd=repo, timeout=120)
     if p.returncode != 0:
         raise h.HarnessError(f"git ls-tree {ref} failed in {repo}: {_last_line(p)}")
-    extra = {settings.worker_script, settings.enablement_file}
-    script_dir = str(Path(settings.worker_script).parent)
     lines, paths = [], []
     for entry in p.stdout.split("\0"):
         if not entry:
             continue
         meta, path = entry.split("\t", 1)
         mode, _kind, blob = meta.split()
-        if (path in extra or (script_dir not in ("", ".") and path.startswith(script_dir + "/"))
-                or any(fnmatch.fnmatchcase(path, pat) for pat in TRUST_SURFACE)):
+        if trusted_path(path, settings.worker_script, settings.enablement_file):
             lines.append(f"{mode} {blob} {path}")
             paths.append(path)
     digest = hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()
@@ -1265,6 +1246,8 @@ def cmd_status(args: argparse.Namespace) -> int:
                        and split_lane(w)[1])
         if lanes:
             flags.append("lanes " + ",".join(["0", *map(str, lanes)]))
+        if settings.auto_merges(str(rec.get("full_name") or "")):
+            flags.append("auto-merge")
         for run in sorted(alive.get(name, []), key=lambda r: int(r.get("lane") or 0)):
             flags.append(f"RUNNING pid {run['pid']}"
                          + (f" (lane {run['lane']})" if run.get("lane") else ""))
@@ -1484,7 +1467,7 @@ ISSUE_TEMPLATE = ".github/ISSUE_TEMPLATE/agent-task.md"
 # How engineers give the worker an issue. GitHub reads any of these locations.
 CONTRIBUTING = "CONTRIBUTING.md"
 CONTRIBUTING_AT = ("CONTRIBUTING.md", ".github/CONTRIBUTING.md", "docs/CONTRIBUTING.md")
-# Outside TRUST_SURFACE: adding only these asks for no new trust.
+# Outside TRUST_SURFACE (lib/trust_surface.py): adding only these asks for no new trust.
 NOT_SURFACE = (ISSUE_TEMPLATE, CONTRIBUTING)
 
 

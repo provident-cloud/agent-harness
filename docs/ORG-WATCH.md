@@ -110,8 +110,8 @@ that run code when a tool runs. A later change to any of them revokes trust.
 | Hooks and environment | `.envrc`, `.githooks/`, `.husky/`, `.gitattributes`, `.gitmodules`, `.devcontainer/`, `.vscode/` |
 | Build scripts | `Makefile`, `*.mk`, `justfile`, `Taskfile.yml`, `package.json`, `Package.swift`, `project.yml`, `Cargo.toml`, `build.rs`, `pyproject.toml`, `setup.py`, `Brewfile`, `scripts/` |
 
-CI workflow files are **not** in the surface. A worker cannot merge, so a CI
-change reaches the default branch only through a reviewed pull request.
+CI workflow files are **not** in the surface. A worker cannot push a change to
+them, and auto-merge leaves such a PR for a person.
 
 ## The gates on every run
 
@@ -332,7 +332,7 @@ It gets the same tools as for an issue, plus `git rm`. Before the gate, the
 worker checks that the result contains both sides and has no conflict markers.
 The gate must pass. Then the worker pushes to the same PR, posts the `gate`
 status, and comments on the PR with the files and the agent's summary. It never
-forces a push and never merges the PR.
+forces a push. It merges the PR only when [auto-merge](#auto-merge) is on.
 
 **Review the new commit.** The merge is new code. `merge-on-approval.yml` counts
 only an approval of the latest commit, so an old approval does not merge it.
@@ -350,6 +350,53 @@ resolved PR starts again at zero. To hold a PR, add `agent:needs-human` to its
 Limits: a PR that merges cleanly but breaks the tests of the base is not found.
 When many open PRs change the same files, each merge can put the others in
 conflict again, and each fix is a paid run. The daily limits apply.
+
+### Auto-merge
+
+By default a person merges every worker PR. To let the worker merge its green
+PRs in some repos, name them:
+
+```yaml
+org_watch:
+  worker:
+    auto_merge: [acme/app]   # default: []
+```
+
+The harness code merges, never the agent: the agent's `gh` still refuses. It
+needs the App and a `gate`. It merges into the worker's base branch only.
+
+**Green means:** the exact commit passed the gate with the current base merged
+in. One lock for each repo lets one merge run at a time.
+
+1. After the worker opens a PR, it merges the PR if the base did not move.
+2. If the base moved, or a merge did not work, a later tick takes the PR before
+   other work. It merges the base in, runs the gate again, pushes and merges.
+   This uses a lane and a gate slot, but no agent and no tokens.
+3. A PR in conflict goes to the conflict resolver (`resolve_conflicts`). After
+   the resolver's gate passes, the worker merges it.
+
+The worker merges only a commit that it pushed and gated with auto-merge on.
+PRs from before that, and PRs with a person's commits, wait for a person.
+
+| A person merges when | What the worker does |
+|---|---|
+| The PR changes the trust surface (key 2) or `.github/` | Comments on the PR once |
+| The PR is a draft, a reviewer requested changes, or the PR or its issue has `agent:needs-human` | Leaves it. It continues when you remove the hold. |
+| The gate fails with the base merged in, but passes on the base alone | Comments, and adds `agent:needs-human` to the issue. Remove the label to try again. |
+| Three merge runs fail | The same |
+
+**If the base fails its own gate**, auto-merge stops until the base moves, and
+the worker comments on the PR. A PR that passed on that same commit still merges,
+because it can be the fix. New issues still run.
+
+Each merge is in the tick's `ran` row: `merged: {pr, sha, head, base}`. To undo
+one, revert the merge commit. To stop auto-merge, remove the repo from the list;
+the next tick reads it. A run that is active keeps its old setting.
+
+Limits: the gate is the only test. The App cannot read GitHub checks, so the
+worker does not wait for other CI. A PR can weaken the tests that judge it. A
+person can merge another PR in the seconds during a merge; the worker then
+comments that the combination was not tested.
 
 ### What the issue shows
 
@@ -435,7 +482,7 @@ If the gate passes, the worker pushes the checked commit to `agent/issue-N`
 and opens a PR against the base branch. A gate that changes the tree or HEAD
 stops the push. With no gate, the worker pushes after Claude commits. With no
 new commit, a failed gate, or a gate timeout, it comments on the issue and stops.
-It never merges. It removes its worktree when the run ends.
+It merges only with [auto-merge](#auto-merge). It removes its worktree when the run ends.
 
 When the gate passes, the worker also posts the commit status `gate` (state
 `success`) on the commit it pushed. It posts it before it opens the PR. For this,
@@ -664,7 +711,9 @@ Checkouts and worktrees stay for review.
   at 60 s use a large share of the App's hourly API limit. Billed runs are capped
   by the daily runs and USD caps, not by the tick rate.
 - **Bot PRs.** A PR the bot opens can be approved by any of you, including the
-  person who filed the issue. The App cannot approve or merge.
+  person who filed the issue. The App cannot approve. Its token can merge, and no
+  branch rule stops that on the Free plan: the `gh` shim and the agent's tool
+  rules keep the agent from it.
 - **Workflow files.** The token has no `workflows` permission. A push that
   changes `.github/workflows/` is rejected by GitHub. This is deliberate.
 - **Same macOS user.** A worker that runs as your user can still reach your

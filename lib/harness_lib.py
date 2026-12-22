@@ -737,8 +737,8 @@ class OrgWatchSettings:
     """``org_watch:`` in config/harness.yaml. Off unless the block says otherwise.
 
     Deliberately NOT settings: signed enablement by an approver, branch
-    protection, and no unattended merge. They are fixed in code so that no
-    config edit can turn them off.
+    protection, and no merge by the agent. They are fixed in code so that no
+    config edit can turn them off. (worker.auto_merge lets harness code merge.)
     """
 
     enabled: bool = False
@@ -770,6 +770,9 @@ class OrgWatchSettings:
     worker_shared_build_cache: bool = False
     # Off: a worker PR that conflicts with its base waits for a person.
     worker_resolve_conflicts: bool = False
+    # Repos ("owner/name") whose green worker PRs the worker merges into the
+    # worker's base branch. Empty: a person merges every PR.
+    worker_auto_merge: tuple[str, ...] = ()
     post_register: tuple[str, ...] = ()
     limits: OrgWatchLimits = field(default_factory=OrgWatchLimits)
     # The worker's GitHub App (`bin/org-watch app setup`). Not secrets: the
@@ -779,6 +782,9 @@ class OrgWatchSettings:
 
     def is_approver(self, login: str) -> bool:
         return login.lower() in {a.lower() for a in self.approvers}
+
+    def auto_merges(self, full_name: str) -> bool:
+        return full_name.lower() in {r.lower() for r in self.worker_auto_merge}
 
 
 _ORG_WATCH_KEYS = {"enabled", "owners", "repos", "approvers", "credential", "remote_template", "interval",
@@ -812,10 +818,11 @@ def _ow_usd(section: dict, key: str, default: float, where: str) -> float:
     return float(v)
 
 
-def _ow_strs(section: dict, key: str, default: tuple[str, ...]) -> tuple[str, ...]:
+def _ow_strs(section: dict, key: str, default: tuple[str, ...],
+             where: str | None = None) -> tuple[str, ...]:
     v = section.get(key, list(default))
     if not isinstance(v, list) or not all(isinstance(s, str) and s.strip() for s in v):
-        raise _ow_fail(key, f"must be a list of non-empty strings, not {v!r}")
+        raise _ow_fail(where or key, f"must be a list of non-empty strings, not {v!r}")
     return tuple(s.strip() for s in v)
 
 
@@ -880,9 +887,13 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
     if not isinstance(worker, dict):
         raise _ow_fail("worker", "must be a mapping")
     unknown = sorted(set(worker) - {"script", "interval", "timeout", "shared_build_cache",
-                                    "resolve_conflicts"})
+                                    "resolve_conflicts", "auto_merge"})
     if unknown:
         raise _ow_fail("worker", f"has unknown key(s): {', '.join(unknown)}")
+    auto_merge = _ow_strs(worker, "auto_merge", (), "worker.auto_merge")
+    bad = [r for r in auto_merge if not _GH_REPO.match(r)]
+    if bad:
+        raise _ow_fail("worker.auto_merge", f"entries must be owner/name: {', '.join(bad)}")
 
     limits = section.get("limits") or {}
     if not isinstance(limits, dict):
@@ -947,6 +958,7 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
                                           "worker.shared_build_cache"),
         worker_resolve_conflicts=_ow_bool(worker, "resolve_conflicts", False,
                                          "worker.resolve_conflicts"),
+        worker_auto_merge=auto_merge,
         post_register=_ow_strs(section, "post_register", ()),
         limits=lim,
         app_id=app_ids["id"],

@@ -47,6 +47,10 @@ The run itself:
   * env scrubbed of tokens and API keys (*_TOKEN, *_API_KEY, *_SECRET, ...);
   * a `gh` shim first on PATH that refuses to merge -- defence in depth only:
     the real control is a credential that cannot merge, plus branch rules;
+  * HARNESS_AUTO_MERGE (standard worker, App identity, and the repo is in
+    worker.auto_merge): the real gh's path and the paths a person must merge, as
+    JSON. The worker's own code merges with it. It removes the variable first,
+    so the agent and the gate do not get it, and their gh still refuses;
   * with the App: a token for this repo only (github_app.mint_token), in a
     0600 file the gh shim and a git credential helper read on each call,
     refreshed every 40 minutes, every one revoked at the end. git commits as
@@ -526,7 +530,8 @@ def worker_env(policy: dict[str, Any], cost_file: Path, shim_dir: Path,
     return env
 
 
-def write_shim(shim_dir: Path) -> None:
+def write_shim(shim_dir: Path) -> str:
+    """Write the shims. Returns the real gh's path, or ""."""
     real = ""
     for d in os.environ.get("PATH", "").split(os.pathsep):
         cand = Path(d) / "gh"
@@ -552,6 +557,7 @@ def write_shim(shim_dir: Path) -> None:
         tmp_link.unlink(missing_ok=True)
         tmp_link.symlink_to("dispatch")
         os.replace(tmp_link, hooks / hook)  # never missing, even while another tick writes
+    return real
 
 
 def protected_branches(rec: dict[str, Any], base: str = "") -> list[str]:
@@ -720,14 +726,19 @@ def run_cost(path: Path, name: str) -> float | None:
     return None
 
 
-def gate_wait(path: Path) -> dict[str, Any]:
-    """`gate_wait_s` from the cost file, when the standard worker wrote one."""
+def worker_fields(path: Path) -> dict[str, Any]:
+    """`gate_wait_s` and `merged` from the cost file, when the standard worker wrote them."""
     try:
         with open(path, opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as fh:
             if stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                wait = json.load(fh).get("gate_wait_s")
+                data = json.load(fh)
+                wait, merged = data.get("gate_wait_s"), data.get("merged")
+                fields: dict[str, Any] = {}
                 if isinstance(wait, (int, float)) and not isinstance(wait, bool):
-                    return {"gate_wait_s": wait}
+                    fields["gate_wait_s"] = wait
+                if isinstance(merged, dict):
+                    fields["merged"] = {k: merged.get(k) for k in ("pr", "sha", "head", "base")}
+                return fields
     except (OSError, ValueError, AttributeError):
         pass
     return {}
@@ -854,7 +865,7 @@ def main(argv: list[str]) -> int:
     with tempfile.TemporaryDirectory(prefix="watch-tick-") as tmp:
         cost_file = Path(tmp) / "cost.json"
         shim_dir = org_dir() / "shim"
-        write_shim(shim_dir)
+        real_gh = write_shim(shim_dir)
         cred: WorkerCredential | None = None
         identity: dict[str, str] = {}
         try:
@@ -882,6 +893,15 @@ def main(argv: list[str]) -> int:
             env.pop("HARNESS_WORKER_RESOLVE_CONFLICTS", None)
             if settings.worker_resolve_conflicts:
                 env["HARNESS_WORKER_RESOLVE_CONFLICTS"] = "1"
+            env.pop("HARNESS_AUTO_MERGE", None)
+            if standard and settings.auto_merges(str(rec.get("full_name") or "")):
+                if cred and real_gh:
+                    env["HARNESS_AUTO_MERGE"] = json.dumps({
+                        "gh": real_gh, "worker_script": settings.worker_script,
+                        "enablement_file": settings.enablement_file})
+                else:  # A merge must show the bot's name, never the machine user's.
+                    h.warn(f"watch-tick {name}: worker.auto_merge needs org_watch.app and gh; "
+                           "a person merges the PRs")
             env.pop("HARNESS_BUILD_CACHE_DIR", None)
             if settings.worker_shared_build_cache:
                 cache = h.harness_root() / "var" / "build-cache" / name / f"lane-{LANE}"
@@ -950,7 +970,7 @@ def main(argv: list[str]) -> int:
                         pass  # display only; a later tick removes it
             duration = round(time.monotonic() - started, 1)
             cost = run_cost(cost_file, name)
-            wait_fields = gate_wait(cost_file)
+            extra_fields = worker_fields(cost_file)
         finally:
             # Every path out -- a skip, an exception, SIGTERM -- revokes. A no-op
             # when the run's own close() already did it.
@@ -998,7 +1018,7 @@ def main(argv: list[str]) -> int:
                push_check_failures=retry.failures or None,
                identity=cred.name if cred else "machine-user",
                token_refresh_errors=(cred.refresh_errors if cred else None) or None,
-               tokens_unrevoked=unrevoked or None, **wait_fields)
+               tokens_unrevoked=unrevoked or None, **extra_fields)
     if stopped:
         raise stopped
     if timed_out:

@@ -22,6 +22,9 @@ worker's last failure report. A comment never starts a run.
 With HARNESS_WORKER_RESOLVE_CONFLICTS=1, a worker PR that conflicts with the
 base goes first: the run merges the base into its branch, the agent resolves
 it, and the same gate decides if it is pushed. It never forces a push.
+With HARNESS_AUTO_MERGE, this code (never the agent) merges a worker PR whose
+exact commit passed the gate on the current base. One merge at a time in a repo.
+If the base moved, a later tick merges the base in and gates again, with no agent.
 
 HARNESS_RUN_STATUS_FILE (optional): this run's issue and phase go there as JSON,
 for bin/agents. For display only: a write that fails never affects the run, and
@@ -49,6 +52,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 from git_fetch import locked_fetch  # noqa: E402
+from trust_surface import trusted_path  # noqa: E402
 
 # watch-tick's worker.timeout (default 1 h) is the real limit: it sends TERM to
 # the worker group, and _on_term stops the child group before cleanup below.
@@ -778,6 +782,10 @@ class Status:
         self.phase("started", f"started: {work}base `{base}`, branch `agent/issue-{self.n}`, "
                    f"run by {identity}; agent time limit {timeout / 60:g} minutes")
 
+    def report(self, text: str) -> None:
+        """Say on the issue why the gate step stopped."""
+        comment(self.n, text)
+
     def clue(self, stops: bool = False) -> str:
         """How to try again, for a stop that adds needs-human. stops: it does so at once."""
         return "\n\n" + CLUE if labels_ready and (stops or self.k >= self.maximum) else ""
@@ -1029,6 +1037,7 @@ class Job:
         self.gate_wait_s = self.gate_seconds = 0.0
         self.status: Status | None = None
         self.outcome = "worker stopped before the agent ran"
+        self.merged: dict | None = None  # the PR this run merged, for the journal
 
 
 def usage_pause(common: Path) -> Path:
@@ -1136,7 +1145,7 @@ def run_agent(job: Job, wt: Path, base: str, prompt: str, gate: str,
 def run_gate(job: Job, wt: Path, base_ref: str, gate: str,
              deadline: float | None) -> str | None:
     """The commit to push, after a passed gate (if one is set), or None (see job.outcome)."""
-    status, n = job.status, job.status.n
+    status = job.status
     # Gate only the committed tree that will be pushed, including ignored files.
     run("git", "reset", "--hard", "HEAD", cwd=wt)
     run("git", "clean", "-ffdx", cwd=wt)
@@ -1153,7 +1162,7 @@ def run_gate(job: Job, wt: Path, base_ref: str, gate: str,
             status.non_retryable = True
             # With no gate on the base, more information does not help.
             clue = "" if known.returncode else status.clue(stops=True)
-            comment(n,
+            status.report(
                 f"The worker did not push: the change edits the gate `{gate}`, or "
                 f"{base_ref} has no such gate. A person must make that change." + clue)
             return None
@@ -1187,7 +1196,7 @@ def run_gate(job: Job, wt: Path, base_ref: str, gate: str,
                     return None
                 if gate_timeout <= 0:
                     job.outcome = "gate timed out"
-                    comment(n, "The worker had no time left to run the gate.")
+                    status.report("The worker had no time left to run the gate.")
                     return None
                 gate_at = time.monotonic()
                 p = run_child(str(wt / gate), cwd=wt, env=gate_env(wt),
@@ -1195,19 +1204,19 @@ def run_gate(job: Job, wt: Path, base_ref: str, gate: str,
         except subprocess.TimeoutExpired:
             job.outcome = "gate timed out"
             status.gate(gate, "failed", time.monotonic() - gate_at)
-            comment(n, "The worker's gate timed out." + status.clue())
+            status.report("The worker's gate timed out." + status.clue())
             return None
         job.gate_seconds = time.monotonic() - gate_at
         status.gate(gate, "failed" if p.returncode else "passed", job.gate_seconds)
         if p.returncode:
             tail = "\n".join(redact(p.stdout).splitlines()[-40:])
-            comment(n, "The worker's gate failed.\n\n" + fenced(tail, 6000) + status.clue())
+            status.report("The worker's gate failed.\n\n" + fenced(tail, 6000) + status.clue())
             return None
         if (run("git", "rev-parse", "HEAD", cwd=wt).stdout.strip() != head
                 or run("git", "status", "--porcelain", cwd=wt).stdout.strip()):
             job.outcome = "gate changed the worktree or HEAD"
             status.non_retryable = True
-            comment(n,
+            status.report(
                 "The worker did not push: the gate changed the worktree or HEAD.")
             return None
     return head
@@ -1299,7 +1308,8 @@ def merge_problem(wt: Path, old: str, target: str, files: list[str]) -> str | No
 
 
 def resolve_conflict(job: Job, issue: dict, pr: dict, target: str, base: str, gate: str,
-                     deadline: float | None, tries: Tries, maximum: int) -> int:
+                     deadline: float | None, tries: Tries, maximum: int, common: Path,
+                     auto: dict | None) -> int:
     """Merge target into the PR's branch, let the agent resolve it, gate it and push it."""
     n, number = str(issue["number"]), pr["number"]
     comments, summary = issue_comments(n)
@@ -1381,7 +1391,302 @@ def resolve_conflict(job: Job, issue: dict, pr: dict, target: str, base: str, ga
     tries.update(lambda t: t.get("_conflicts", {}).pop(n, None))
     status.succeeded = True
     job.outcome = f"PR #{number}: conflicts resolved"
+    # A PR with a person's commits has no record of its old head: it stays with people.
+    if auto and tries.get("_merge", {}).get(n, {}).get("head") == old:
+        remember_merge(n, head, target, tries)
+        job.outcome += merge_after_push(job, n, number, base, common, tries, auto)
     return 0
+
+
+MERGE_TRIES = 3  # Failed merge runs of one PR before a person must act.
+MERGE_WAITS = (5, 15, 30)  # GitHub needs some seconds after a push before it can merge.
+
+
+class MergeStatus(Status):
+    """A run that only merges a green PR. It posts nothing, unless a person must act."""
+
+    def __init__(self, n: str, tries: Tries, pr: int):
+        super().__init__(n, tries, MERGE_TRIES, pr)
+        self.problem = ""  # what a person must read on the PR
+
+    def _set(self, k: int) -> None:
+        self.k = k
+        self.tries.update(lambda t: t.get("_merge", {}).get(self.n, {}).update(tries=k))
+
+    def count_try(self) -> None:
+        self.previous = self.tries.get("_merge", {}).get(self.n, {}).get("tries", 0)
+        self._set(self.previous + 1)
+
+    def give_back(self) -> None:
+        self._set(self.previous)
+
+    def clue(self, stops: bool = False) -> str:
+        return ""
+
+    def report(self, text: str) -> None:
+        self.problem = text
+
+    def finish(self, outcome: str) -> None:
+        self.local("finish")
+        print(redact(f"PR #{self.pr}: {outcome}"))
+        if self.succeeded or term_at is not None or (
+                self.k < self.maximum and not self.non_retryable):
+            return
+        ensure_labels()
+        if labels(self.n, (NEEDS_HUMAN,), force=True):
+            self._set(0)  # Without the label, the next tick tries again.
+        else:
+            forget_merge(self.n, self.tries)
+        comment(str(self.pr), f"**Agent worker** — this PR was not merged: {outcome}. Merge it "
+                f"yourself, or remove `{NEEDS_HUMAN}` from issue #{self.n} to let the worker try "
+                "again." + (f"\n\n{self.problem}" if self.problem else ""))
+
+
+def remember_merge(n: str, head: str, base: str, tries: Tries) -> None:
+    """Record that head passed the gate with the commit base merged in. Only a
+    recorded head is ever merged, so a person's later push stops the auto-merge."""
+    tries.update(lambda t: t.setdefault("_merge", {}).__setitem__(
+        n, {"head": head, "base": base, "tries": t["_merge"].get(n, {}).get("tries", 0)}))
+
+
+def forget_merge(n: str, tries: Tries) -> None:
+    tries.update(lambda t: t.get("_merge", {}).pop(n, None))
+
+
+def base_commit(common: Path, base: str) -> str:
+    """The base branch's commit on GitHub now."""
+    locked_fetch(common, lambda: run("git", "fetch", "origin", base, timeout=300,
+                                     check=False)).check_returncode()
+    return run("git", "rev-parse", f"origin/{base}").stdout.strip()
+
+
+def merge_blocked(n: str, number: int, head: str, base: str) -> str | None:
+    """Why PR number may not be merged now, from GitHub's current state, or None."""
+    pr = json.loads(run("gh", "pr", "view", str(number), "--json",
+                        PR_FIELDS + ",labels,latestReviews").stdout)
+    issue = json.loads(run("gh", "issue", "view", n, "--json", "state,labels").stdout)
+    if pr["state"] != "OPEN" or pr["isDraft"] or pr["isCrossRepository"] or pr["baseRefName"] != base:
+        return f"it is not an open, ready PR into {base}"
+    if pr["headRefOid"] != head:
+        return "its head is not the commit that passed the gate"
+    if issue["state"] != "OPEN":
+        return "its issue is closed"
+    if NEEDS_HUMAN in {label["name"] for label in pr["labels"] + issue["labels"]}:
+        return f"it has the label {NEEDS_HUMAN}"
+    if any(review["state"] == "CHANGES_REQUESTED" for review in pr["latestReviews"]):
+        return "a person requested changes"
+    return None
+
+
+def for_a_person(n: str, number: int, target: str, head: str, tries: Tries, auto: dict) -> bool:
+    """True, with a comment on the PR, when it changes files that only a person may merge."""
+    # --no-renames: a file moved out of a trusted path counts too.
+    changed = run("git", "diff", "--name-only", "--no-renames", "-z", target, head).stdout
+    files = [f for f in changed.split("\0") if f and (
+        f.startswith(".github/")
+        or trusted_path(f, auto["worker_script"], auto["enablement_file"]))]
+    if not files:
+        return False
+    forget_merge(n, tries)
+    comment(str(number), "**Agent worker** — a person must merge this PR. It changes files that "
+            "control agents or builds: " + ", ".join(f"`{f}`" for f in files[:20])
+            + (f" and {len(files) - 20} more" if len(files) > 20 else "") + ".")
+    return True
+
+
+def merge_now(job: Job, n: str, number: int, head: str, target: str, base: str, common: Path,
+              auto: dict) -> str | None:
+    """Merge head, which passed the gate on target. None when merged, else why not.
+
+    Hold the merge lock. GitHub refuses the call if the PR's head is not head."""
+    job.status.local("merge")
+    if base_commit(common, base) != target:
+        return f"{base} moved"
+    why = merge_blocked(n, number, head, base)
+    if why is not None:
+        return why
+    env = os.environ.copy()
+    if "HARNESS_WORKER_AUTH_FILE" in env:  # as the gh shim does; it refuses merges
+        env["GH_TOKEN"] = Path(env["HARNESS_WORKER_AUTH_FILE"]).read_text().strip()
+    for wait in (*MERGE_WAITS, None):
+        p = subprocess.run([auto["gh"], "api", "-X", "PUT",
+                            f"repos/{{owner}}/{{repo}}/pulls/{number}/merge",
+                            "-f", f"sha={head}", "-f", "merge_method=merge"], env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        if p.returncode == 0:
+            sha = json.loads(p.stdout)["sha"]
+            break
+        # An error answer can hide a merge that was done.
+        now = json.loads(run("gh", "pr", "view", str(number), "--json", "state,mergeCommit").stdout)
+        if now["state"] == "MERGED":
+            sha = now["mergeCommit"]["oid"]
+            break
+        code = re.search(r"HTTP (\d{3})", p.stderr or "")
+        if wait is None or not code or code[1] not in ("405", "500", "502", "503", "504"):
+            return f"GitHub refused the merge ({f'HTTP {code[1]}' if code else 'no answer'})"
+        time.sleep(float(os.environ.get("AGENT_WORKER_MERGE_WAIT", wait)))
+    job.merged = {"pr": number, "sha": sha, "head": head, "base": target}
+    try:  # A person can merge another PR between the check above and the call.
+        base_commit(common, base)
+        parent = run("git", "rev-parse", f"{sha}^1").stdout.strip()
+        if parent != target:
+            comment(str(number), f"**Agent worker** — `{base}` moved from {target} to {parent} during "
+                    "this merge. The gate did not test the combination.")
+        # watch-tick's direct-push check revokes trust for a commit with no PR. Give
+        # GitHub time to link this one before the run ends.
+        for wait in (*MERGE_WAITS, None):
+            if gh("api", f"repos/{{owner}}/{{repo}}/commits/{sha}/pulls"):
+                break
+            if wait is None:
+                print(f"agent-worker: GitHub does not link {sha} to PR #{number} yet", file=sys.stderr)
+            else:
+                time.sleep(float(os.environ.get("AGENT_WORKER_MERGE_WAIT", wait)))
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"agent-worker: PR #{number} is merged, but the check after it failed "
+              f"({type(exc).__name__})", file=sys.stderr)
+    return None
+
+
+def merge_lock(common: Path):
+    return try_lock(common / "agent-merge.lock")
+
+
+def merge_after_push(job: Job, n: str, number: int, base: str, common: Path, tries: Tries,
+                     auto: dict) -> str:
+    """Merge the PR this run just pushed, if the base did not move. Returns text for
+    the status. A failure here never fails the run: a later tick tries again."""
+    lock = None
+    try:
+        lock = merge_lock(common)
+        if lock is None:
+            return "; merge waits for another merge"
+        rec = tries.get("_merge", {})[n]
+        if for_a_person(n, number, rec["base"], rec["head"], tries, auto):
+            return "; a person must merge it"
+        why = merge_now(job, n, number, rec["head"], rec["base"], base, common, auto)
+        return f"; merged into `{base}`" if why is None else f"; not merged yet: {why}"
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        print(f"agent-worker: PR #{number} not merged yet ({type(exc).__name__})", file=sys.stderr)
+        return "; not merged yet"
+    finally:
+        if lock is not None:
+            lock.close()
+
+
+def find_merge(prs: list, order: list, base: str, tries: Tries, common: Path) -> tuple | None:
+    """(issue number, PR, base commit, locks) for the oldest PR to merge, or None.
+
+    One bad PR must not stop the tick: an error here skips only that PR.
+    """
+    tries.reload()
+    records = tries.get("_merge", {})
+    found = {pr["headRefName"]: pr for pr in prs}
+    lock = None
+    for issue in order:
+        n = str(issue["number"])
+        pr = found.get(f"agent/issue-{n}")
+        if (n not in records or pr is None or pr["mergeable"] == "CONFLICTING"
+                or NEEDS_HUMAN in {label["name"] for label in issue.get("labels", [])}):
+            continue
+        lock = lock or merge_lock(common)
+        if lock is None:
+            print("merge: another worker is doing it")
+            return None
+        claim = try_lock(claim_path(common, n))
+        if claim is None:
+            continue
+        try:
+            tries.reload()
+            rec = tries.get("_merge", {}).get(n)
+            why = "it was handled" if rec is None else merge_blocked(n, pr["number"], rec["head"], base)
+            if why is None:
+                target = base_commit(common, base)
+                if target == rec["base"]:
+                    return n, pr, target, (lock, claim)
+                if tries.get("_broken_base") == target:
+                    why = f"{base} fails its own gate"
+                else:
+                    run("git", "fetch", "origin", pr["headRefName"], timeout=300)
+                    probe = run("git", "merge-tree", "--write-tree", target, rec["head"], check=False)
+                    if probe.returncode == 0:
+                        return n, pr, target, (lock, claim)
+                    why = f"it does not merge cleanly with {base}"
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            why = f"its check failed ({type(exc).__name__})"
+        claim.close()
+        print(f"PR #{pr['number']}: not merged; {why}")
+    if lock is not None:
+        lock.close()
+    return None
+
+
+def merge_pr(job: Job, n: str, pr: dict, target: str, base: str, gate: str,
+             deadline: float | None, tries: Tries, common: Path, auto: dict) -> int:
+    """Merge a green PR. If the base moved, merge the base in and gate again first."""
+    number, branch = pr["number"], pr["headRefName"]
+    rec = tries.get("_merge", {})[n]
+    old = head = rec["head"]
+    status = job.status = MergeStatus(n, tries, number)
+    job.outcome = "the merge run failed"
+    status.count_try()
+    if target != rec["base"]:
+        status.local("setup")
+        wt = add_worktree(job, branch, old)
+        run("git", "-c", "rerere.enabled=false", "merge", "--no-ff", "-m",
+            f"Merge {base} into {branch}", target, cwd=wt, timeout=300)
+        head = run("git", "rev-parse", "HEAD", cwd=wt).stdout.strip()
+    if for_a_person(n, number, target, head, tries, auto):
+        status.succeeded = True  # A person has it now: nothing is left to try.
+        job.outcome = "a person must merge it"
+        return 0
+    if head != old:
+        if run_gate(job, wt, target, gate, deadline) is None:
+            if job.outcome == "gate failed":
+                gate_the_base(job, wt, target, base, gate, deadline, tries)
+            return 0
+        why = merge_blocked(n, number, old, base)
+        if why is not None:
+            status.give_back()
+            job.outcome = f"not merged: {why}"
+            return 0
+        job.outcome = "push failed"
+        status.local("push")
+        # Never force: git refuses this push if someone else pushed first.
+        run("git", "push", "origin", f"{head}:refs/heads/{branch}", cwd=wt, timeout=300)
+        remember_merge(n, head, target, tries)
+        report_gate_status(job, head, gate, wt)
+    job.outcome = "the merge call failed"
+    why = merge_now(job, n, number, head, target, base, common, auto)
+    if why is None:
+        status.succeeded = True
+        job.outcome = f"merged into {base}"
+    else:
+        job.outcome = f"not merged: {why}"
+        if not why.startswith("GitHub refused"):
+            status.give_back()  # The base moved, or a person holds the PR.
+    return 0
+
+
+def gate_the_base(job: Job, wt: Path, target: str, base: str, gate: str,
+                  deadline: float | None, tries: Tries) -> None:
+    """The gate failed with the base merged in. Find out which of the two is broken."""
+    status = job.status
+    problem = status.problem
+    run("git", "checkout", "-q", "--detach", target, cwd=wt)
+    if run_gate(job, wt, target, gate, deadline) is not None:
+        job.outcome = f"the gate fails with {base} merged in, and passes on {base} alone"
+        status.problem = problem
+        status.non_retryable = True
+    elif job.outcome == "gate failed":
+        # Until the base moves, no PR is gated on it again. A PR that passed the
+        # gate on this same commit still merges: it can be the fix.
+        tries.update(lambda t: t.__setitem__("_broken_base", target))
+        status.give_back()
+        job.outcome = f"{base} fails its own gate"
+        print(f"agent-worker: {base} at {target} fails its gate; auto-merge stops", file=sys.stderr)
+        comment(str(status.pr), f"**Agent worker** — auto-merge stopped in this repo: `{base}` at "
+                f"{target} fails its own gate. A person must fix it. Auto-merge starts again when "
+                f"`{base}` moves.\n\n{status.problem}")
 
 
 def main() -> int:
@@ -1390,6 +1695,7 @@ def main() -> int:
     # Out of the environment, so no child process inherits it.
     if path := os.environ.pop("HARNESS_RUN_STATUS_FILE", ""):
         run_status_file = Path(path)
+    auto_env = os.environ.pop("HARNESS_AUTO_MERGE", "")
     job = Job()
     cost_file: Path | None = None
     try:
@@ -1404,6 +1710,11 @@ def main() -> int:
                 or Path(gate).is_absolute() or gate.startswith("-")
                 or any(c.isspace() for c in gate)):
             raise ValueError("worker gate must be a relative path without '..', leading '-' or whitespace")
+        auto = json.loads(auto_env) if auto_env else None
+        if auto and not gate:
+            print("agent-worker: no gate is set, so nothing proves a PR green; auto-merge is off",
+                  file=sys.stderr)
+            auto = None
         common = Path(run("git", "rev-parse", "--git-common-dir").stdout.strip()).resolve()
         lane = worker_lane()
         worker_lock = take_lock(common, lane)  # Keep the file open (and locked) for this whole run.
@@ -1431,14 +1742,14 @@ def main() -> int:
         closed = close_merged(issues, base, merged) if house else set()
         issues = [i for i in issues if str(i["number"]) not in closed]
         listed = {str(i["number"]) for i in issues}
-        for record in ("_waiting", "_queued"):
+        for record in ("_waiting", "_queued", "_merge"):
             if house and any(n not in listed for n in tries.get(record, {})):
                 tries.update(lambda t, record=record: t.__setitem__(
                     record, {n: v for n, v in t.get(record, {}).items() if n in listed}))
         dep_states: dict[int, str] = {}
         resolve = os.environ.get("HARNESS_WORKER_RESOLVE_CONFLICTS") == "1"
         prs = gh("pr", "list", "--state", "open", "--limit", "1000",
-                 "--json", PR_FIELDS if resolve else "headRefName")
+                 "--json", PR_FIELDS if resolve or auto else "headRefName")
         busy = {pr["headRefName"] for pr in prs}
         if house and any(f"agent/issue-{n}" not in busy for n in tries.get("_conflicts", {})):
             tries.update(lambda t: t.__setitem__("_conflicts", {
@@ -1451,8 +1762,10 @@ def main() -> int:
         order = sorted(issues, key=lambda i: i["createdAt"])
         waited = 0  # Waiting issues before the pick: they count as ahead in the queue.
         # Work that is already paid for goes first; other issues may wait for it.
-        conflict = find_conflict(prs, order, base, tries, maximum, common) if resolve else None
-        for issue in order if conflict is None else []:
+        merge = find_merge(prs, order, base, tries, common) if auto else None
+        conflict = (find_conflict(prs, order, base, tries, maximum, common)
+                    if resolve and merge is None else None)
+        for issue in order if merge is None and conflict is None else []:
             n = str(issue["number"])
             branch = f"agent/issue-{n}"
             if NEEDS_HUMAN in {label["name"] for label in issue.get("labels", [])}:
@@ -1505,9 +1818,13 @@ def main() -> int:
                       file=sys.stderr)
         if house is not None:
             house.close()
+        if merge is not None:
+            n, pr, target, locks = merge  # Both locks are held until this process exits.
+            return merge_pr(job, n, pr, target, base, gate, deadline, tries, common, auto)
         if conflict is not None:
             issue, pr, target, claim = conflict  # The claim is held until this process exits.
-            return resolve_conflict(job, issue, pr, target, base, gate, deadline, tries, maximum)
+            return resolve_conflict(job, issue, pr, target, base, gate, deadline, tries, maximum,
+                                    common, auto)
         if pick is None:
             print("nothing to do")
             return 0
@@ -1561,6 +1878,10 @@ def main() -> int:
         status.local("push")
         run("git", "push", "-u", "origin", f"{head}:refs/heads/{branch}", cwd=wt, timeout=300)
         report_gate_status(job, head, gate, wt)
+        if auto:
+            # The commit the agent started from: origin/<base> can have moved since.
+            started = run("git", "merge-base", head, f"origin/{base}", cwd=wt).stdout.strip()
+            remember_merge(n, head, started, tries)
         job.outcome = "PR creation failed"
         p = run("gh", "pr", "create", "--base", base, "--head", branch,
                 "--title", redact(pick["title"]),
@@ -1568,6 +1889,8 @@ def main() -> int:
         status.succeeded = True
         pr = re.search(r"/pull/(\d+)", p.stdout)
         job.outcome = f"PR #{pr[1]} opened" if pr else "PR opened"
+        if auto and pr:
+            job.outcome += merge_after_push(job, n, int(pr[1]), base, common, tries, auto)
         return 0
     except ShortAgentBudget:
         status = job.status
@@ -1588,7 +1911,8 @@ def main() -> int:
         try:
             if cost_file is not None and job.cost is not None:
                 cost_file.write_text(json.dumps({"cost_usd": job.cost,
-                                                 "gate_wait_s": job.gate_wait_s}))
+                                                 "gate_wait_s": job.gate_wait_s,
+                                                 **({"merged": job.merged} if job.merged else {})}))
         finally:
             try:
                 if job.status is not None:
