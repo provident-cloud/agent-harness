@@ -1518,7 +1518,7 @@ try:
 
     with case("lane-invalid"):
         setup("lane-invalid")
-        p = tick(HARNESS_WORKER_LANE="4")
+        p = tick(HARNESS_WORKER_LANE="8")
         check("lane-invalid", p.returncode == 1 and "HARNESS_WORKER_LANE" in p.stderr
               and not rows("claude") and clean(), p.stderr)
 

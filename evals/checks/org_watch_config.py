@@ -86,8 +86,8 @@ refused("limits-typo", {**ON, "limits": {"daily_usd": 5}}, "org_watch.limits has
 refused("limits-negative", {**ON, "limits": {"daily_usd_global": -1}}, "org_watch.limits.daily_usd_global")
 refused("limits-zero-slots", {**ON, "limits": {"max_concurrent_ticks": 0}},
         "org_watch.limits.max_concurrent_ticks must be an integer >= 1")
-refused("limits-lanes-too-many", {**ON, "limits": {"max_parallel_workers_per_repo": 5}},
-        "org_watch.limits.max_parallel_workers_per_repo must be at most 4")
+refused("limits-lanes-too-many", {**ON, "limits": {"max_parallel_workers_per_repo": 9}},
+        "org_watch.limits.max_parallel_workers_per_repo must be at most 8")
 refused("limits-lanes-zero", {**ON, "limits": {"max_parallel_workers_per_repo": 0}},
         "org_watch.limits.max_parallel_workers_per_repo must be an integer >= 1")
 refused("not-a-mapping", ["acme"], "`org_watch:` must be a mapping")
