@@ -36,6 +36,7 @@ GENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 GENV.pop("CARGO_TARGET_DIR", None)
 GENV.pop("HARNESS_BUILD_CACHE_DIR", None)
 GENV.pop("HARNESS_WORKER_RESOLVE_CONFLICTS", None)
+GENV.pop("HARNESS_AUTO_MERGE", None)
 GENV.pop("HARNESS_GATE_SLOTS", None)
 GENV.pop("HARNESS_GATE_SLOTS_DIR", None)
 GENV.pop("HARNESS_WORKER_DEADLINE", None)
@@ -69,6 +70,32 @@ with (out / "gh.jsonl").open("a") as f:
 with (out / "events.jsonl").open("a") as f:
     f.write(json.dumps({"tool": "gh", **row}) + "\n")
 fixture = json.loads((out / "fixture.json").read_text())
+if a[:3] == ["api", "-X", "PUT"]:  # the merge: a real one, in the bare remote
+    import re, subprocess
+    assert os.environ.get("GH_TOKEN") == "acme-app-token"
+    number = re.fullmatch(r"repos/\{owner\}/\{repo\}/pulls/(\d+)/merge", a[3])[1]
+    assert "merge_method=merge" in a
+    fail = os.environ.get("TEST_MERGE_FAIL")  # an HTTP code, for each call
+    if fail:
+        print(f"gh: no (HTTP {fail})", file=sys.stderr)
+        sys.exit(1)
+    head = next(x for x in a if x.startswith("sha=")).removeprefix("sha=")
+    def g(*args):
+        return subprocess.run([os.environ["TEST_REAL_GIT"], *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+    g("fetch", "-q", "origin", "next")
+    base = g("rev-parse", "FETCH_HEAD")
+    sha = g("commit-tree", head + "^{tree}", "-p", base, "-p", head, "-m", f"Merge PR {number}")
+    g("push", "-q", "origin", f"{sha}:refs/heads/next")
+    (out / "merged.json").write_text(json.dumps({"number": int(number), "sha": sha}))
+    if os.environ.get("TEST_MERGE_LOST_ANSWER"):
+        print("gh: bad gateway (HTTP 502)", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps({"sha": sha, "merged": True}))
+    sys.exit(0)
+if a[:1] == ["api"] and a[1].endswith("/pulls") and "/commits/" in a[1]:
+    print(json.dumps([{"number": 1}]))
+    sys.exit(0)
 if a[:1] == ["api"] and "--method" not in a and "-X" not in a:  # reads
     import re
     who = re.fullmatch(r"repos/\{owner\}/\{repo\}/collaborators/([\w-]+)/permission", a[1])
@@ -161,6 +188,10 @@ elif a[:2] == ["pr", "list"] and opt("--state") == "merged":
              and ("--base" not in a or p["baseRefName"] == opt("--base"))]
     print(json.dumps(found))
 elif a[:2] == ["issue", "view"]:
+    if opt("--json") == "state,labels":
+        now = next(i for i in fixture["issues"] if str(i["number"]) == a[2])
+        print(json.dumps({"state": "OPEN", "labels": now["labels"], **fixture.get("issue_view", {})}))
+        sys.exit(0)
     assert opt("--json") == "state,stateReason"
     state = fixture.get("states", {}).get(a[2])
     if state is None:
@@ -182,7 +213,10 @@ elif a[:2] == ["pr", "view"]:
     import subprocess
     if os.environ.get("TEST_VIEW_FAIL"):
         sys.exit(1)
-    pr = dict(next(p for p in fixture["prs"] if str(p["number"]) == a[2]))
+    new = {"number": 1, "state": "OPEN", "isDraft": False, "mergeable": "UNKNOWN",  # just created
+           "baseRefName": "next", "headRefName": "agent/issue-1", "isCrossRepository": False}
+    pr = dict(next((p for p in fixture["prs"] if str(p["number"]) == a[2]), new))
+    pr.update(labels=[], latestReviews=[])
     ref = "refs/heads/" + pr["headRefName"]
     real = os.environ["TEST_REAL_GIT"]
     pr["headRefOid"] = subprocess.run([real, "ls-remote", "origin", ref], check=True,
@@ -191,6 +225,8 @@ elif a[:2] == ["pr", "view"]:
     ran = (out / "claude.jsonl").exists()
     if ran and os.environ.get("TEST_PR_MERGED"):
         pr["state"] = "MERGED"
+    if (out / "merged.json").exists():
+        pr.update(state="MERGED", mergeCommit={"oid": json.loads((out / "merged.json").read_text())["sha"]})
     print(json.dumps(pr))
     sys.stdout.flush()
     if ran and os.environ.get("TEST_RACE_VIEW") and not (out / "raced").exists():
@@ -332,6 +368,9 @@ if os.environ.get("TEST_GATE_DIRTY"):
         git("commit", "-qm", "Acme gate commit").check_returncode()
 for n in range(50):
     print(f"gate line {n}", file=sys.stderr)
+bad = os.environ.get("TEST_GATE_FAIL_FILE", "").split("=")  # "file=text": fail on that content
+if len(bad) == 2 and Path(bad[0]).exists() and bad[1] in Path(bad[0]).read_text():
+    sys.exit(1)
 sys.exit(1 if os.environ.get("TEST_GATE_FAIL") else 0)
 '''
 
@@ -1803,6 +1842,166 @@ try:
               and sorted(agent_branches()) == ["agent/issue-1", "agent/issue-2"]
               and "PR #9: skipped; another worker has issue #1" in out2
               and pushed(2) and len(pr_comments()) == 1 and clean(), err1 + err2)
+
+    # ---------------------------------------------------- auto-merge
+    AUTO = json.dumps({"gh": str(FAKEBIN / "gh"), "worker_script": ".claude/dev-loop/poll",
+                       "enablement_file": ".agent/autonomy.yaml"})
+
+    def merging(mode: str = "commit", gate: str = "scripts/gate.sh",
+                **extra: str) -> subprocess.CompletedProcess:
+        (OUT / "token").write_text("acme-app-token")
+        return tick(mode, gate, **{"HARNESS_AUTO_MERGE": AUTO, "AGENT_WORKER_MERGE_WAIT": "0", **extra})
+
+    def merges() -> list[str]:
+        return [next(x for x in a if x.startswith("sha=")).removeprefix("sha=")
+                for a in calls("api", "-X", "PUT")]
+
+    def next_parents() -> list[str]:
+        return git(BARE, "log", "-1", "--format=%P", "next").split()
+
+    def green(name: str, moved: bool = True, path: str = "", **kw: object) -> tuple[str, str]:
+        """PR #9 of issue 1, recorded green. moved: next has a later commit that merges
+        cleanly. path: the PR also changes this file. Returns the PR's head and next."""
+        kw.setdefault("mergeable", "MERGEABLE")
+        head = conflict(name, clean_merge=True, **kw)
+        if path:
+            git(REPO, "checkout", "-q", "-b", "tmp", head)
+            (REPO / path).parent.mkdir(parents=True, exist_ok=True)
+            (REPO / path).write_text("acme\n")
+            git(REPO, "add", path)
+            git(REPO, "commit", "-qm", "path")
+            git(REPO, "push", "-q", "origin", "HEAD:agent/issue-1")
+            head = git(REPO, "rev-parse", "HEAD")
+            git(REPO, "checkout", "-q", "main")
+            git(REPO, "branch", "-qD", "tmp")
+        old = git(BARE, "rev-parse", "next^")
+        if not moved:
+            git(BARE, "update-ref", "refs/heads/next", old)
+        TRIES.write_text(json.dumps({"_merge": {"1": {"head": head, "base": old, "tries": 0}}}))
+        return head, git(BARE, "rev-parse", "next")
+
+    with case("merge-new-pr"):
+        setup("merge-new-pr")
+        base = git(BARE, "rev-parse", "next")
+        p = merging()
+        head = git(BARE, "rev-parse", "agent/issue-1")
+        check("merge-new-pr", p.returncode == 0 and merges() == [head] and next_parents() == [base, head]
+              and len(rows("gate")) == 1 and "merged into `next`" in patches()[-1]
+              and label_edit(add=("agent:complete",)), p.stderr + str(patches()[-1:]))
+        check("merge-journal", json.loads(COST.read_text()).get("merged") == {
+            "pr": 1, "sha": git(BARE, "rev-parse", "next"), "head": head, "base": base},
+            COST.read_text())
+        seen = rows("claude")[0]["argv"] + rows("gate")[0]["env_keys"]
+        check("merge-env-hidden", not any("HARNESS_AUTO_MERGE" in x for x in seen))
+
+    with case("merge-off"):
+        setup("merge-off")
+        p = tick(gate="scripts/gate.sh")
+        check("merge-off", p.returncode == 0 and pushed() and not merges() and "_merge" not in tries()
+              and clean(), p.stderr)
+
+    with case("merge-needs-gate"):
+        setup("merge-needs-gate")
+        p = merging(gate="")
+        check("merge-needs-gate", p.returncode == 0 and pushed() and not merges()
+              and "auto-merge is off" in p.stderr, p.stderr)
+
+    with case("merge-new-pr-refused"):  # the run still succeeds; a later tick tries again
+        setup("merge-new-pr-refused")
+        p = merging(TEST_MERGE_FAIL="403")
+        check("merge-new-pr-refused", p.returncode == 0 and len(merges()) == 1
+              and "not merged yet: GitHub refused the merge (HTTP 403)" in patches()[-1]
+              and "1" in tries()["_merge"] and label_edit(add=("agent:complete",)), p.stderr)
+
+    with case("merge-lost-answer"):
+        setup("merge-lost-answer")
+        p = merging(TEST_MERGE_LOST_ANSWER="1")
+        check("merge-lost-answer", p.returncode == 0 and len(merges()) == 1
+              and "merged into `next`" in patches()[-1], p.stderr)
+
+    with case("merge-later-same-base"):
+        head, base = green("merge-later-same-base", moved=False)
+        p = merging()
+        check("merge-later-same-base", p.returncode == 0 and merges() == [head]
+              and next_parents() == [base, head] and not rows("gate") and not rows("claude")
+              and cost() == 0, p.stdout + p.stderr)
+
+    with case("merge-base-moved"):
+        head, base = green("merge-base-moved")
+        p = merging()
+        new = git(BARE, "rev-parse", "agent/issue-1")
+        check("merge-base-moved", p.returncode == 0 and merges() == [new] and new != head
+              and git(BARE, "log", "-1", "--format=%P", new).split() == [head, base]
+              and [r["head"] for r in rows("gate")] == [new] and next_parents() == [base, new]
+              and not rows("claude") and cost() == 0, p.stdout + p.stderr)
+
+    # A person holds the PR, or its head is not the recorded one: other work goes on.
+    red = {"latestReviews": [{"state": "CHANGES_REQUESTED"}]}
+    for name, kw in (("draft", {"view": {"isDraft": True}}), ("changes-requested", {"view": red}),
+                     ("needs-human", {"issues": human}),
+                     ("pr-label", {"view": {"labels": [{"name": "agent:needs-human"}]}}),
+                     ("other-head", {"view": {"headRefOid": "0" * 40}}),
+                     ("conflicting", {"mergeable": "CONFLICTING"})):
+        with case(f"merge-hold-{name}"):
+            green(f"merge-hold-{name}", **kw)
+            p = merging("is_error")
+            check(f"merge-hold-{name}", not merges() and not rows("gate")
+                  and agent_branches() == ["agent/issue-2"] and clean(), p.stdout + p.stderr)
+
+    for name, path in (("trusted", "scripts/helper.sh"), ("workflow", ".github/workflows/ci.yml")):
+        with case(f"merge-{name}-path"):
+            green(f"merge-{name}-path", path=path)
+            p = merging()
+            check(f"merge-{name}-path", p.returncode == 0 and not merges() and not rows("gate")
+                  and len(pr_comments()) == 1 and f"`{path}`" in pr_comments()[0]
+                  and tries()["_merge"] == {} and clean(), p.stdout + p.stderr)
+
+    with case("merge-pr-broken"):  # the gate passes on next alone
+        head, base = green("merge-pr-broken")
+        p = merging(TEST_GATE_FAIL_FILE="work.txt=acme PR side")
+        check("merge-pr-broken", p.returncode == 0 and not merges() and remote() == head
+              and [r["head"] for r in rows("gate")][1:] == [base] and len(pr_comments()) == 1
+              and "passes on next alone" in pr_comments()[0] and "gate line 49" in pr_comments()[0]
+              and label_edit(add=("agent:needs-human",)) and "_broken_base" not in tries()
+              and tries()["_merge"]["1"]["tries"] == 0 and clean(), p.stdout + p.stderr)
+
+    with case("merge-base-broken"):
+        head, base = green("merge-base-broken")
+        p = merging(TEST_GATE_FAIL="1")
+        first = len(rows("gate"))
+        check("merge-base-broken", p.returncode == 0 and not merges() and first == 2
+              and tries()["_broken_base"] == base and len(pr_comments()) == 1
+              and "auto-merge stopped" in pr_comments()[0] and never_added("agent:needs-human")
+              and clean(), p.stdout + p.stderr)
+        p = merging("is_error")  # the next tick does other work, and says nothing again
+        check("merge-base-broken-stops", len(rows("gate")) == first and len(pr_comments()) == 1
+              and agent_branches() == ["agent/issue-2"], p.stdout + p.stderr)
+
+    with case("merge-tries-used"):
+        head, base = green("merge-tries-used", moved=False)
+        for _ in range(3):
+            p = merging(TEST_MERGE_FAIL="403")
+        check("merge-tries-used", len(merges()) == 3 and len(pr_comments()) == 1
+              and label_edit(add=("agent:needs-human",)) and tries()["_merge"]["1"]["tries"] == 0,
+              p.stdout + p.stderr)
+
+    with case("merge-lock-busy"):
+        green("merge-lock-busy")
+        with (TRIES.parent / "agent-merge.lock").open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            p = merging("is_error")
+        check("merge-lock-busy", not merges() and agent_branches() == ["agent/issue-2"]
+              and "another worker is doing it" in p.stdout, p.stdout + p.stderr)
+
+    for name, known in (("recorded", True), ("person", False)):
+        with case(f"merge-resolved-{name}"):
+            old = conflict(f"merge-resolved-{name}")
+            if known:
+                TRIES.write_text(json.dumps({"_merge": {"1": {
+                    "head": old, "base": git(BARE, "rev-parse", "next^"), "tries": 0}}}))
+            p = merging("resolve", HARNESS_WORKER_RESOLVE_CONFLICTS="1")
+            check(f"merge-resolved-{name}", p.returncode == 0 and remote() != old
+                  and merges() == ([remote()] if known else []), p.stdout + p.stderr)
 
     # ---------------------------------------------------- issue comments
     BOT = "acme-worker[bot]"

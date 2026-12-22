@@ -353,6 +353,7 @@ PHASES = {
     "gate_wait": ("gate wait", "waits for a gate slot"),
     "gate": ("gate", "runs the final gate"),
     "push": ("push", "pushes, opens the PR"),
+    "merge": ("merge", "merges the PR"),
     "finish": ("finish", "reports the result"),
 }
 

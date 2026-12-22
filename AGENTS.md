@@ -38,7 +38,8 @@ is the changelog. Beyond the original design:
   cache-hit labeling in `bin/usage-report`.
 - **Unattended workers** (`bin/org-watch` → `bin/watch-tick` → `bin/agent-worker`):
   the standard worker claims one labeled issue, fixes it in a temporary worktree,
-  runs the repo's gate, and opens a PR. It never merges. Extra workers per repo
+  runs the repo's gate, and opens a PR. The agent never merges. Harness code merges
+  green PRs only in repos named in `worker.auto_merge` (off by default). Extra workers per repo
   run in lanes (`limits.max_parallel_workers_per_repo`), each its own launchd job.
   `limits.max_concurrent_gates` caps the workers' final gate runs across repos.
   The agent's own gate runs during its turn take no slot, on purpose: a wait there

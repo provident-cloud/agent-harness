@@ -81,6 +81,13 @@ refused("build-cache-config-bool", {**ON, "worker": {"shared_build_cache": "fals
         "org_watch.worker.shared_build_cache must be true or false")
 refused("resolve-conflicts-config-bool", {**ON, "worker": {"resolve_conflicts": "yes"}},
         "org_watch.worker.resolve_conflicts must be true or false")
+refused("auto-merge-not-list", {**ON, "worker": {"auto_merge": True}},
+        "org_watch.worker.auto_merge must be a list")
+refused("auto-merge-not-slug", {**ON, "worker": {"auto_merge": ["app"]}},
+        "org_watch.worker.auto_merge entries must be owner/name")
+auto = h.parse_org_watch({**ON, "worker": {"auto_merge": ["acme/App"]}})
+check("auto-merge", auto.auto_merges("acme/app") and not auto.auto_merges("acme/other")
+      and not off.auto_merges("acme/app"))
 refused("worker-typo", {**ON, "worker": {"scirpt": "x"}}, "org_watch.worker has unknown key(s): scirpt")
 refused("limits-typo", {**ON, "limits": {"daily_usd": 5}}, "org_watch.limits has unknown key(s): daily_usd")
 refused("limits-budget-type", {**ON, "limits": {"daily_budget": 0}}, "org_watch.limits.daily_budget")

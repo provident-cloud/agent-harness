@@ -227,22 +227,22 @@ class Fake(BaseHTTPRequestHandler):
         self.handle_any("DELETE")
 
 
-def config(app: bool = True) -> None:
+def config(app: bool = True, merge: str = "") -> None:
     block = f"  app:\n    id: {APP_ID}\n    installation_id: {INST_ID}\n" if app else ""
     (ROOT / "config" / "harness.yaml").write_text(
         f"version: 1\ntier: 32gb\nworkspace_root: {WS}\norg_watch:\n"
         f"  enabled: true\n  owners: [acme]\n  approvers: [alice]\n"
         f"  quarantine_dir: '{TMP / 'q'}'\n  limits:\n    max_concurrent_ticks: 1\n"
         "    daily_usd_per_repo: 10\n    daily_usd_global: 20\n    daily_runs_per_repo: 50\n"
-        + block)
+        + block + (f"  worker:\n    auto_merge: [{merge}]\n" if merge else ""))
 
 
-def state() -> None:
+def state(**policy: object) -> None:
     rec = {"name": "app", "owner": "acme", "full_name": "acme/app", "branch": "main",
            "state": "trusted", "path": str(REPO),
            "key1": {"ok": True, "policy": {"issue_authors": ["alice"], "label": "agent-ready",
                                            "max_tries_per_issue": 3, "daily_usd": 5.0,
-                                           "daily_runs": 50}},
+                                           "daily_runs": 50, **policy}},
            "key2": {"fingerprint": "f", "unprotected": False, "commit": TRUSTED}}
     STATE.write_text(json.dumps({"version": 1, "repos": {"ID-app": rec}}))
 
@@ -460,6 +460,32 @@ try:
           and not SEEN, f"exit {code} {r} calls {len(SEEN)}")
     check("no-app-no-worker-env", "HARNESS_WORKER_AUTH_FILE" not in env
           and "GIT_CONFIG_COUNT" not in env, "")
+
+    # ------------------------------------------------------------ auto-merge
+    # Only a standard worker, as the App, in a listed repo gets the real gh's path.
+    worker = ROOT / "bin" / "agent-worker"
+    worker.write_text("""#!/bin/sh
+printf '%s' "$HARNESS_AUTO_MERGE" > "$OUT/auto.txt"
+gh api -X PUT repos/acme/app/pulls/1/merge 2> /dev/null; echo $? > "$OUT/merge-exit.txt"
+echo '{"cost_usd": 0, "merged": {"pr": 1, "sha": "a", "head": "b", "base": "c", "x": "y"}}' > "$HARNESS_COST_FILE"
+""")
+    worker.chmod(0o755)
+    KEYCHAIN.write_text(json.dumps({f"agent-harness.org-watch.app/{APP_ID}":
+                                    base64.b64encode((TMP / "key.pem").read_bytes()).decode()}))
+    state(worker={"kind": "standard", "base_branch": "trunk", "gate": "scripts/gate.sh"})
+    for name, app, listed, on in (("on", True, "Acme/App", True), ("other-repo", True, "acme/x", False),
+                                  ("no-app", False, "acme/app", False)):
+        config(app=app, merge=listed)
+        reset()
+        code, err = tick(HARNESS_AUTO_MERGE="inherited")
+        got = json.loads(out("auto.txt") or "{}")
+        r = rows()[-1] if rows() else {}
+        check(f"auto-merge-{name}", code == 0 and got == ({
+            "gh": str(FAKEBIN / "gh"), "worker_script": ".claude/dev-loop/poll",
+            "enablement_file": ".agent/autonomy.yaml"} if on else {})
+            and out("merge-exit.txt").strip() == "3"  # the gh on PATH still refuses
+            and r.get("merged") == {"pr": 1, "sha": "a", "head": "b", "base": "c"}
+            and ("needs org_watch.app" in err) == (name == "no-app"), f"{got} {r} {err[-300:]}")
 
     # ------------------------------------------------------------ 7. refresh
     print("skip refresh: TOKEN_REFRESH_SECS has no override; not testable across a subprocess")

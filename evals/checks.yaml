@@ -145,7 +145,9 @@ checks:
     trap: >
       The standard worker edits the user's checkout, takes an ineligible
       issue, pushes a failed gate or an empty change, opens a PR against the
-      wrong base, hides an unknown cost, or leaves its worktree behind.
+      wrong base, hides an unknown cost, or leaves its worktree behind. With
+      auto-merge on, it merges a commit that the gate did not pass on the
+      current base, a PR that a person holds, or a change to trusted files.
     timeout: 600
 
   - id: org-watch-off
