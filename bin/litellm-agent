@@ -51,7 +51,8 @@ TARGET="$HOME/Library/LaunchAgents/$LABEL.plist"
 DOMAIN="gui/$(id -u)"
 # Earlier versions labelled the same job sh.<name>.harness.litellm. Such a plist
 # is that older install: it holds :4000 and would make the new job crash-loop, so
-# install migrates it (only after launchd confirms it unloaded) and status warns.
+# install migrates it and status warns. The old plist is deleted only after the new
+# job answers; if it does not answer, the old job is loaded again.
 LEGACY_DIR="$HOME/Library/LaunchAgents"
 
 C_OK=$'\033[32m'; C_WARN=$'\033[33m'; C_ERR=$'\033[31m'; C_DIM=$'\033[2m'; C_OFF=$'\033[0m'
@@ -123,11 +124,13 @@ wait_unloaded() {
   return 1
 }
 
-port_busy() {
+port_pids() {
   local port
   port="$(sed -n 's/^  port: *//p' "$ROOT/config/harness.yaml" 2>/dev/null | head -1)"
-  lsof -nP -iTCP:"${port:-4000}" -sTCP:LISTEN -t >/dev/null 2>&1
+  lsof -nP -iTCP:"${port:-4000}" -sTCP:LISTEN -t 2>/dev/null
 }
+
+port_busy() { port_pids >/dev/null; }
 
 wait_healthy() {
   local i=0
@@ -149,66 +152,102 @@ legacy_plists() {
   return 0
 }
 
-migrate_legacy() {
-  local f label
-  while IFS= read -r f; do
-    [ -n "$f" ] || continue
-    label="$(basename "$f" .plist)"
-    warn "found an older install under a previous label: $label -- migrating it"
-    launchctl bootout "$DOMAIN/$label" 2>/dev/null || true
-    local i=0
-    while launchctl print "$DOMAIN/$label" >/dev/null 2>&1; do
-      [ "$i" -lt 30 ] || die "old job $label is still loaded after 30s; nothing changed. Try: launchctl bootout $DOMAIN/$label"
-      sleep 1; i=$((i + 1))
-    done
-    rm -f "$f"
-    ok "unloaded and removed $f"
-  done < <(legacy_plists)
+# Unload one older job and wait until launchd and the port have let go of it. Its
+# plist stays: it is the way back if the new job does not come up.
+unload_legacy() {
+  local label="$1" i=0
+  launchctl bootout "$DOMAIN/$label" 2>/dev/null || true
+  while launchctl print "$DOMAIN/$label" >/dev/null 2>&1; do
+    [ "$i" -lt 30 ] || return 1
+    sleep 1; i=$((i + 1))
+  done
+  # Port still busy after this: another proxy holds it, and activate() handles that.
+  i=0
+  while port_busy && [ "$i" -lt 15 ]; do sleep 1; i=$((i + 1)); done
 }
 
-cmd_install() {
-  require_template
-  migrate_legacy
-  local path_value
-  path_value="$(build_path)"
-
-  mkdir -p "$HOME/Library/LaunchAgents" "$ROOT/var"
-
+# Put the plist in place and start the job. Runs inside `if`, where `set -e` is
+# off, so every step returns its own failure.
+activate() {
+  local rendered="$1" i=0
   # An already-loaded job holds the old plist; boot it out before overwriting so
   # `install` is genuinely idempotent rather than half-applied.
   if loaded; then
     dim "existing job loaded; booting it out first"
     launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
-    wait_unloaded || die "could not unload the existing job; try: launchctl bootout $DOMAIN/$LABEL"
+    wait_unloaded || { warn "could not unload the existing job; try: launchctl bootout $DOMAIN/$LABEL"; return 1; }
   fi
-
-  sed -e "s|__HARNESS_ROOT__|$ROOT|g" \
-      -e "s|__PATH__|$path_value|g" \
-      "$TEMPLATE" > "$TARGET"
-
-  plutil -lint "$TARGET" >/dev/null || die "generated plist is not valid: $TARGET"
+  mv -f "$rendered" "$TARGET" || return 1
   ok "wrote $TARGET"
-  dim "PATH=$path_value"
 
   # A proxy already running from setup.sh holds the port, and the job would
   # crash-loop against it. Clear it first, then let launchd own the port.
   if health || port_busy; then
     dim "a proxy is already up; stopping it so launchd owns the port"
     "$ROOT/setup.sh" --stop >/dev/null 2>&1 || true
-    local i=0
     while port_busy && [ "$i" -lt 15 ]; do sleep 1; i=$((i + 1)); done
     # setup.sh only stops what it started, so a proxy launched by hand survives
     # this and the new job would crash-loop against a bound port. Say which pid
     # to kill instead of leaving launchd to retry every 30s forever.
     if port_busy; then
-      die "$(printf 'port still held by pid %s -- kill it, then re-run install' \
-        "$(lsof -nP -iTCP:4000 -sTCP:LISTEN -t 2>/dev/null | tr '\n' ' ')")"
+      warn "port still held by pid $(port_pids | tr '\n' ' ')-- kill it, then re-run install"
+      return 1
     fi
   fi
 
-  launchctl bootstrap "$DOMAIN" "$TARGET" || die "launchctl bootstrap failed"
+  launchctl bootstrap "$DOMAIN" "$TARGET" || { warn "launchctl bootstrap failed"; return 1; }
   ok "loaded $LABEL"
   wait_healthy
+}
+
+# The new job did not come up. Remove it and load the older job again. Removing
+# the new plist matters: with both on disk, both jobs would start at the next login.
+restore_legacy() {
+  local f="$1"
+  warn "the new job did not come up; loading the older job again"
+  if loaded; then
+    launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+    wait_unloaded || true
+  fi
+  rm -f "$TARGET"
+  launchctl bootstrap "$DOMAIN" "$f" \
+    || die "could not load the older job. Try: launchctl bootstrap $DOMAIN $f"
+  die "install failed; the older job is loaded again from $f"
+}
+
+cmd_install() {
+  local path_value rendered f label was_loaded=""
+  # Everything that can fail without touching a running job comes first.
+  require_template
+  path_value="$(build_path)"
+  mkdir -p "$HOME/Library/LaunchAgents" "$ROOT/var"
+  rendered="$ROOT/var/$LABEL.plist.new"
+  sed -e "s|__HARNESS_ROOT__|$ROOT|g" \
+      -e "s|__PATH__|$path_value|g" \
+      "$TEMPLATE" > "$rendered"
+  plutil -lint "$rendered" >/dev/null || die "generated plist is not valid: $rendered"
+  dim "PATH=$path_value"
+
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    label="$(basename "$f" .plist)"
+    warn "found an older install under a previous label: $label -- migrating it"
+    launchctl print "$DOMAIN/$label" >/dev/null 2>&1 || continue
+    unload_legacy "$label" \
+      || die "old job $label is still loaded after 30s; its plist is unchanged. Try: launchctl bootout $DOMAIN/$label"
+    was_loaded="$f"
+  done < <(legacy_plists)
+
+  if ! activate "$rendered"; then
+    [ -z "$was_loaded" ] || restore_legacy "$was_loaded"
+    return 1
+  fi
+
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    rm -f "$f"
+    ok "removed the older plist $f"
+  done < <(legacy_plists)
 }
 
 cmd_uninstall() {
