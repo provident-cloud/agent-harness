@@ -65,7 +65,7 @@ usage: bin/issue-watch <command> [options]
           [--managed-by org-watch]   run the script through bin/watch-tick (org watch's
                                      gates: STOP, trust, budget, slots, scrubbed env)
           --script @standard        standard worker; requires --managed-by org-watch
-          --lane N                  an extra lane (1-3) of a standard worker: watch
+          --lane N                  an extra lane (1-7) of a standard worker: watch
                                     <name>+laneN, HARNESS_WORKER_LANE=N, log launchd.laneN.log
   uninstall (--repo <path> | --name <watch>)
   start|stop|restart --name <watch>
@@ -192,8 +192,8 @@ cmd_install() {
   fi
   case "$lane" in
     '') ;;
-    1|2|3) [ "$script" = @standard ] || die "--lane requires --script @standard" ;;
-    *) die "--lane takes 1, 2 or 3 (lane 0 is the watch without --lane)" ;;
+    [1-7]) [ "$script" = @standard ] || die "--lane requires --script @standard" ;;
+    *) die "--lane takes 1 to 7 (lane 0 is the watch without --lane)" ;;
   esac
   repo="$(cd "$repo" 2>/dev/null && pwd)" || die "no such directory: $repo"
   [ -n "$name" ] || name="$(basename "$repo")"

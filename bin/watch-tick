@@ -62,7 +62,7 @@ The run itself:
   * HARNESS_RUN_STATUS_FILE (standard worker only): var/org-watch/run-status/
     <run_id>.json, where the worker keeps its issue and phase for bin/agents.
     For display only: no gate reads it. Removed when the run ends;
-  * HARNESS_WORKER_LANE: this job's lane (0-3), from the launchd job. Lane N
+  * HARNESS_WORKER_LANE: this job's lane (0-7), from the launchd job. Lane N
     runs only while N < the repo's worker lanes (h.worker_lanes); a lane above
     that is deferred. Each lane is its own tick, journal row (`lane`) and slot.
 

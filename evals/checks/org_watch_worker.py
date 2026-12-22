@@ -87,6 +87,12 @@ if a[:2] == ["issue", "edit"] and "--remove-label" in a and "agent:running" in o
         os.kill(os.getppid(), signal.SIGTERM)
         time.sleep(0.1)
         os.kill(os.getppid(), signal.SIGTERM)
+select = os.environ.get("TEST_SELECT", "")  # "<fail|hang>-<issue|pr>", while it picks an issue
+if select and a[:2] == [select.split("-")[1], "list"] and "agent:running" not in a:
+    if select.startswith("hang"):
+        time.sleep(30)
+    print("net/http: TLS handshake timeout", file=sys.stderr)
+    sys.exit(1)
 if a[:2] in (["issue", "list"], ["pr", "list"]):
     limit = "1" if "--head" in a else "1000"
     if "--state" in a and opt("--state") == "merged":
@@ -852,7 +858,38 @@ try:
             p = subprocess.run(["uv", "run", "--quiet", "--script", str(TARGET / "bin/agent-worker")],
                                cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
             check(f"base-{name}-refused", p.returncode == 1 and "HARNESS_BASE_BRANCH" in p.stderr
-                  and not COST.exists() and not TRIES.exists() and clean(), p.stderr)
+                  and cost() == 0 and not TRIES.exists() and clean(), p.stderr)
+
+    # No agent started, so the cost is a known 0: a network fault must not spend the day.
+    for kind in ("issue", "pr"):
+        with case(f"select-fails-{kind}"):
+            setup(f"select-fails-{kind}")
+            p = tick(TEST_SELECT=f"fail-{kind}")
+            check(f"select-fails-{kind}", p.returncode == 1 and "TLS handshake timeout" in p.stderr
+                  and cost() == 0 and not rows("claude") and not TRIES.exists() and clean(), p.stderr)
+
+    with case("term-before-agent"):
+        setup("term-before-agent")
+        with worker(TEST_SELECT="hang-pr") as proc:
+            wait_for(lambda: calls("pr", "list"))
+            proc.send_signal(signal.SIGTERM)
+            stdout, stderr = proc.communicate(timeout=10)
+        check("term-before-agent", proc.returncode == 1 and cost() == 0
+              and not rows("claude") and clean(), stderr)
+
+    # A launch that raises is unknown: nothing proves that no agent ran.
+    with case("launch-fails"):
+        setup("launch-fails")
+        tools = OUT / "bin"
+        tools.mkdir()
+        for tool in ("gh", "git"):
+            (tools / tool).symlink_to(FAKEBIN / tool)
+        path = f"{tools}:/usr/bin:/bin"
+        assert shutil.which("claude", path=path) is None  # never the real one
+        with worker(PATH=path) as proc:
+            stdout, stderr = proc.communicate(timeout=30)
+        check("launch-fails", proc.returncode == 1 and "claude" in stderr and tries()["1"] == 1
+              and not COST.exists() and clean() and stopped(), stderr)
 
     for name, gate in (("absolute", "/tmp/gate"), ("parent", "scripts/../gate"),
                        ("option", "-gate"), ("space", "scripts/my gate")):
@@ -1518,7 +1555,7 @@ try:
 
     with case("lane-invalid"):
         setup("lane-invalid")
-        p = tick(HARNESS_WORKER_LANE="4")
+        p = tick(HARNESS_WORKER_LANE="8")
         check("lane-invalid", p.returncode == 1 and "HARNESS_WORKER_LANE" in p.stderr
               and not rows("claude") and clean(), p.stderr)
 
@@ -1656,6 +1693,12 @@ try:
             check(f"conflict-{name}", p.returncode == 0 and remote() == git(BARE, "rev-parse", "person")
                   and "got a new commit" in patches()[-1] and tries()["_conflicts"] == {"1": 0}
                   and not pr_comments() and never_added("agent:needs-human") and clean(), p.stderr)
+
+    with case("conflict-no-cost"):
+        old = conflict("conflict-no-cost")
+        p = resolve("crash")
+        check("conflict-no-cost", p.returncode == 1 and len(rows("claude")) == 1
+              and not COST.exists() and remote() == old and clean(), p.stderr)
 
     with case("conflict-last-try"):
         old = conflict("conflict-last-try")
