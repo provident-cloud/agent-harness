@@ -15,7 +15,7 @@ const Key: React.FC<{ x: number; y: number; delay: number; label: string }> = ({
   const done = turn >= 0.99;
   const col = done ? C.accent : C.ink;
   return (
-    <div style={{ position: "absolute", left: x - 160, top: y - 90, width: 320, textAlign: "center", ...a }}>
+    <div style={{ position: "absolute", left: x - 240, top: y - 90, width: 480, textAlign: "center", ...a }}>
       <svg width={320} height={120} viewBox="0 0 320 120">
         <g transform={`translate(${turn * 24} 0)`}>
           <circle cx={90} cy={60} r={34} fill="none" stroke={col} strokeWidth={12} />
@@ -45,8 +45,8 @@ export const SafetyScene: React.FC = () => {
   return (
     <Stage>
       <Title text="Safe by default" />
-      <Key x={330} y={340} delay={12} label="Person 1 approves" />
-      <Key x={330} y={590} delay={s(1.6)} label="Person 2 approves" />
+      <Key x={330} y={340} delay={12} label="Approval 1: in the repo" />
+      <Key x={330} y={590} delay={s(1.6)} label="Approval 2: on the computer" />
       {/* gate: frame and two doors */}
       <div style={{ position: "absolute", left: GX - 160, top: GY - 170, width: 320, height: 340, overflow: "hidden", ...gate }}>
         <div style={{ position: "absolute", inset: 0, border: `6px solid ${C.ink}`, borderRadius: 12 }} />
@@ -84,7 +84,7 @@ export const SafetyScene: React.FC = () => {
         duration={SAFETY_LEN}
         cues={[
           { from: 0, text: "Teams can let it fix simple issues without supervision." },
-          { from: s(3.3), text: "It starts only after two people approve, and a person always merges the work." },
+          { from: s(3.3), text: "It starts only after two separate approvals, and a person always merges the work." },
         ]}
       />
     </Stage>

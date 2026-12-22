@@ -484,7 +484,7 @@ repo revokes trust at the next tick after the merge. Run `trust` again then.
    ```
 
    This writes `.agent/autonomy.yaml`, the skill `.claude/skills/plan-issues/SKILL.md`,
-   and `.github/ISSUE_TEMPLATE/agent-task.md` on the branch `agent/enable-autonomy`.
+   `.github/ISSUE_TEMPLATE/agent-task.md` and `CONTRIBUTING.md` on the branch `agent/enable-autonomy`.
    It selects the standard worker. It never commits. Read the files and edit them.
    It writes only what is missing; with nothing missing it does not make a branch.
    Use `--custom-poll` to also write an example poll and select the script worker.
