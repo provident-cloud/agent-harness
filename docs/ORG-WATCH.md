@@ -205,6 +205,11 @@ PR, a merged work PR, the `agent:needs-human` label, no tries left, or a
 `Depends on` issue that is not done. With no issue to work on, it exits with
 cost 0.
 
+If the repo uses [build rounds](#build-rounds), an issue also needs a
+`Build round` line. Agents then start from the round branch. In the sections on
+auto-close, merge conflicts and auto-merge, read "base branch" as the round
+branch, and "gate" as `check`.
+
 ### Dependencies and auto-close
 
 **Auto-close.** At the start of each tick, the worker looks at the ready issues
@@ -223,6 +228,7 @@ It takes the issue only when each issue on those lines is done:
 | `Depends on #D` is... | Done? |
 |---|---|
 | `agent/issue-D` PR merged into the base branch | Yes |
+| With [build rounds](#build-rounds): its PR merged into the active round branch | Yes |
 | #D closed as completed | Yes |
 | #D open, or its PR merged into another branch | No: the issue waits |
 | #D closed as not planned or as a duplicate | No: a person must edit the line |
@@ -232,6 +238,10 @@ The line takes `#N` refs, separated by commas, spaces or "and". Markdown and a
 list dash are allowed (`- **Depends on:** #12, #15`). An empty line, `Depends on
 #`, `none` or `-` means no dependencies. Any other text on the line, such as
 `owner/repo#N`, a URL or words, stops the issue (fail closed).
+
+With build rounds, an issue can depend on an issue in the same round, or on work
+that is in the base branch. Do not make it depend on an issue in a later round:
+only one round is active at a time.
 
 A waiting issue uses no try and gets no label. The worker goes on to the next
 oldest issue. It comments once on the waiting issue with the reason. It
@@ -287,7 +297,8 @@ in total. Other fetch errors fail on the first attempt.
 Set `limits.max_concurrent_gates` from 1 to 8. The default is 1. Standard
 workers in all repos share these slots. Only the worker's own gate run takes a
 slot. On a new issue the agent can still run the gate to test its fix; those
-runs do not take a slot. In a conflict run the agent does not run the gate.
+runs do not take a slot. If the repo sets `worker.check`, the agent runs that
+instead of the gate. In a conflict run the agent does not run the gate.
 Watch-tick passes the count in `HARNESS_GATE_SLOTS` and the lock directory in
 `HARNESS_GATE_SLOTS_DIR` (`var/gate-slots` under the harness root). Manual
 runs without these variables skip the semaphore.
@@ -305,10 +316,13 @@ Set `org_watch.worker.shared_build_cache` to `true` to reuse Cargo build output.
 It defaults to `false` because a run can leave build output that a later run uses.
 When enabled, watch-tick creates `var/build-cache/<repo>/lane-<N>` under the
 harness root and passes its path in `HARNESS_BUILD_CACHE_DIR`. If the worktree
-has a top-level `Cargo.toml`, Claude and the gate use that path as
-`CARGO_TARGET_DIR`. To clear a lane's cache, delete its directory while the lane
-is idle. If watch-tick cannot create the directory, it skips the run and records
-the error.
+has a top-level `Cargo.toml`, the worker links `<worktree>/target` to that path.
+So tools that read files from `target/` find the new build. Git must ignore the
+link: use `/target` or `target` in `.gitignore`. The pattern `target/` matches
+only a directory, not a link. If git does not ignore the link, the worker removes
+it. `CARGO_TARGET_DIR` always names the cache path. To clear a lane's cache, delete its
+directory while the lane is idle. If watch-tick cannot create the directory, it
+skips the run and records the error.
 
 ### Merge conflicts
 
@@ -400,6 +414,99 @@ Limits: the gate is the only test. The App cannot read GitHub checks, so the
 worker does not wait for other CI. A PR can weaken the tests that judge it. A
 person can merge another PR in the seconds during a merge; the worker then
 comments that the combination was not tested.
+
+### Build rounds
+
+By default the gate runs for every worker PR. When the gate is slow, tests take
+most of the worker time. In a **build round**, worker PRs merge into a round
+branch with no test run. The full gate runs once, on the whole round. Then the
+round merges into the base branch. The harness does not merge a round with a red
+gate.
+
+A repo turns this on with `rounds: required` in its enablement file. It needs
+`kind: standard`, `check` and `gate`. It also needs [auto-merge](#auto-merge) on
+for the repo, because the harness code does the merges.
+
+```yaml
+worker:
+  kind: standard
+  base_branch: next
+  gate: scripts/gate.sh     # the full tests, once for each round
+  check: scripts/check.sh   # a fast compile check, for each PR
+  rounds: required
+```
+
+Each issue names its round on one line: `Build round: rate-limits`. A name has
+`a-z`, `0-9` and `-`, and at most 40 characters. The branch is `round/<name>`.
+If the line is missing or the name is bad, the worker comments once and the
+issue waits.
+
+1. One round is active in each repo: the round of the oldest issue that can start.
+   A round with merged PRs stays active until it is in the base branch. If the
+   branch does not exist, the worker makes it from the base branch.
+2. Agents start from the round branch, and their PRs target it.
+3. Before a PR merges into the round, the harness runs `check`, not the gate.
+   Code that does not compile would stop all the other agents.
+4. When the PR merges into the round, the worker closes the issue.
+5. When the round is due, no new issue starts. Agents that run finish and merge
+   first, so a round can be a little larger than `round_size`.
+6. The worker merges the base branch into the round and runs the gate. If the
+   base moves during the gate, it does this step again.
+7. The round goes to the base branch in its own PR, `round/<name>` to the base.
+   When the gate is green, the worker merges it and deletes the round branch. It
+   keeps the branch while an open PR targets it. If
+   issues with that name are left, the same name starts again from the new base.
+
+**When the gate runs.** The round is due at the first of these. The settings are
+in `config/harness.yaml`, under `org_watch.worker`:
+
+| Trigger | Setting | Default |
+|---|---|---|
+| PRs merged into the round | `round_size` | 8 |
+| Changed lines in the round (added + deleted) | `round_lines` | 5000 |
+| Hours since the first PR merged into the round | `round_hours` | 4 |
+| Nothing can start, nothing runs, and at least 1 PR is merged | none | Always on |
+
+`0` turns off one of the first three. With no merged PR there is no clock and no
+gate run. These settings need no signed commit. The values come from git, so a
+restart does not lose them. The worker looks at them on each tick.
+
+**Example.** In `acme/app`, issues #41, #42 and #43 have the line
+`Build round: rate-limits`. #43 also has `Depends on #41`.
+
+1. The worker makes `round/rate-limits` from `next`. Two lanes take #41 and #42.
+2. The PR for #41 passes `check` and merges into the round. #41 closes, and #43
+   can start. The PRs for #42 and #43 merge in the same way.
+3. No issue is left and nothing runs, so the round is due with 3 PRs. The worker
+   merges `next` in and runs the gate once.
+4. The gate is green. The round merges into `next`, and its branch is deleted.
+
+**Red round.** If the gate fails, one fix agent gets the log and the history of
+the round. Then the gate runs again. After 3 red gates, the worker adds
+`agent:needs-human` to the round PR and comments there. The base branch does not
+get the round, and no new issue starts in the repo. Remove the label to let the
+worker try again, or merge the PR yourself. The same stop occurs when the base
+branch does not merge cleanly into the round, and when three pushes or merges of
+the round are refused.
+
+**When a person must act.**
+
+- An issue with `agent:needs-human` does not hold its round. It goes into a later
+  run of the same round name.
+- A `round/` branch with no worker PR in it belongs to a person. The worker does
+  not merge or delete it.
+- A PR that changes the trust surface or `.github/` needs a person, both into the
+  round and from the round into the base branch.
+
+**Turn it on**, in this order:
+
+1. Make sure that auto-merge is on for the repo, and that the `check` script is
+   on the base branch.
+2. Let the open worker PRs into the base branch finish.
+3. Add a `Build round:` line to each open issue with the ready label.
+4. As an approver, set `check` and `rounds: required` in the enablement file, in
+   a signed commit on the default branch. This changes the trust surface: run
+   `bin/org-watch trust --repo NAME` again if the repo is no longer trusted.
 
 ### What the issue shows
 
@@ -523,7 +630,9 @@ Set these keys in the signed enablement file:
 |---|---|---|
 | `kind` | `standard` uses the harness worker. `script` uses the repo poll. | No `worker` block means `script`. A block must name its kind. |
 | `base_branch` | Branch to start from and target with the PR. Standard only. | The trusted branch. |
-| `gate` | Repo-relative executable that must exit 0 before push. Standard only. | No gate. |
+| `gate` | Repo-relative executable that must exit 0 before push. With `rounds`, it runs once for each round instead. Standard only. | No gate. |
+| `check` | Repo-relative script for a fast compile check. The agent runs it instead of the gate. `<check> <test name>` can also run one test; this is optional for the script. Standard only. | No check: the agent can run the gate. |
+| `rounds` | `required` turns on [build rounds](#build-rounds). Needs `kind: standard`, `check` and `gate`. | Off. |
 
 For example:
 
@@ -533,6 +642,8 @@ worker:
   base_branch: next
   gate: scripts/gate.sh
 ```
+
+With `check` and no `rounds`, the worker still runs the gate before each push.
 
 To move from a custom poll, set `worker.kind: standard` in the enablement file.
 Set the base and gate if needed. Delete the poll. An approver must commit the
@@ -545,7 +656,8 @@ with that in mind. The repo's trust fingerprint does not cover harness code.
 ### Writing issues for the worker
 
 One issue gives one goal, one branch and one PR. The agent reads only its own
-issue and the [comments](#issue-comments) of people with write access. It has file tools, git commit and the gate. It has no MCP servers, no
+issue and the [comments](#issue-comments) of people with write access. It has file tools, git commit and the gate
+(or `check`, if the repo sets it). It has no MCP servers, no
 other models and no network tools. One `worker.timeout` (default 1 h) covers the
 agent and the gate together. An issue that asks for several PRs, a plan, or
 another tool stops with `agent:needs-human`.
@@ -578,6 +690,9 @@ completed. `agent:complete` means only that a PR is open. After a merge into the
 base branch, the worker closes the issue. See
 [Dependencies and auto-close](#dependencies-and-auto-close) for the rules and
 the fail-closed cases.
+
+If the repo sets `rounds: required`, each issue also needs the line
+`Build round: <name>`. Use one round for one plan. See [Build rounds](#build-rounds).
 
 The skill file is in the trust surface (`.claude/*`). Adding it to a trusted
 repo revokes trust at the next tick after the merge. Run `trust` again then.

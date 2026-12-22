@@ -79,6 +79,14 @@ refused("script-escapes", {**ON, "worker": {"script": "../evil"}}, "org_watch.wo
 refused("script-absolute", {**ON, "worker": {"script": "/tmp/evil"}}, "org_watch.worker.script must be a path inside")
 refused("build-cache-config-bool", {**ON, "worker": {"shared_build_cache": "false"}},
         "org_watch.worker.shared_build_cache must be true or false")
+check("round-defaults", (off.worker_round_size, off.worker_round_lines, off.worker_round_hours) == (8, 5000, 4))
+for key in ("round_size", "round_lines", "round_hours"):
+    disabled = h.parse_org_watch({"worker": {key: 0}})
+    check(f"{key}-disabled", getattr(disabled, f"worker_{key}") == 0)
+    invalid = [True, -1, "2", None]
+    invalid += [float("nan"), float("inf"), float("-inf")] if key == "round_hours" else [1.5]
+    for value in invalid:
+        refused(f"{key}-rejects-{value!r}", {"worker": {key: value}}, f"worker.{key}")
 refused("resolve-conflicts-config-bool", {**ON, "worker": {"resolve_conflicts": "yes"}},
         "org_watch.worker.resolve_conflicts must be true or false")
 refused("auto-merge-not-list", {**ON, "worker": {"auto_merge": True}},
@@ -214,17 +222,19 @@ try:
 
     base = "version: 1\nteam: acme\ntier: 32gb\n"
     good = base + ("org_watch:\n  enabled: false\n  owners: [acme]\n"
-                   "  approvers: [alice, bob]\n  interval: 600\n")
+                   "  approvers: [alice, bob]\n  interval: 600\n"
+                   "  worker: {round_size: 3, round_lines: 0, round_hours: 0.5}\n")
 
     p = init(good, "--print-answers")
     check("print-answers-keeps-block", p.returncode == 0 and "approvers:" in p.stdout
-          and "interval: 600" in p.stdout, p.stderr[-400:])
+          and "interval: 600" in p.stdout and "round_hours: 0.5" in p.stdout, p.stderr[-400:])
 
     p = init(good)
     written = h.load_yaml(root / "config" / "harness.yaml", default={}) if p.returncode == 0 else {}
     ow = (written or {}).get("org_watch") or {}
     check("init-writes-block", p.returncode == 0 and ow.get("approvers") == ["alice", "bob"]
-          and ow.get("interval") == 600, p.stderr[-400:])
+          and ow.get("interval") == 600
+          and ow.get("worker") == {"round_size": 3, "round_lines": 0, "round_hours": 0.5}, p.stderr[-400:])
 
     p = init(base, "--force")
     check("init-absent-stays-absent", p.returncode == 0

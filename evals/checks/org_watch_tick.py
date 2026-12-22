@@ -221,7 +221,7 @@ try:
     reset()
     before = time.time()
     code, err = tick(TEST_COST="0.5", TEST_EXIT="3", HARNESS_WATCH_TICK_TIMEOUT="90",
-                     HARNESS_BUILD_CACHE_DIR="inherited",
+                     HARNESS_BUILD_CACHE_DIR="inherited", HARNESS_ROUND_LIMITS="inherited",
                      HARNESS_WORKER_RESOLVE_CONFLICTS="1")
     after = time.time()
     env = (OUT / "env.txt").read_text() if (OUT / "env.txt").exists() else ""
@@ -243,6 +243,7 @@ try:
     check("env-scrubbed", env and "ghp_secret" not in env and "sk-x" not in env
           and "MY_SECRET" not in env, env[:300])
     check("env-script-no-run-status", "HARNESS_RUN_STATUS_FILE" not in env)
+    check("script-no-round-limits", ran() and "HARNESS_ROUND_LIMITS=" not in env)
     check("env-has-policy", "HARNESS_UNATTENDED=1" in env and '"label": "agent-ready"' in env)
     check("shim-refuses-merge", (OUT / "merge-exit.txt").read_text().strip() == "3")
     p = subprocess.run([str(ROOT / "bin" / "watch-tick"), str(REPO), "../../escape"],
@@ -775,6 +776,7 @@ Path(os.environ["OUT"], "standard.json").write_text(json.dumps({
     "status": os.environ.get("HARNESS_RUN_STATUS_FILE"), "marker": marker,
     "cwd": os.getcwd(), "argv": sys.argv, "base": os.environ["HARNESS_BASE_BRANCH"],
     "lane": os.environ.get("HARNESS_WORKER_LANE"),
+    "round_limits": json.loads(os.environ.get("HARNESS_ROUND_LIMITS", "null")),
     "policy": json.loads(os.environ["HARNESS_POLICY"])}))
 Path(os.environ["HARNESS_COST_FILE"]).write_text('{"cost_usd": 0.25, "gate_wait_s": 2.5}')
 ''')
@@ -786,7 +788,7 @@ Path(os.environ["HARNESS_COST_FILE"]).write_text('{"cost_usd": 0.25, "gate_wait_
     for f in (old, recent):
         f.write_text("{}")
     os.utime(old, (time.time() - 2 * 86400,) * 2)
-    code, err = tick(".claude/dev-loop/poll")
+    code, err = tick(".claude/dev-loop/poll", HARNESS_ROUND_LIMITS="{}")
     result = json.loads((OUT / "standard.json").read_text()) if (OUT / "standard.json").exists() else {}
     check("standard-runs-harness-worker", code == 0 and not ran()
           and result.get("cwd") == str(REPO) and result.get("argv") == [str(worker_path)]
@@ -798,6 +800,7 @@ Path(os.environ["HARNESS_COST_FILE"]).write_text('{"cost_usd": 0.25, "gate_wait_
     check("run-status-cleaned", [f.name for f in status_dir.iterdir()] == ["recent.json"],
           str(list(status_dir.iterdir())))
     check("standard-base-defaults-to-trusted", result.get("base") == "main", str(result))
+    check("standard-no-round-limits", result and result["round_limits"] is None, str(result))
     check("lane-zero-by-default", result.get("lane") == "0" and "lane" not in rows()[-1],
           f"{result} {rows()[-1:]}")
     standard()
@@ -831,11 +834,15 @@ Path(os.environ["HARNESS_COST_FILE"]).write_text('{"cost_usd": 0.25, "gate_wait_
           and "HARNESS_WORKER_LANE must be 0 to 7" in rows()[-1].get("reason", ""), err[-300:])
     config()
     poll.unlink()
-    standard({"kind": "standard", "base_branch": "release", "gate": "scripts/gate.sh"})
-    code, err = tick()
+    with (ROOT / "config" / "harness.yaml").open("a") as f:
+        f.write("  worker: {round_size: 2, round_lines: 0, round_hours: 0.5}\n")
+    standard({"kind": "standard", "base_branch": "release", "gate": "scripts/gate.sh",
+              "check": "scripts/check", "rounds": "required"})
+    code, err = tick(HARNESS_ROUND_LIMITS="{}")
     result = json.loads((OUT / "standard.json").read_text()) if (OUT / "standard.json").exists() else {}
     check("standard-missing-poll-runs", code == 0 and not ran() and result.get("base") == "release",
           f"{result} {err[-300:]}")
+    check("standard-round-limits", result.get("round_limits") == {"size": 2, "lines": 0, "hours": 0.5})
     (REPO / ".agent").mkdir(exist_ok=True)
     enable = REPO / ".agent" / "autonomy.yaml"
     enable.write_text("enabled: true\n")
@@ -851,7 +858,9 @@ Path(os.environ["HARNESS_COST_FILE"]).write_text('{"cost_usd": 0.25, "gate_wait_
           and not (OUT / "standard.json").exists(), str(rows()[-1:]))
     git("reset", "-q", "--hard", TRUSTED)
     for bad in (None, [], "standard", {}, {"kind": "other"}, {"kind": []},
-                {"kind": "standard", "base_branch": 3}, {"kind": "standard", "gate": None}):
+                {"kind": "standard", "base_branch": 3}, {"kind": "standard", "gate": None},
+                {"kind": "standard", "check": False}, {"kind": "standard", "rounds": 1},
+                {"kind": "standard", "rounds": "optional"}):
         standard(bad)
         check(f"standard-bad-worker-{bad!r}", refused("bad worker policy")
               and not (OUT / "standard.json").exists(), str(rows()[-1:]))
@@ -890,17 +899,24 @@ Path(os.environ["HARNESS_COST_FILE"]).write_text('{"cost_usd": 0.25, "gate_wait_
     pol = h.parse_enablement(data, settings)
     check("enablement-legacy", pol.worker_kind == "script"
           and pol.to_dict()["worker"] == {"kind": "script", "base_branch": "", "gate": ""}
-          and h.worker_of({}) == pol.to_dict()["worker"])
+          and h.worker_of({}) == {**pol.to_dict()["worker"], "check": "", "rounds": ""})
     worker = {"kind": "standard", "base_branch": "next", "gate": "scripts/gate.sh"}
     check("enablement-standard", h.parse_enablement({**data, "worker": worker}, settings).to_dict()["worker"] == worker)
+    with_check = {**worker, "check": "scripts/check"}
+    check("enablement-check-only", h.parse_enablement({**data, "worker": with_check}, settings).to_dict()["worker"]
+          == with_check)
     bad_workers = [None, [], "standard", {}, {"kind": "other"}, {"kind": "standard", "unknown": 1},
                    {"kind": "script", "base_branch": ""}, {"kind": "script", "gate": ""},
-                   {"kind": "standard", "base_branch": None}, {"kind": "standard", "gate": 3}]
+                   {"kind": "standard", "base_branch": None}, {"kind": "standard", "gate": 3},
+                   {"kind": "script", "check": ""}, {**with_check, "rounds": ""},
+                   {**worker, "rounds": "required"}, {**with_check, "gate": "", "rounds": "required"},
+                   {**with_check, "kind": "script", "rounds": "required"}]
     for base in ("a..b", "a b", "-next", "a:b", "a~b", "a^b", "a?b", "a*b", "a[b", "a\\b",
                  "a" * 101, "a\tb", "a\nb", "/a", "a/", "a.", "a//b", "a/.b", "a.lock", "@", "HEAD", "a@{b"):
         bad_workers.append({"kind": "standard", "base_branch": base})
     for gate in ("/gate.sh", "a/../gate", "a..b", "a b", "a\tb", "a\nb", "-gate", "a" * 201):
         bad_workers.append({"kind": "standard", "gate": gate})
+        bad_workers.append({"kind": "standard", "check": gate})
     for bad in bad_workers:
         try:
             h.parse_enablement({**data, "worker": bad}, settings)
