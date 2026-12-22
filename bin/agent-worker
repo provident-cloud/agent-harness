@@ -24,6 +24,8 @@ With HARNESS_WORKER_RESOLVE_CONFLICTS=1, a worker PR that conflicts with the
 base goes first: the run merges the base into its branch, the agent resolves
 it, and the same gate decides if it is pushed. It never forces a push. Only the
 worker runs the gate there; after a red gate the agent gets one chance to fix it.
+With HARNESS_BUILD_CACHE_DIR, a Cargo worktree's `target` is a link to that
+directory if git ignores the link; else CARGO_TARGET_DIR names it.
 With HARNESS_AUTO_MERGE, this code (never the agent) merges a worker PR whose
 exact commit passed the gate on the current base. One merge at a time in a repo.
 If the base moved, a later tick merges the base in and gates again, with no agent.
@@ -1021,11 +1023,31 @@ def run_child(*args: str, cwd: Path, timeout: float, env: dict | None = None,
         live_child = None
 
 
+def link_target(wt: Path, cache: str) -> bool:
+    """Make <wt>/target a link to the cache: a repo can load build output by that path.
+
+    False, with no link left, when target is something else or git does not ignore the
+    link. Call it before each child: run_gate's clean removes the link (never its content)."""
+    link = wt / "target"
+    if not (link.is_symlink() and os.readlink(link) == cache):
+        if os.path.lexists(link) or not Path(cache).is_dir():
+            return False
+        link.symlink_to(cache)
+    # Ask with the link in place: the pattern `target/` matches only a real directory.
+    if run("git", "check-ignore", "-q", "target", cwd=wt, check=False).returncode == 0:
+        return True
+    link.unlink()
+    return False
+
+
 def build_env(wt: Path) -> dict:
     env = os.environ.copy()
     cache = env.get("HARNESS_BUILD_CACHE_DIR")
     if cache and (wt / "Cargo.toml").is_file():
-        env["CARGO_TARGET_DIR"] = cache
+        if link_target(wt, cache):
+            env.pop("CARGO_TARGET_DIR", None)  # It would send the build past the link.
+        else:
+            env["CARGO_TARGET_DIR"] = cache
     return env
 
 
