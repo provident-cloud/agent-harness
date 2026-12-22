@@ -1191,7 +1191,8 @@ try:
         "    (wt / 'scripts/check.sh').write_text('#!/bin/sh')\n"
         "    subprocess.run(['git', 'commit', '-qam', 'Loosen the acme check'], cwd=wt, check=True)\n"
         "try:\n"
-        "    head = w.run_gate(job, wt, 'origin/next', sys.argv[3], None, kind='check')\n"
+        "    job.kind = 'check'\n"
+        "    head = w.run_gate(job, wt, 'origin/next', sys.argv[3], None)\n"
         "finally:\n"
         "    w.cleanup_worktree(job.tmp)\n"
         "print(json.dumps([head, job.outcome, job.gate_log, job.status.non_retryable, w.REPORT_STARTS]))\n")
