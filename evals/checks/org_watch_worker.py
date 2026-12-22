@@ -317,19 +317,22 @@ if mode in ("badjson", "crash"):
     print("not JSON")
     print("acme claude failed", file=sys.stderr)
     sys.exit(3 if mode == "crash" else 0)
+second = len((Path(os.environ["OUT"]) / "claude.jsonl").read_text().splitlines()) > 1
 if mode in ("edit-gate", "edit-gate-dirty"):
     g = Path("scripts/gate.sh")
     g.write_text(g.read_text() + "# loosened\n")
     if mode == "edit-gate":
         git("add", "scripts/gate.sh")
         git("commit", "-qm", "Loosen the acme gate")
-if mode in ("commit", "commit-dirty", "edit-gate-dirty", "leak-commit", "slow-commit"):
-    Path("work.txt").write_text("fixed the acme issue\n")
+if mode in ("commit", "commit-dirty", "edit-gate-dirty", "leak-commit", "slow-commit",
+            "slower-commit", "red-fix"):
+    Path("work.txt").write_text("acme red work\n" if mode == "red-fix" else "fixed the acme issue\n")
+    if mode == "red-fix" and second:
+        Path("work.txt").write_text("acme work, fixed\n")
     git("add", "work.txt")
-    git("commit", "-qm", "Fix the acme issue")
-second = len((Path(os.environ["OUT"]) / "claude.jsonl").read_text().splitlines()) > 1
+    git("commit", "-qm", "Fix the acme issue", "--allow-empty")
 if mode == "own-gate-hang":  # as Claude Code: a shell in its own process group
-    gate = subprocess.Popen(["/bin/sh", "-c", "eval scripts/gate.sh; exit $?"], start_new_session=True)
+    gate = subprocess.Popen(["/bin/sh", "-c", f"eval {os.environ.get('TEST_OWN', 'scripts/gate.sh')}; exit $?"], start_new_session=True)
     code = gate.wait(timeout=60)
     (Path(os.environ["OUT"]) / "own-gate.json").write_text(json.dumps(code))
 if mode.startswith("resolve") and second:  # after a red gate
@@ -359,8 +362,8 @@ if mode in ("resolve-slow", "resolve-slower"):
     time.sleep(4 if mode == "resolve-slow" else 20)
 if mode == "commit-dirty":
     Path("extra.txt").write_text("acme uncommitted file\n")
-if mode == "slow-commit":
-    time.sleep(4)
+if mode in ("slow-commit", "slower-commit"):
+    time.sleep(4 if mode == "slow-commit" else 20)
 with (Path(os.environ["OUT"]) / "events.jsonl").open("a") as f:
     f.write(json.dumps({"tool": "claude-finished"}) + "\n")
 message = "Fixed the acme issue." if mode in ("commit", "slow-commit") else "Cannot fix the acme issue."
@@ -386,7 +389,7 @@ def git(*args):
 link = os.readlink("target") if os.path.islink("target") else None
 if link:
     Path("target/gate-built").write_text("acme")
-with (Path(os.environ["OUT"]) / "gate.jsonl").open("a") as f:
+with (Path(os.environ["OUT"]) / f"{Path(sys.argv[0]).stem}.jsonl").open("a") as f:
     f.write(json.dumps({"argv": sys.argv, "cwd": os.getcwd(), "env_keys": list(os.environ),
                         "target_dir": os.environ.get("CARGO_TARGET_DIR"), "link": link,
                         "env": {k: v for k, v in os.environ.items()
@@ -404,7 +407,7 @@ if os.environ.get("TEST_GATE_DIRTY"):
     if os.environ["TEST_GATE_DIRTY"] == "commit":
         git("add", "work.txt").check_returncode()
         git("commit", "-qm", "Acme gate commit").check_returncode()
-for n in range(50):
+for n in range(0 if os.environ.get("TEST_GATE_SILENT") else 50):
     print(f"gate line {n}", file=sys.stderr)
 bad = os.environ.get("TEST_GATE_FAIL_FILE", "").split("=")  # "file=text": fail on that content
 if len(bad) == 2 and Path(bad[0]).exists() and bad[1] in Path(bad[0]).read_text():
@@ -473,10 +476,11 @@ def setup(name: str, issues: list | None = None, prs: list | None = None,
                                                 "merged": merged or [], "states": states or {}}))
 
 
-def tick_env(mode: str = "commit", gate: str = "", **extra: str) -> dict:
+def tick_env(mode: str = "commit", gate: str = "", quick: str = "", **extra: str) -> dict:
+    """quick: the policy's worker.check."""
     policy = dict(POLICY)
-    if gate:
-        policy["worker"] = {"kind": "standard", "gate": gate}
+    if gate or quick:
+        policy["worker"] = {"kind": "standard", "gate": gate, **({"check": quick} if quick else {})}
     return {**GENV, "PATH": f"{FAKEBIN}:{os.environ['PATH']}", "OUT": str(OUT),
            "HARNESS_UNATTENDED": "1", "HARNESS_POLICY": json.dumps(policy),
            "HARNESS_COST_FILE": str(COST), "HARNESS_BASE_BRANCH": "next",
@@ -493,6 +497,12 @@ def tick(mode: str = "commit", gate: str = "", **extra: str) -> subprocess.Compl
     env = tick_env(mode, gate, **extra)
     return subprocess.run(["uv", "run", "--quiet", "--script", str(TARGET / "bin/agent-worker")],
                           cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
+
+
+def agent_tools() -> list[tuple[bool, bool]]:
+    """(may run the gate, may run the check) for each agent of the case."""
+    allowed = [option(r["argv"], "--allowedTools") for r in rows("claude")]
+    return [("Bash(scripts/gate.sh:*)" in a, "Bash(scripts/check.sh:*)" in a) for a in allowed]
 
 
 def rows(tool: str) -> list[dict]:
@@ -686,6 +696,7 @@ try:
     gate = SEED / "scripts/gate.sh"
     gate.write_text(GATE)
     gate.chmod(0o755)
+    shutil.copy(gate, SEED / "scripts/check.sh")
     git(SEED, "add", ".")
     git(SEED, "commit", "-qm", "Acme gate on next")
     git(SEED, "checkout", "-q", "main")
@@ -1061,6 +1072,14 @@ try:
             check(f"gate-{name}-refused", p.returncode == 1 and "gate" in p.stderr
                   and not rows("claude") and not TRIES.exists() and clean(), p.stderr)
 
+    for name, quick in (("absolute", "/tmp/check"), ("parent", "scripts/../check"),
+                        ("option", "-check"), ("space", "scripts/my check")):
+        with case(f"check-{name}"):
+            setup(f"check-{name}")
+            p = tick(gate="scripts/gate.sh", quick=quick)
+            check(f"check-{name}-refused", p.returncode == 1 and "worker check must be" in p.stderr
+                  and not rows("claude") and not TRIES.exists() and clean(), p.stderr)
+
     with case("shared-deadline"):
         setup("shared-deadline")
         p = tick(gate="scripts/gate.sh", HARNESS_WORKER_DEADLINE=str(time.time() + 30 * 60))
@@ -1084,6 +1103,117 @@ try:
               and json.loads((OUT / "own-gate.json").read_text()) != 0 and grandchild_dead()
               and "stopped a gate run of the agent" in p.stderr and cost() == 0.25 and clean(),
               p.stderr)
+
+    # ---------------------------------------------------- worker.check
+    QUICK = {"gate": "scripts/gate.sh", "quick": "scripts/check.sh"}
+    with case("check-agent"):
+        setup("check-agent")
+        p = tick(**QUICK)
+        prompt_text = rows("claude")[0]["argv"][1]
+        check("check-agent", p.returncode == 0 and agent_tools() == [(False, True)]
+              and "run the check as exactly `scripts/check.sh` from the current" in prompt_text
+              and "`scripts/check.sh <test name>`" in prompt_text
+              and "Do not run the gate `scripts/gate.sh`" in prompt_text
+              and "Run the gate as exactly" not in prompt_text
+              and len(rows("gate")) == 1 and not rows("check") and pushed()
+              and len(commit_statuses()) == 1 and clean() and cost() == 0.25, p.stderr)
+
+    with case("check-without-gate"):
+        setup("check-without-gate")
+        p = tick(quick="scripts/check.sh")
+        check("check-without-gate", p.returncode == 0 and agent_tools() == [(False, True)]
+              and "the gate" not in rows("claude")[0]["argv"][1] and not rows("gate")
+              and not commit_statuses() and pushed() and clean(), p.stderr)
+
+    with case("agent-check-hangs"):
+        setup("agent-check-hangs")
+        p = tick("own-gate-hang", **QUICK, TEST_OWN="scripts/check.sh", TEST_GATE_HANG="1",
+                 AGENT_WORKER_GATE_TIMEOUT="3")
+        check("agent-check-hangs", p.returncode == 0 and rows("check") and (OUT / "own-gate.json").exists()
+              and json.loads((OUT / "own-gate.json").read_text()) != 0 and grandchild_dead()
+              and "stopped a check run of the agent" in p.stderr and cost() == 0.25 and clean(),
+              p.stderr)
+
+    with case("check-red-then-fixed"):
+        setup("check-red-then-fixed")
+        p = tick("red-fix", **QUICK, TEST_GATE_FAIL_FILE="work.txt=red",
+                 HARNESS_GATE_SLOTS_DIR=str(OUT), HARNESS_GATE_SLOTS="1")
+        agents, gates = rows("claude"), rows("gate")
+        check("check-red-then-fixed", p.returncode == 0 and len(agents) == len(gates) == 2
+              and gates[0]["head"] == agents[1]["start"]
+              and gates[1]["head"] == git(BARE, "rev-parse", "agent/issue-1") != gates[0]["head"]
+              and git(BARE, "show", "agent/issue-1:work.txt") == "acme work, fixed"
+              and "gate line 49" in agents[1]["argv"][1] and "issue #1" in agents[1]["argv"][1]
+              and agent_tools() == [(False, True)] * 2 and "The first gate run failed" in pr_body()
+              and not failure_comments() and len(commit_statuses()) == 1
+              and try_counts(tries()) == {"1": 1} and cost() == 0.5 and clean(), p.stderr)
+
+    for name, env, line in (("check-red-twice", {}, "gate line 49"),
+                            ("check-red-silent", {"TEST_GATE_SILENT": "1"}, "(no output)")):
+        with case(name):
+            setup(name)
+            p = tick(**QUICK, TEST_GATE_FAIL="1", **env)
+            comments = failure_comments()
+            check(name, p.returncode == 0 and len(rows("claude")) == len(rows("gate")) == 2
+                  and len(comments) == 1 and comments[0].startswith("The worker's gate failed.")
+                  and line in comments[0] and not pushed() and not commit_statuses()
+                  and try_counts(tries()) == {"1": 1} and cost() == 0.5 and clean(), p.stderr)
+
+    with case("check-red-short-time"):
+        setup("check-red-short-time")
+        # Time for the first agent (5 min + 20 min held back), and not for a second one.
+        p = tick("slower-commit", **QUICK, TEST_GATE_FAIL="1",
+                 HARNESS_WORKER_DEADLINE=str(time.time() + 25 * 60 + 18))
+        check("check-red-short-time", p.returncode == 0 and len(rows("claude")) == 1
+              and len(failure_comments()) == 1 and "gate failed" in patches()[-1]
+              and not pushed() and cost() == 0.25 and clean(), p.stderr)
+
+    # run_gate with the check. The only gate slot is taken: the check must not need one.
+    run_check = (
+        "import importlib.machinery, json, os, pathlib, subprocess, sys\n"
+        "w = importlib.machinery.SourceFileLoader('w', sys.argv[1]).load_module()\n"
+        "job, tries = w.Job(), w.Tries(pathlib.Path(sys.argv[2]))\n"
+        "job.status = w.Status('1', tries, 2)\n"
+        "job.status.id = 99\n"
+        "wt = w.add_worktree(job, 'agent/issue-1', 'origin/next')\n"
+        "if sys.argv[4]:\n"
+        "    (wt / 'scripts/check.sh').write_text('#!/bin/sh')\n"
+        "    subprocess.run(['git', 'commit', '-qam', 'Loosen the acme check'], cwd=wt, check=True)\n"
+        "try:\n"
+        "    head = w.run_gate(job, wt, 'origin/next', sys.argv[3], None, kind='check')\n"
+        "finally:\n"
+        "    w.cleanup_worktree(job.tmp)\n"
+        "print(json.dumps([head, job.outcome, job.gate_log, job.status.non_retryable, w.REPORT_STARTS]))\n")
+    for name, script, edit, env, outcome, said, stops in (
+            ("passes", "scripts/check.sh", "", {}, None, "", False),
+            ("red", "scripts/check.sh", "", {"TEST_GATE_FAIL": "1"}, "check failed",
+             "The worker's check failed.", False),
+            ("hangs", "scripts/check.sh", "", {"TEST_GATE_HANG": "1", "AGENT_WORKER_GATE_TIMEOUT": "3"},
+             "check timed out", "The worker's check timed out.", False),
+            ("dirty", "scripts/check.sh", "", {"TEST_GATE_DIRTY": "1"},
+             "check changed the worktree or HEAD", "the check changed the worktree", True),
+            ("edited", "scripts/check.sh", "yes", {}, "check edited or missing on base",
+             "edits the check `scripts/check.sh`", True),
+            ("missing", "scripts/none.sh", "", {}, "check edited or missing on base",
+             "has no such check", True)):
+        with case(f"run-check-{name}"):
+            setup(f"run-check-{name}")
+            with (OUT / "gate-0.lock").open("a") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                p = subprocess.run(
+                    [WORKER_PYTHON, "-c", run_check, str(TARGET / "bin/agent-worker"), str(TRIES), script, edit],
+                    cwd=REPO, env=tick_env(HARNESS_GATE_SLOTS_DIR=str(OUT), HARNESS_GATE_SLOTS="1", **env),
+                    capture_output=True, text=True, timeout=90)
+            head, ended, log, person, starts = json.loads(p.stdout.splitlines()[-1])
+            phase = {"passes": "passed", "red": "failed", "hangs": "failed", "dirty": "passed"}.get(name)
+            check(f"run-check-{name}", (head == git(BARE, "rev-parse", "next") if outcome is None
+                                        else head is None and ended == outcome)
+                  and person == stops and bool(log) == (name == "red")
+                  and [said in b and b.startswith(tuple(starts)) for b in posts()] == [True] * bool(said)
+                  and len(rows("check")) == bool(phase) and not rows("gate") and not commit_statuses()
+                  and (not phase or f"check `scripts/check.sh`: {phase}" in patches()[-1])
+                  and (name != "hangs" or grandchild_dead()) and clean(),
+                  f"{p.stdout} {p.stderr} {posts()} {patches()[-1:]}")
 
     with case("claude-timeout"):
         setup("claude-timeout")
@@ -1945,6 +2075,16 @@ try:
               and "The first gate run failed" in pr_comments()[0] and clean(), p.stderr)
         check("conflict-agent-has-no-gate", not any(
             "Bash(scripts/gate.sh" in arg for a in agents for arg in a["argv"]), str(agents))
+
+    with case("conflict-check"):
+        conflict("conflict-check")
+        p = resolve("resolve-fix", quick="scripts/check.sh", **red)
+        prompts = [a["argv"][1] for a in rows("claude")]
+        check("conflict-check", p.returncode == 0 and agent_tools() == [(False, True)] * 2
+              and all("run the check as exactly `scripts/check.sh`" in text for text in prompts)
+              and all("Do not run the gate" in text for text in prompts)
+              and len(rows("gate")) == 2 and len(pr_comments()) == 1 and cost() == 0.5
+              and clean(), p.stderr)
 
     with case("conflict-red-short-time"):
         old = conflict("conflict-red-short-time")
