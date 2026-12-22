@@ -904,8 +904,9 @@ def cmd_trust(args: argparse.Namespace) -> int:
            f"{k1.policy['daily_runs']} runs a day")
     worker = h.worker_of(k1.policy)
     if worker["kind"] == "standard":
+        extra = "".join(f", {key} {worker[key]}" for key in ("check", "rounds") if worker[key])
         h.info(f"  worker     standard, base {worker['base_branch'] or branch}, "
-               f"gate {worker['gate'] or 'none'}")
+               f"gate {worker['gate'] or 'none'}{extra}")
     else:
         h.info(f"  worker     script ({settings.worker_script})")
     h.info(f"  surface    {len(paths)} file(s), fingerprint {digest[:12]}. Read them before "
