@@ -228,6 +228,7 @@ try:
           and rid == r.get("run_id") and len(rid) == 32 and UUID(rid).version == 4, str(rows()))
     check("env-scrubbed", env and "ghp_secret" not in env and "sk-x" not in env
           and "MY_SECRET" not in env, env[:300])
+    check("env-script-no-run-status", "HARNESS_RUN_STATUS_FILE" not in env)
     check("env-has-policy", "HARNESS_UNATTENDED=1" in env and '"label": "agent-ready"' in env)
     check("shim-refuses-merge", (OUT / "merge-exit.txt").read_text().strip() == "3")
     p = subprocess.run([str(ROOT / "bin" / "watch-tick"), str(REPO), "../../escape"],
@@ -526,9 +527,22 @@ os.execv(os.environ["TEST_REAL_GIT"], ["git", *sys.argv[1:]])
 
     worker_path = ROOT / "bin" / "agent-worker"
     worker_path.write_text('''#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
+if "HARNESS_RUN_STATUS_FILE" in os.environ:
+    status = Path(os.environ["HARNESS_RUN_STATUS_FILE"])
+    status.write_text("{}")
+    status.with_suffix(".tmp").write_text("{}")
+markers = Path(os.environ["HARNESS_ROOT"], "var/org-watch/running")
+marker = {}
+for _ in range(100):  # watch-tick writes it just after it starts this process
+    try:
+        marker = json.loads(next(markers.glob("*.json")).read_text())
+        break
+    except (StopIteration, ValueError, OSError):
+        time.sleep(0.05)
 Path(os.environ["OUT"], "standard.json").write_text(json.dumps({
+    "status": os.environ.get("HARNESS_RUN_STATUS_FILE"), "marker": marker,
     "cwd": os.getcwd(), "argv": sys.argv, "base": os.environ["HARNESS_BASE_BRANCH"],
     "lane": os.environ.get("HARNESS_WORKER_LANE"),
     "policy": json.loads(os.environ["HARNESS_POLICY"])}))
@@ -536,12 +550,23 @@ Path(os.environ["HARNESS_COST_FILE"]).write_text('{"cost_usd": 0.25, "gate_wait_
 ''')
     worker_path.chmod(0o755)
     standard()
+    status_dir = ROOT / "var/org-watch/run-status"
+    status_dir.mkdir(parents=True, exist_ok=True)
+    old, recent = status_dir / "old.json", status_dir / "recent.json"
+    for f in (old, recent):
+        f.write_text("{}")
+    os.utime(old, (time.time() - 2 * 86400,) * 2)
     code, err = tick(".claude/dev-loop/poll")
     result = json.loads((OUT / "standard.json").read_text()) if (OUT / "standard.json").exists() else {}
     check("standard-runs-harness-worker", code == 0 and not ran()
           and result.get("cwd") == str(REPO) and result.get("argv") == [str(worker_path)]
           and result.get("policy") == standard_policy and rows()[-1].get("worker") == "standard"
           and rows()[-1].get("gate_wait_s") == 2.5 and rows()[-1].get("cost_usd") == 0.25, f"{result} {err[-300:]}")
+    run_id = rows()[-1].get("run_id")
+    check("run-status-path", result.get("status") == str(status_dir / f"{run_id}.json")
+          and result.get("marker", {}).get("run_id") == run_id, f"{run_id} {result}")
+    check("run-status-cleaned", [f.name for f in status_dir.iterdir()] == ["recent.json"],
+          str(list(status_dir.iterdir())))
     check("standard-base-defaults-to-trusted", result.get("base") == "main", str(result))
     check("lane-zero-by-default", result.get("lane") == "0" and "lane" not in rows()[-1],
           f"{result} {rows()[-1:]}")
@@ -550,6 +575,14 @@ Path(os.environ["HARNESS_COST_FILE"]).write_text('{"cost_usd": 0.25, "gate_wait_
     check("lanes-cap-defers", code == 75 and not (OUT / "standard.json").exists()
           and rows()[-1].get("outcome") == "deferred" and rows()[-1].get("lane") == 1
           and "lane 1 is off" in rows()[-1].get("reason", ""), f"{rows()[-1:]} {err[-300:]}")
+    shutil.rmtree(status_dir)
+    status_dir.write_text("not a folder")
+    standard()
+    code, err = tick()
+    check("run-status-dir-broken", code == 0 and rows()[-1].get("outcome") == "ran"
+          and "no local run status" in err
+          and json.loads((OUT / "standard.json").read_text())["status"] is None, err[-300:])
+    status_dir.unlink()
     config(lanes=2)
     standard()
     code, err = tick(HARNESS_WORKER_LANE="1")

@@ -65,8 +65,8 @@ def machine(tmp: Path) -> Fake:
     return Fake([
         agent(101, "anvil", 1860, "busy", "⚙ Bash: make test", True, by="watch lane 1", transcript=log,
               task="Fix the anvil"),
-        ui.s.Agent(102, "-", now - 2640, "watch lane 0", True, repo="anvil", state="no agent",
-                   step="setup, or the final gate"),
+        ui.s.Agent(102, "-", now - 2640, "watch lane 0", True, repo="anvil", state="gate",
+                   step="runs the final gate", issue=42, phase="gate", phase_since=now - 725),
         agent(103, "rocket", 60, "waiting", "» Which option [bold]do you want? " + "x" * 300, False)])
 
 
@@ -98,7 +98,7 @@ async def drive(size: tuple[int, int], tmp: Path) -> None:
     async with app.run_test(size=size) as pilot:
         await until(pilot, lambda: len(table(app, "repos")) == 3)
         rows = table(app, "repos")
-        expect([r[:4] for r in rows] == [["all", "3", "1", "1"], ["anvil", "2", "1", "0"],
+        expect([r[:4] for r in rows] == [["all", "3", "2", "1"], ["anvil", "2", "2", "0"],
                                          ["rocket", "1", "0", "1"]], at + "repos and counts", rows)
         expect([app.query_one(f"#{i}").region.y for i in ("top", "where")] == [0, 1],
                at + "the header is on screen")
@@ -111,7 +111,8 @@ async def drive(size: tuple[int, int], tmp: Path) -> None:
         rows = table(app, "agents")
         expect(app.view == "agents" and app.repo == "anvil" and len(rows) == 2, at + "enter opens a repo", rows)
         expect(any("101" in r for r in rows) == (size[0] >= 100), at + "PID shows only when wide", rows)
-        expect(any("setup, or the final gate" in r[-1] for r in rows), at + "a run with no agent has a row", rows)
+        expect(any(r[-5:] == ["#42", "44m", "gate", "12m", "runs the final gate"] for r in rows),
+               at + "a run with no agent shows its issue, phase and time in it", rows)
         await pilot.press("enter")
         await pilot.pause()
         expect(app.view == "agents", at + "a run with no agent has no log to open")

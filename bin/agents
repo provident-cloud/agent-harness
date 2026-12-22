@@ -32,7 +32,7 @@ LOG_LINES = 5000
 LOG_WINDOW = 1024 * 1024     # a log opens with this much of the transcript's end
 ALL = "all"
 WIDE = 100                   # below this width PID and STARTED BY are dropped
-BUSY = ("busy", "active")
+BUSY = ("busy", "active", "setup", "agent", "gate", "push", "finish")
 
 HELP = """\
 arrows, j k   move
@@ -48,7 +48,9 @@ STATE
 busy idle waiting   what Claude says about its own session
 active quiet        a guess: written in the last 2 minutes, or not.
                     quiet is not hung; a long build looks the same
-no agent            a worker run with no agent process: setup, or the final gate
+setup agent gate    a worker run with no agent process now, and what it does.
+gate wait push ...  LAST is then the time in that phase
+no agent            the same, but the run does not say its phase
 
 LOG
 ▶ task   » agent says   ⚙ tool call   ✗ failed tool call   ✓ codex finished
@@ -96,13 +98,15 @@ REPO_HEAD = ["REPO", "AGENTS", "BUSY", "WAITING", "LONGEST", "LAST", "LAST STEP"
 
 def agent_head(all_repos: bool, wide: bool) -> list[str]:
     return ([*(["REPO"] if all_repos else []), "AGENT", *(["PID", "STARTED BY"] if wide else []),
-             "UP", "STATE", "LAST", "CURRENT STEP"])
+             "ISSUE", "UP", "STATE", "LAST", "CURRENT STEP"])
 
 
 def agent_rows(agents: list[s.Agent], now: float, all_repos: bool, wide: bool) -> list[tuple[str, list[str]]]:
     return [(agent_key(a), [*([a.repo] if all_repos else []), a.kind,
                             *([str(a.pid), a.started_by] if wide else []),
-                            span(now - a.started), a.state, ago(a.last_write, now), a.step or a.task])
+                            f"#{a.issue}" if a.issue else "-",
+                            span(now - a.started), a.state,
+                            ago(a.phase_since if a.kind == "-" else a.last_write, now), a.step or a.task])
             for a in sorted(agents, key=lambda a: (a.repo, a.started, a.pid))]
 
 
@@ -269,7 +273,7 @@ def build_app(collector: s.Collector):
                 a = self.open
                 follow = "on" if self.query_one("#log", RichLog).auto_scroll else "off"
                 where = (f"repos > {self.repo} > {a.kind} {a.pid}   {'exited' if self.ended else a.state}"
-                         f"   {a.started_by}   follow {follow}   {a.task}")
+                         f"   {a.started_by}{f' #{a.issue}' if a.issue else ''}   follow {follow}   {a.task}")
             if self.view == "agents" and not any(self.repo in (ALL, a.repo) for a in agents):
                 where += "   no agents now"
             if self.needle:

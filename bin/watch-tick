@@ -57,6 +57,9 @@ The run itself:
     0 included. No file means the cost is unknown, and unknown is spent;
   * HARNESS_WORKER_DEADLINE: Unix epoch seconds when the group gets TERM.
     KILL follows if the group does not stop;
+  * HARNESS_RUN_STATUS_FILE (standard worker only): var/org-watch/run-status/
+    <run_id>.json, where the worker keeps its issue and phase for bin/agents.
+    For display only: no gate reads it. Removed when the run ends;
   * HARNESS_WORKER_LANE: this job's lane (0-3), from the launchd job. Lane N
     runs only while N < the repo's worker lanes (h.worker_lanes); a lane above
     that is deferred. Each lane is its own tick, journal row (`lane`) and slot.
@@ -376,6 +379,26 @@ def skip(repo: str, why: str, code: int = 0, **extra: Any) -> int:
     record(repo=repo, outcome="skipped" if code != EXIT_DEFERRED else "deferred",
            reason=why, **extra)
     return code
+
+
+RUN_STATUS_KEEP_SECS = 24 * 3600
+
+
+def run_status_path(run_id: str) -> Path | None:
+    """Where this run's worker writes its phase, or None: the run goes on without it.
+    Also removes files that a killed tick left behind."""
+    d = org_dir() / "run-status"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        for f in d.iterdir():
+            if time.time() - f.stat().st_mtime > RUN_STATUS_KEEP_SECS:
+                f.unlink(missing_ok=True)
+    except FileNotFoundError:
+        pass  # another tick removed it first
+    except OSError as exc:
+        h.warn(f"watch-tick: no local run status ({exc})")
+        return None
+    return d / f"{run_id}.json"
 
 
 def idle(row: dict[str, Any]) -> bool:
@@ -786,6 +809,10 @@ def main(argv: list[str]) -> int:
             env["HARNESS_GATE_SLOTS_DIR"] = str(h.harness_root() / "var" / "gate-slots")
             env["HARNESS_BASE_BRANCH"] = base
             env["HARNESS_WORKER_LANE"] = str(LANE)
+            env.pop("HARNESS_RUN_STATUS_FILE", None)
+            run_status = run_status_path(run_id) if worker["kind"] == "standard" else None
+            if run_status:
+                env["HARNESS_RUN_STATUS_FILE"] = str(run_status)
             proc = subprocess.Popen([str(target)], cwd=str(repo),
                                     env=env,
                                     start_new_session=True)
@@ -795,7 +822,7 @@ def main(argv: list[str]) -> int:
             timed_out = False
             try:
                 running.parent.mkdir(parents=True, exist_ok=True)
-                running.write_text(json.dumps({"pid": proc.pid, "repo": name, "lane": LANE,
+                running.write_text(json.dumps({"pid": proc.pid, "repo": name, "lane": LANE, "run_id": run_id,
                                                "lstart": process_start(proc.pid)}))
                 code = proc.wait(timeout=max(0, started + timeout - time.monotonic()))
             except subprocess.TimeoutExpired:
@@ -814,6 +841,11 @@ def main(argv: list[str]) -> int:
             finally:
                 unrevoked = cred.close() if cred else 0
                 running.unlink(missing_ok=True)
+                for f in (run_status, run_status.with_suffix(".tmp")) if run_status else ():
+                    try:
+                        f.unlink(missing_ok=True)
+                    except OSError:
+                        pass  # display only; a later tick removes it
             duration = round(time.monotonic() - started, 1)
             cost = run_cost(cost_file, name)
             wait_fields = gate_wait(cost_file)

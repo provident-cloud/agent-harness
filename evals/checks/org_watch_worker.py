@@ -52,7 +52,13 @@ POLICY = {"label": "agent-ready", "issue_authors": ["acme-maintainer"],
 FAKE_GH = r'''#!/usr/bin/env python3
 import json, os, sys, time
 from pathlib import Path
+def phase_seen(tool):
+    if os.environ.get("TEST_RUN_STATUS"):
+        seen = json.loads(Path(os.environ["TEST_RUN_STATUS"]).read_text())
+        with (Path(os.environ["OUT"]) / "phases.jsonl").open("a") as f:
+            f.write(json.dumps({"tool": tool, **seen, "leak": "HARNESS_RUN_STATUS_FILE" in os.environ}) + "\n")
 a = sys.argv[1:]
+phase_seen("gh " + " ".join(a[:2]))
 out = Path(os.environ["OUT"])
 def opt(flag): return a[a.index(flag) + 1]
 stdin = sys.stdin.read() if (not sys.stdin.isatty() or any(
@@ -196,6 +202,12 @@ os.execv(os.environ["TEST_REAL_GIT"], [os.environ["TEST_REAL_GIT"], *a])
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, subprocess, sys, time
 from pathlib import Path
+def phase_seen(tool):
+    if os.environ.get("TEST_RUN_STATUS"):
+        seen = json.loads(Path(os.environ["TEST_RUN_STATUS"]).read_text())
+        with (Path(os.environ["OUT"]) / "phases.jsonl").open("a") as f:
+            f.write(json.dumps({"tool": tool, **seen, "leak": "HARNESS_RUN_STATUS_FILE" in os.environ}) + "\n")
+phase_seen("claude")
 def git(*a):
     return subprocess.run(["git", *a], check=True, capture_output=True,
                           text=True, timeout=120).stdout.strip()
@@ -263,6 +275,12 @@ print(json.dumps({"is_error": mode == "is_error", "total_cost_usd": 0.25,
 GATE = r'''#!/usr/bin/env python3
 import json, os, subprocess, sys
 from pathlib import Path
+def phase_seen(tool):
+    if os.environ.get("TEST_RUN_STATUS"):
+        seen = json.loads(Path(os.environ["TEST_RUN_STATUS"]).read_text())
+        with (Path(os.environ["OUT"]) / "phases.jsonl").open("a") as f:
+            f.write(json.dumps({"tool": tool, **seen, "leak": "HARNESS_RUN_STATUS_FILE" in os.environ}) + "\n")
+phase_seen("gate")
 def git(*args):
     return subprocess.run(["git", *args], capture_output=True, text=True, timeout=120)
 with (Path(os.environ["OUT"]) / "gate.jsonl").open("a") as f:
@@ -664,14 +682,41 @@ try:
         with (OUT / "gate-0.lock").open("a") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
             with worker(gate="scripts/gate.sh", HARNESS_GATE_SLOTS_DIR=str(OUT),
-                        HARNESS_GATE_SLOTS="1") as proc:
+                        HARNESS_GATE_SLOTS="1", HARNESS_RUN_STATUS_FILE=str(OUT / "run.json")) as proc:
                 wait_for(lambda: any("waiting for a gate slot" in text for text in patches()), 45)
                 blocked = not rows("gate")
+                waiting = json.loads((OUT / "run.json").read_text())
                 fcntl.flock(held, fcntl.LOCK_UN)
                 _, err = proc.communicate(timeout=45)
         check("gate-waits-for-slot", proc.returncode == 0 and blocked and len(rows("gate")) == 1
               and pushed() and cost() == 0.25 and json.loads(COST.read_text())["gate_wait_s"] >= 5
               and "Bash(scripts/gate.sh:*)" in " ".join(rows("claude")[0]["argv"]), err)
+
+        check("run-status-gate-wait", waiting["phase"] == "gate_wait" and waiting["issue"] == 1, str(waiting))
+
+    # The local phase file that bin/agents shows.
+    def phases(tool: str) -> list[tuple]:
+        return [(r["phase"], r.get("issue"), r.get("pr")) for r in rows("phases") if r["tool"] == tool]
+
+    with case("run-status"):
+        setup("run-status")
+        path = OUT / "run.json"
+        p = tick(gate="scripts/gate.sh", HARNESS_RUN_STATUS_FILE=str(path), TEST_RUN_STATUS=str(path))
+        check("run-status-phases", p.returncode == 0 and pushed()
+              and set(phases("gh issue list")) == {("select", None, None)}
+              and phases("claude") == [("agent", 1, None)] and phases("gate") == [("gate", 1, None)]
+              and phases("gh pr create") == [("push", 1, None)], f"{rows('phases')} {p.stderr}")
+        check("run-status-not-inherited", not any(r["leak"] for r in rows("phases")), str(rows("phases")))
+        last = json.loads(path.read_text())
+        check("run-status-only-facts", set(last) == {"v", "phase", "since", "issue", "pr"}
+              and last["phase"] == "finish" and abs(time.time() - last["since"]) < 60
+              and not path.with_suffix(".tmp").exists(), str(last))
+
+    with case("run-status-unwritable"):
+        setup("run-status-unwritable")
+        p = tick(gate="scripts/gate.sh", HARNESS_RUN_STATUS_FILE=str(OUT / "missing" / "run.json"))
+        check("run-status-unwritable", p.returncode == 0 and pushed() and calls("pr", "create")
+              and clean() and p.stderr.count("no local run status") == 1, p.stderr)
 
     with case("gate-slot-starved-no-try"):
         setup("gate-slot-starved-no-try")
@@ -1646,6 +1691,14 @@ try:
         p = resolve()
         check("conflict-killed-repaired", p.returncode == 0 and "2 of 2" in posts()[0]
               and label_edit(add=("agent:needs-human",), remove=("agent:running",)), p.stderr)
+
+    with case("conflict-run-status"):
+        conflict("conflict-run-status")
+        path = OUT / "run.json"
+        p = resolve(HARNESS_RUN_STATUS_FILE=str(path), TEST_RUN_STATUS=str(path))
+        check("conflict-run-status", p.returncode == 0 and phases("claude") == [("agent", 1, 9)]
+              and phases("gate") == [("gate", 1, 9)] and phases("gh pr view")[-1:] == [("push", 1, 9)],
+              f"{rows('phases')} {p.stderr}")
 
     with case("conflict-two-lanes"):
         conflict("conflict-two-lanes")

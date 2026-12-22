@@ -265,11 +265,11 @@ def git(*args: str, cwd: Path) -> None:
                     "-c", "commit.gpgsign=false", *args], cwd=cwd, check=True, capture_output=True)
 
 
-def marker(m: Machine, name: str, pid: int, repo: str, lane: int, ago: int) -> Path:
+def marker(m: Machine, name: str, pid: int, repo: str, lane: int, ago: int, **extra: str) -> Path:
     d = m.tmp / "root/var/org-watch/running"
     d.mkdir(parents=True, exist_ok=True)
     f = d / name
-    f.write_text(json.dumps({"pid": pid, "repo": repo, "lane": lane,
+    f.write_text(json.dumps({"pid": pid, "repo": repo, "lane": lane, **extra,
                              "lstart": datetime.fromtimestamp(m.now - ago).strftime(FMT)}))
     return f
 
@@ -327,6 +327,31 @@ def check_snapshot(tmp: Path) -> None:
     expect((by[WATCHED].step, by[WATCHED].task, by[WATCHED].state) ==
            ("» The timeout is not reset.", "Fix the anvil", "active"), "snapshot: step, task and state",
            by[WATCHED])
+
+    # The issue and phase that bin/agent-worker wrote for a run.
+    status = m.tmp / "root/var/org-watch/run-status"
+    status.mkdir(parents=True)
+    marker(m, "widget+lane1.json", 99000020, "widget", 1, 600, run_id="a" * 32)
+    marker(m, "widget.json", 99000030, "widget", 0, 300, run_id="b" * 32)
+
+    def phase(**row: object) -> s.Agent:
+        (status / f"{'b' * 32}.json").write_text(json.dumps(row))
+        return next(a for a in c.snapshot() if a.pid == 99000030)
+
+    (status / f"{'a' * 32}.json").write_text(json.dumps({"phase": "agent", "since": 5, "issue": 7, "pr": None}))
+    a = phase(phase="gate", since=m.now - 60, issue=8, pr=None)
+    expect((a.state, a.step, a.issue, a.phase_since) == ("gate", "runs the final gate", 8, m.now - 60),
+           "snapshot: a run with no agent shows its issue and phase", a)
+    a = next(a for a in c.snapshot() if a.pid == 99000021)
+    expect((a.issue, a.state) == (7, "starting"),
+           "snapshot: a run with an agent shows its issue, and keeps the agent's state", a)
+    a = phase(phase="gate_wait", since=1, issue=8, pr=9)
+    expect((a.state, a.step) == ("gate wait", "waits for a gate slot (conflicts in PR #9)"),
+           "snapshot: a run that resolves conflicts names the PR", a)
+    for bad in ({}, {"phase": "\x1b[31m", "since": 1}, {"phase": "gate", "since": "x"},
+                {"phase": ["gate"], "since": 1}, {"phase": "gate", "since": 1, "issue": "x"}):
+        a = phase(**bad)
+        expect((a.state, a.issue) == (s.NO_AGENT, None), f"snapshot: a bad phase file is ignored {bad}", a)
 
     log = by[WATCHED].transcript
     os.utime(log, (m.now - 900, m.now - 900))

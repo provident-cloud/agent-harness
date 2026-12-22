@@ -17,6 +17,10 @@ With HARNESS_WORKER_RESOLVE_CONFLICTS=1, a worker PR that conflicts with the
 base goes first: the run merges the base into its branch, the agent resolves
 it, and the same gate decides if it is pushed. It never forces a push.
 
+HARNESS_RUN_STATUS_FILE (optional): this run's issue and phase go there as JSON,
+for bin/agents. For display only: a write that fails never affects the run, and
+the agent and the gate do not get the variable.
+
 Parallel runs: HARNESS_WORKER_LANE (0-3) picks the worker lock, so one worker
 runs per lane. A run claims its issue (`agent-claims/issue-N.lock`, held until
 exit) and then checks again that it is free. Only one run at a time does the
@@ -320,6 +324,7 @@ def wait_for_gate(directory: Path, count: int, deadline: float, status):
         if left <= 0:
             return None
         if not waiting:
+            status.local("gate_wait")
             status.phase("gate", "waiting for a gate slot", done=False)
             status.edit()
             waiting = True
@@ -575,6 +580,29 @@ def close_merged(issues: list, base: str, merged: dict) -> set[str]:
     return closed
 
 
+run_status_file: Path | None = None  # set in main() from HARNESS_RUN_STATUS_FILE
+
+
+def report_phase(phase: str, **fields: int | None) -> None:
+    """Replace the local status file. Main thread only. Numbers and fixed words
+    only: no issue text, prompt or error text goes into it."""
+    global run_status_file
+    if run_status_file is None:
+        return
+    try:
+        tmp = run_status_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"v": 1, "phase": phase, "since": time.time(), **fields}))
+        os.replace(tmp, run_status_file)
+    except OSError as exc:
+        print(f"agent-worker: no local run status ({type(exc).__name__})", file=sys.stderr)
+        # Better no phase than an old one. Say so once, then stop trying.
+        try:
+            run_status_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        run_status_file = None
+
+
 class Status:
     def __init__(self, n: str, tries: Tries, maximum: int, pr: int | None = None):
         """pr: the open PR whose conflicts this run resolves; None for a new issue."""
@@ -587,6 +615,9 @@ class Status:
         self.closed = self.working = False
         self.thread = None
         self.non_retryable = self.succeeded = self.recover = False
+
+    def local(self, phase: str) -> None:
+        report_phase(phase, issue=int(self.n), pr=self.pr)
 
     def count_try(self) -> None:
         def change(t: dict) -> None:
@@ -623,6 +654,7 @@ class Status:
                    f"run by {identity}; agent time limit {timeout / 60:g} minutes")
 
     def start(self, base: str, timeout: float) -> None:
+        self.local("setup")
         # An open PR stays `complete` while its conflicts are resolved.
         labels(self.n, (RUNNING,), (COMPLETE, NEEDS_HUMAN) if self.pr is None else (NEEDS_HUMAN,))
         self.start_phase(base, timeout)
@@ -710,6 +742,7 @@ class Status:
         self.edit()
 
     def finish(self, outcome: str) -> None:
+        self.local("finish")
         with self.lock:
             self.closed = True
             self.lock.notify_all()
@@ -898,6 +931,7 @@ def run_agent(job: Job, wt: Path, base: str, prompt: str, gate: str,
     if launch_limit != claude_timeout:
         status.start_phase(base, launch_limit)
     job.outcome = "agent failed"
+    status.local("agent")
     status.agent_start(wt, base)
     try:
         # Base-branch project settings and MCP config have not had key-2 review.
@@ -973,6 +1007,7 @@ def run_gate(job: Job, wt: Path, base_ref: str, gate: str,
             with slot or nullcontext():
                 gate_timeout = min(GATE_TIMEOUT, gate_end - time.time())
                 if gate_timeout > 0 and (not semaphore or slot is not None):
+                    status.local("gate")
                     status.gate(gate, "running", timeout=gate_timeout)
                     gate_timeout = min(GATE_TIMEOUT, gate_end - time.time())
                 if semaphore and slot is None:
@@ -1147,6 +1182,7 @@ def resolve_conflict(job: Job, issue: dict, pr: dict, target: str, base: str, ga
     if head is None:
         return 0
     job.outcome = "push failed"
+    status.local("push")
     now = view_pr(number)
     if now["state"] != "OPEN":  # A push would create the branch again after a merge.
         status.give_back()
@@ -1176,8 +1212,11 @@ def resolve_conflict(job: Job, issue: dict, pr: dict, target: str, base: str, ga
 
 
 def main() -> int:
-    global finalizing
+    global finalizing, run_status_file
     signal.signal(signal.SIGTERM, _on_term)
+    # Out of the environment, so no child process inherits it.
+    if path := os.environ.pop("HARNESS_RUN_STATUS_FILE", ""):
+        run_status_file = Path(path)
     job = Job()
     try:
         deadline = worker_deadline()
@@ -1198,6 +1237,7 @@ def main() -> int:
             print("another worker is running")
             job.cost = 0
             return 0
+        report_phase("select")
         tries = Tries(common / "agent-tries.json")
         maximum = policy["max_tries_per_issue"]
         # One worker at a time closes, repairs and comments; the others only pick.
@@ -1306,6 +1346,7 @@ def main() -> int:
             status.recover = True
             ensure_labels()
             job.cost = 0  # no agent run, no try counted
+            status.local("push")
             job.outcome = "PR creation failed"
             run("gh", "pr", "create", "--base", base, "--head", branch,
                 "--title", redact(pick["title"]), "--body", f"Fixes #{n}")
@@ -1340,6 +1381,7 @@ def main() -> int:
         if head is None:
             return 0
         job.outcome = "push failed"
+        status.local("push")
         run("git", "push", "-u", "origin", f"{head}:refs/heads/{branch}", cwd=wt, timeout=300)
         report_gate_status(job, head, gate, wt)
         job.outcome = "PR creation failed"

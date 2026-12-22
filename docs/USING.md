@@ -315,7 +315,10 @@ bin/agents --json     # the same, for a script
 
 `busy`, `idle` and `waiting` are what Claude says about its session. `active` and
 `quiet` are a guess from the last write (2 minutes); a long build is also `quiet`.
-`no agent` is a worker run with no agent process now: setup, or the final gate.
+A worker run also shows its issue. When no agent process runs, STATE is the
+worker's own phase (`select`, `setup`, `gate wait`, `gate`, `push`, `finish`) and
+LAST is the time in that phase. `no agent` means the run does not say its phase,
+for example a repo's own poll script.
 It is read-only, and it takes no lock, so it can stay open.
 
 **Or as text**, one command at a time:
