@@ -36,6 +36,18 @@ is the changelog. Beyond the original design:
   when the CLI reports it.
 - **Response caching**: LiteLLM disk cache (24h TTL, `var/litellm-cache`) plus
   cache-hit labeling in `bin/usage-report`.
+- **Unattended workers** (`bin/org-watch` → `bin/watch-tick` → `bin/agent-worker`):
+  the standard worker claims one labeled issue, fixes it in a temporary worktree,
+  runs the repo's gate, and opens a PR. It never merges. Extra workers per repo
+  run in lanes (`limits.max_parallel_workers_per_repo`), each its own launchd job.
+  `limits.max_concurrent_gates` caps the workers' final gate runs across repos.
+  The agent's own gate runs during its turn take no slot, on purpose: a wait there
+  uses the agent's time and looks like a gate failure. Each run reserves budget with
+  a `started` row under `budget.lock`. Details: `docs/ORG-WATCH.md`.
+- **Model choice per job** (`bin/bench`): scores candidates for each offload job on
+  the team's own cases. Details: `docs/BENCH.md`.
+- **Plugin** (`plugin/`): the slash commands. Skills wrap `bin/*` and add judgement;
+  the deterministic part stays in `bin/*`.
 - **Upstream version pins**: `fastapi<0.140` in `setup.sh` (a ceiling, not a
   fix), and `mcp>=2.4,<3` in both `mcp/*/server.py` PEP-723 headers. The servers
   use `mcp.server.mcpserver.MCPServer`. The `mcp-replay` self-check pins their
@@ -66,14 +78,9 @@ also have `instantiation/`; still ignored, but move its answers file to
 
 ### The sequence
 
-```sh
-./setup.sh                 # detects the tier and pulls its models
-bin/init --answers config/answers.yaml   # copied in out of band
-bin/sync-workspace
-bin/local index
-bin/local health
-bin/litellm-agent install  # LaunchAgent: proxy survives reboots and crashes
-```
+[`docs/SETUP.md`](docs/SETUP.md) is the only setup guide: new user, new repo, new
+machine. Change setup steps there, not here. `/agent-harness:harness-init` does the
+same steps; keep the two in step.
 
 `tier: auto` re-detects RAM, so nothing else changes per machine.
 
@@ -150,6 +157,12 @@ bin/local health            # local-big must answer
 - **An unauthenticated probe of `:4000/health` returns 500, not 401** — litellm's
   auth-failure path crashes on a missing `prisma` module. Use `/health/liveliness`,
   or send `Authorization: Bearer <master key>`.
+- **`local-big` lost its hosted model after `bin/litellm-agent install`** — the
+  LaunchAgent does not read `.envrc`, so its proxy has no `OSS_API_KEY`. This
+  matters most on 32GB, where `local-big` is hosted. See the note in
+  `docs/SETUP.md`.
+- **`bin/litellm-serve --help` hangs** — it takes no arguments, so it starts a
+  proxy in the foreground. Do not include it in a loop over `bin/*`.
 - **Connection refused on port 4000 after a reboot** — nothing restarted the proxy.
   `bin/litellm-agent install`, once per machine, makes it a LaunchAgent that comes
   back at login and after a crash. Without the agent it is `./setup.sh --restart`,

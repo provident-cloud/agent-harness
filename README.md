@@ -19,42 +19,30 @@ on planning, hard debugging, and cross-repo reasoning.
 
 ## Quickstart
 
-Target: fifteen minutes on any Mac tier, most of it model downloads.
+**[`docs/SETUP.md`](docs/SETUP.md) is the setup guide**: a new user, a new repo, or a
+new machine. The short version, on a Mac with Homebrew and Claude Code:
 
 ```bash
-# 1. Click "Use this template" on GitHub, then clone your copy.
+# Click "Use this template" on GitHub, then clone your copy.
 git clone git@github.com:<you>/agent-harness.git ~/workspace/<team>/agent-harness
 cd ~/workspace/<team>/agent-harness
-
-# 2. Secrets. On the 32GB tier OSS_API_KEY is required; see the tier table below.
-cp .envrc.template .envrc
-$EDITOR .envrc          # then `direnv allow`, or source it yourself
-
-# 3. Install dependencies, pull the models for your detected tier, start LiteLLM,
-#    and smoke-test every alias. Idempotent -- re-run it any time to update.
-./setup.sh
-
-# 4. Generate config/ (workspace root, repos, tier, providers) and symlink the
-#    workspace at it: CLAUDE.md, AGENTS.md, and .mcp.json. The slash commands
-#    are a plugin: see Commands below.
-bin/init                                        # interactive, six questions
-bin/init --answers examples/acme/answers.yaml   # or non-interactive
-
-# 5. Clone every repo in config/repos.yaml as siblings of this checkout.
-bin/sync-workspace
-
-# 6. Smoke test by hand: tier, proxy, ollama, keys, one live call per alias.
-bin/local health
-bin/local ask "say ok"
+brew install uv
+claude plugin marketplace add "$PWD"
+claude plugin install agent-harness@agent-harness-local
+claude          # then run: /agent-harness:harness-init
 ```
 
-Then open Claude Code at the **workspace root** (`~/workspace/<team>`, not this
-directory) and try `/agent-harness:fix-issue <number>`. Agents run from the workspace root so
-cross-repo discovery is plain directory traversal.
+`harness-init` asks before it installs anything. It sets up the models, the proxy, your
+config, your repos and the search index, and it drafts the workspace context file. You
+can run the same steps by hand; the guide lists them.
 
-Once it is running, [`docs/USING.md`](docs/USING.md) is the day-to-day guide: the
-operating loop, which directory to open for which tools, and the handful of things
-that look like success and are not.
+To add a repo later: `/agent-harness:add-repo owner/name`.
+
+For daily work, open Claude Code at the **workspace root** (`~/workspace/<team>`, not this
+directory) and try `/agent-harness:fix-issue <number>`. Agents run from the workspace root so
+cross-repo discovery is plain directory traversal. [`docs/USING.md`](docs/USING.md) is
+the day-to-day guide: the operating loop, which directory to open for which tools, and
+the handful of things that look like success and are not.
 
 LiteLLM has no Homebrew formula. `setup.sh` installs it with
 `uv tool install "litellm[proxy]"` — do not `brew install litellm`.
@@ -72,7 +60,7 @@ tier and mean the same thing on every tier; the models behind them change.
 | `local-embed` — semantic search | `nomic-embed-text` (local) | `nomic-embed-text` (local) | `nomic-embed-text` (local) |
 | `local-big-remote` — fallback target | `qwen2.5-72b-instruct` (hosted) | `qwen2.5-72b-instruct` (hosted) | `qwen2.5-72b-instruct` (hosted) |
 | `local-big-degraded` — no-key offline path | — | — | `qwen2.5-coder:14b` (local) |
-| `OLLAMA_KEEP_ALIVE` | 30m | 15m | 2m |
+| `OLLAMA_KEEP_ALIVE` | 30m | 15m | 10m |
 | Hosted OSS key | optional | optional | **required** |
 | Frontier key | optional | optional | optional |
 
@@ -233,14 +221,15 @@ every prompt describing it and returns nothing.
 ### Frontier delegation (the opposite trade, made explicit)
 
 The delegate MCP server (`mcp/delegate-server/`) is the one deliberate exception to
-"conserve frontier tokens": it hands a scoped task to a Codex CLI session on your own
-OpenAI subscription. It exists for three cases — parallel multi-repo work (your main agent
-keeps repo A, Codex takes repo B), a second frontier model's opinion on a cross-repo
+"conserve frontier tokens": it hands a scoped task to an agent CLI, Codex or Claude Code
+(`adapter: codex` or `claude`), on your own subscription. It exists for three cases —
+parallel multi-repo work (your main agent keeps repo A, the delegate takes repo B), a second frontier model's opinion on a cross-repo
 contract, and overflow when you are context- or rate-limited.
 
-The same honesty rules apply, harder: sessions are pinned to one configured repo, edit
-sessions require a clean tracked tree and return a diff summary, and every call is logged
-to the usage journal as `route="frontier"` with Codex's own token counts. Measured while
+The same honesty rules apply, harder: each task is pinned to one configured repo and runs in
+its own git worktree, so your checkout is not touched. Edits come back on a
+`delegate/<task-id>` branch with a diff summary, and every call is logged to the usage
+journal as `route="frontier"` with the CLI's own token counts. Measured while
 building it: a trivial delegated review costs ~36k input tokens. Delegation is never
 routed automatically and never free — `usage-report` shows exactly what it cost, and the
 kill rule applies to it like everything else.
@@ -287,7 +276,7 @@ that were never re-computed.
 ## Org watch (optional, off by default)
 
 Org watch gives a GitHub repo an unattended worker that fixes issues and opens
-pull requests, and nothing starts without two people-held keys. It watches
+pull requests, and nothing starts without two separate approvals by a person (the two keys). It watches
 every **new** repo of an owner (`org_watch.owners`), or only the repos you name
 (`org_watch.repos`).
 
@@ -313,14 +302,23 @@ agent-harness/
 ├── Brewfile                    ollama, gh, mise, direnv, jq, uv, ripgrep (no litellm -- see above)
 ├── setup.sh                    idempotent: detect -> install -> pull models -> start -> smoke test
 ├── .envrc.template             OSS_API_BASE, OSS_API_KEY, ANTHROPIC_API_KEY, LITELLM_MASTER_KEY
+├── docs/                       SETUP (start here), USING (daily), ORG-WATCH, BENCH, dev-loop-baseline
 ├── lib/
-│   └── harness_lib.py          shared runtime: tiers, config, LiteLLM client, usage journal
+│   ├── harness_lib.py          shared runtime: tiers, config, LiteLLM client, usage journal
+│   ├── workspace_index.py      the semantic index behind workspace_search
+│   ├── git_fetch.py            fetch lock and retry for the watches
+│   └── github_app.py           the workers' GitHub App identity
 ├── bin/
 │   ├── init                    Q&A wizard; generates all of config/
 │   ├── sync-workspace          clone/pull everything in config/repos.yaml as siblings
 │   ├── local                   direct CLI access to the aliases outside agent sessions
 │   ├── usage-report            tokens per rung: local, Claude transcripts, Codex rollouts
-│   └── eval                    replay evals/cases.yaml; local-big judges the transcripts
+│   ├── eval                    replay evals/cases.yaml; local-big judges the transcripts
+│   ├── add-repo                register, clone and index one repo
+│   ├── bench                   score models for each offload job on your own cases
+│   ├── litellm-agent           the proxy as a LaunchAgent (litellm-serve is what it runs)
+│   ├── issue-watch             run a repo's poll script on an interval
+│   └── org-watch               unattended workers, two keys (runs watch-tick, agent-worker)
 ├── config/                     GENERATED by bin/init; gitignored
 │   ├── harness.yaml            team, workspace root, tier, provider toggles
 │   ├── repos.yaml              the team's repos
@@ -329,19 +327,19 @@ agent-harness/
 ├── var/                        RUNTIME state; gitignored: usage.jsonl, litellm.log, pid file
 ├── litellm/profiles/           128gb.yaml / 64gb.yaml / 32gb.yaml -- chosen by detected RAM
 ├── mcp/offload-server/         compress_context, workspace_search, draft (local, free)
-├── mcp/delegate-server/        delegate, delegate_reply -- frontier Codex handoff (metered)
+├── mcp/delegate-server/        delegate, delegate_reply -- frontier handoff, Codex or Claude Code (metered)
 ├── claude/
 │   ├── hooks/                  post-edit-lint.sh, commit-msg-local.sh
 │   ├── mcp.json.template       rendered by bin/init into <workspace>/.mcp.json
 │   └── settings.template.json  rendered by bin/init into <workspace>/.claude/settings.json
-├── plugin/skills/             the agent-harness plugin's slash commands (any folder)
+├── plugin/skills/              the agent-harness plugin's slash commands (any folder)
 ├── codex/config.toml.template  Codex CLI pointed at the same proxy and aliases
 ├── evals/cases.yaml            empty in the template; populated per team
 └── examples/acme/              the fictional worked example
 ```
 
 `lib/` and `var/` are the two directories the design sketch omitted: `lib/harness_lib.py`
-is the single shared module every script imports, and `var/` holds the usage journal and
+is the shared module every script imports, and `var/` holds the usage journal and
 proxy state.
 
 ### Commands
@@ -358,11 +356,13 @@ proxy state.
 | `bin/eval` | Replay `evals/cases.yaml`; `local-big` judges whether the trap was avoided. `--case ID`, `--filter PATTERN`, `--list`. Run before/after context changes, not in CI. |
 | `bin/litellm-agent` | Install the proxy as a LaunchAgent so it survives reboots and crashes: `install`, `uninstall`, `start`, `stop`, `restart`, `status`. Once installed it **owns** the proxy — `setup.sh --stop` becomes a no-op, so use `restart` here to pick up an edited profile. |
 | `bin/litellm-serve` | Foreground proxy for launchd; takes no arguments and is not meant to be run by hand. `bin/litellm-agent` invokes it. |
-| `bin/issue-watch` | Run a repo's own poll script on an interval, unattended: `install --repo <path>`, `status`, `list`, `logs`, `run`, `start`/`stop`/`restart`, `uninstall`. Refuses to install a job whose environment would fail every tick. See [`docs/USING.md`](docs/USING.md). |
+| `bin/issue-watch` | Run a repo's own poll script on an interval, unattended: `install --repo <path>`, `status`, `list`, `logs`, `run`, `start`/`stop`/`restart`, `uninstall`. Refuses to install a job whose environment would fail every tick. `--lane N` adds an extra lane of the standard worker; org watch installs those itself. See [`docs/USING.md`](docs/USING.md). |
 | `bin/org-watch` | Watch GitHub owners for **new** repos and onboard each one only after two keys: an approver's signed enablement commit, then `trust` at a terminal. `discover`, `tick`, `trust`, `revoke`, `status`, `off`/`on`, `install`/`uninstall`, `scaffold`, `watch add\|remove\|list`, `app setup\|check`. Off unless `org_watch.enabled`. See [`docs/ORG-WATCH.md`](docs/ORG-WATCH.md). |
 | `bin/watch-tick` | The gate in front of every run org watch starts: STOP, trust, budget, slots, a scrubbed environment. Run by launchd, not by hand. |
+| `bin/agent-worker` | The standard worker that `watch-tick` starts: claims one labeled issue, fixes it in a temporary worktree, runs the repo's gate, opens a pull request. Never merges. Not run by hand. See [`docs/ORG-WATCH.md`](docs/ORG-WATCH.md#the-standard-worker). |
 
-Every script takes `--help`, and the help text is the reference.
+Every script you run by hand takes `--help`, and the help text is the reference.
+(`bin/litellm-serve` ignores it and starts a proxy.)
 
 The slash commands are the `agent-harness` plugin (`plugin/`). Install it once
 per machine, from this checkout. A plugin from a local folder loads in place, so
@@ -375,10 +375,10 @@ claude plugin install agent-harness@agent-harness-local
 
 | Slash command | What it does |
 |---|---|
-| `/agent-harness:harness-init` | Agentic setup: asks the wizard's questions, then **scans your actual repos** and drafts `workspace-context.md` for you to edit. The highest-leverage ten minutes of setup. |
+| `/agent-harness:harness-init` | Full setup from any state: checks what is done, then installs, configures, clones, indexes and checks health, and asks before each install. Then it **scans your actual repos** and drafts `workspace-context.md` for you to edit. |
 | `/agent-harness:fix-issue <issue>` | Fix an issue across every repo in the workspace: search for blast radius, compress logs, state the cross-repo plan, implement, test, per-repo PRs. Needs the MCP tools, so open the session at the workspace root. |
 | `/agent-harness:review-pr <pr>` | `local-big` does the first pass (style, obvious bugs, missing tests); you and the frontier model read only the distilled findings. Needs the MCP tools, so open the session at the workspace root. |
-| `/agent-harness:delegate <repo> <task>` | Hand a scoped task to a frontier Codex session in one repo — parallel multi-repo work, second opinions, overflow. Metered and journaled. Needs the MCP tools, so open the session at the workspace root. |
+| `/agent-harness:delegate <repo> <task>` | Hand a scoped task to a frontier session (Codex or Claude Code) in one repo — parallel multi-repo work, second opinions, overflow. Metered and journaled. Needs the MCP tools, so open the session at the workspace root. |
 | `/agent-harness:add-repo <owner/name>` | Register one repo in the workspace, from any folder: pick its integration branch and description from its own docs, run `bin/add-repo` (list, clone, index), and propose its row in `workspace-context.md`. Does not opt it in to org watch. |
 | `/agent-harness:watch-repo <owner/name>` | Opt one repo in to org watch, from any folder: add it to `org_watch.repos`, draft its enablement file and poll script for the repo's own branch and gate, check commit signing, list what a person must do next. It never commits the enablement file and never runs `trust`. |
 
@@ -387,9 +387,9 @@ claude plugin install agent-harness@agent-harness-local
 | `compress_context` | `local-big` | Summarize logs, test output, large diffs, and long docs into a tight brief *before* the frontier model reads them |
 | `workspace_search` | `local-embed` | Semantic search across every repo; returns file paths plus relevant snippets |
 | `draft` | `local-fast` | Commit messages, PR descriptions, changelog entries, test boilerplate |
-| `delegate` / `delegate_reply` | Codex (frontier) | Hand a scoped task to a Codex session in one repo; metered, journaled, diff-summarized |
+| `delegate` / `delegate_reply` | frontier (Codex or Claude Code) | Hand a scoped task to an agent CLI in one repo, in its own worktree; metered, journaled, diff-summarized |
 
-Three tools. Adding a fourth needs a reason stronger than "it seemed useful."
+Three offload tools. Adding a fourth needs a reason stronger than "it seemed useful."
 
 | Hook | Wired by | What it does |
 |---|---|---|

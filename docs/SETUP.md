@@ -1,0 +1,152 @@
+# Set up the harness
+
+This is the one place for setup. Pick your case:
+
+| You are | Go to |
+|---|---|
+| New: nothing is installed | [A. New user](#a-new-user-from-scratch) |
+| Set up, and want to add a repo | [B. New repo](#b-add-a-repo) |
+| Set up, and moving to another Mac | [C. New machine](#c-new-machine-same-team) |
+
+After setup, [`USING.md`](USING.md) is the daily guide. If a step fails, see
+*If it breaks* in [`AGENTS.md`](../AGENTS.md#if-it-breaks).
+
+## Before you start
+
+- A Mac with [Homebrew](https://brew.sh) and git access to your repos.
+- [Claude Code](https://claude.com/claude-code), signed in.
+- `uv`: run `brew install uv` first. `setup.sh` stops without it.
+- Ollama: the Mac app **or** the brew formula, not both. They use the same port.
+  With neither, `setup.sh` installs the formula.
+- Time and disk for model downloads. `./setup.sh --dry-run` shows which models.
+- On a Mac with less than 48GB of RAM: a key for a hosted open-model provider
+  (`OSS_API_KEY`). `local-big` is hosted on that tier.
+
+## A. New user, from scratch
+
+Click **Use this template** on GitHub, or use your team's copy. Then:
+
+```sh
+git clone <your-copy> ~/workspace/<team>/agent-harness
+cd ~/workspace/<team>/agent-harness
+brew install uv
+```
+
+### Fast path: let Claude Code do it
+
+```sh
+claude plugin marketplace add "$PWD"
+claude plugin install agent-harness@agent-harness-local
+claude
+```
+
+In that session, run:
+
+```
+/agent-harness:harness-init
+```
+
+It checks what is done, asks before it installs or downloads, and does the steps
+below. It also reads your repos and drafts the workspace context file. If it
+stops, run it again: it continues from the first step that is not done.
+
+### The same steps by hand
+
+```sh
+# 1. Keys. Edit the file, then load it.
+cp .envrc.template .envrc
+$EDITOR .envrc
+source .envrc                  # or: direnv allow, if direnv is hooked into your shell
+
+# 2. Dependencies, models for this Mac's RAM, proxy, smoke test.
+./setup.sh
+
+# 3. Your team's config. Use the second form if a teammate gave you an answers file.
+bin/init
+bin/init --answers <answers.yaml>
+
+# 4. Clone the repos, then build the search index.
+bin/sync-workspace
+bin/local index
+
+# 5. Keep the proxy running after a reboot. Read the note below first.
+bin/litellm-agent install
+
+# 6. The slash commands. Once per machine.
+claude plugin marketplace add "$PWD"
+claude plugin install agent-harness@agent-harness-local
+
+# 7. Check.
+bin/local health
+```
+
+> **Step 5 and hosted models.** The LaunchAgent does not read `.envrc`, so its
+> proxy has no `OSS_API_KEY`. On the 32GB tier, `local-big` then falls back to a
+> weaker local model. If you need the hosted model, skip step 5 and run
+> `./setup.sh --start` from a shell with `.envrc` loaded after each reboot.
+
+Every step is safe to run again. `bin/init` does not replace a file unless you
+pass `--force`. If you skipped `harness-init`, write
+`config/workspace-context.md` yourself; `bin/init` makes only an outline.
+
+### Done when
+
+- `bin/local health` ends with `harness is healthy`.
+- `bin/local search "<something in your code>"` finds the right files.
+- Claude Code opened at the **workspace root** (the folder that holds your repos)
+  lists the `offload` and `delegate` servers under `/mcp`.
+
+First task: open Claude Code at the workspace root and run
+`/agent-harness:fix-issue <number>`.
+
+### Give it to a teammate
+
+Send them `config/answers.yaml` out of band, not through this repo. If you do not
+have that file, `bin/init --print-answers > answers.yaml` asks the questions and
+writes one. It holds no keys. Each person makes their own `.envrc`.
+
+## B. Add a repo
+
+From any Claude Code session:
+
+```
+/agent-harness:add-repo owner/name
+```
+
+Or from the harness checkout:
+
+```sh
+bin/add-repo owner/name --dry-run    # preview
+bin/add-repo owner/name              # register, clone, index
+```
+
+Pass `--branch` if pull requests do not go to the GitHub default branch. The
+skill finds that branch in the repo's docs.
+
+**Done when** `bin/local search` finds code in the new repo.
+
+### Optional: let it work on issues unattended
+
+This is a separate opt-in, off by default. If org watch is not set up on this
+machine, do [*Set it up*](ORG-WATCH.md#set-it-up) first. For each repo:
+
+1. Run `/agent-harness:watch-repo owner/name`. It drafts the files. It does not
+   commit them.
+2. **Key 1:** an approver reads the files, commits them signed, and merges them
+   to the default branch.
+3. **Key 2:** an approver runs `bin/org-watch trust --repo <name>` at a terminal.
+
+Do not run `bin/add-repo` for a repo that org watch tracks. Trust registers it.
+
+## C. New machine, same team
+
+`config/` and `var/` are not in git. Copy your `config/answers.yaml` to the new
+Mac, then do part A with `bin/init --answers`. If you have a
+`config/tier-overrides.yaml` or a written `config/workspace-context.md`, copy
+them too, before `bin/init`: it keeps files that exist.
+
+`tier: auto` finds the RAM of the new Mac, so the models change by themselves.
+
+> **Check `workspace_root`.** It must be the folder that you open in Claude Code.
+> If it names another folder, the index describes code that you are not editing,
+> and nothing gives an error.

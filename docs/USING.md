@@ -1,8 +1,8 @@
 # Using the harness day to day
 
-[`README.md`](../README.md) says what this is and how to install it once.
-[`AGENTS.md`](../AGENTS.md) says how to stand it up on a new machine and what to do
-when it breaks. This file is the missing third one: **it is Tuesday, you sat down,
+[`README.md`](../README.md) says what this is. [`SETUP.md`](SETUP.md) says how to set
+it up. [`AGENTS.md`](../AGENTS.md) says what to do when it breaks. This file is the
+daily one: **it is Tuesday, you sat down,
 what do you type.**
 
 Every script takes `--help`, and that help text is the reference. This is the map.
@@ -381,7 +381,8 @@ failures, is [`ORG-WATCH.md`](ORG-WATCH.md).
 | Question | File |
 |---|---|
 | Why is it built this way? Tiers, costs, kill rules | [`README.md`](../README.md) |
-| Setting it up on a new machine; something is broken | [`AGENTS.md`](../AGENTS.md) — *Picking up on a new machine*, *If it breaks* |
+| Setting up: new user, new repo, new machine | [`SETUP.md`](SETUP.md) |
+| Something is broken | [`AGENTS.md`](../AGENTS.md) — *If it breaks* |
 | What an unattended poll loop costs, and why concurrency is not the win | [`dev-loop-baseline.md`](dev-loop-baseline.md) |
 | What a clean two-repo instantiation looks like | [`examples/acme/`](../examples/acme/) |
 | Org watch: setup, the two keys, troubleshooting | [`ORG-WATCH.md`](ORG-WATCH.md) |

@@ -875,7 +875,7 @@ summary() {
   printf '%sWhat to try first%s\n' "$C_BOLD" "$C_RESET" >&2
   info "  bin/init            generate config/ for your team and workspace"
   info "  bin/local health    re-check the proxy and every alias, any time"
-  info "  /fix-issue <n>      in Claude Code: the first workflow worth running"
+  info "  docs/SETUP.md       the other setup steps: repos, index, plugin (/agent-harness:fix-issue)"
   if [ "$EXIT_CODE" -ne 0 ]; then
     info ""
     warn "finished with problems (exit $EXIT_CODE) -- see the warnings above"
