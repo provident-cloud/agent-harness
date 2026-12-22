@@ -80,10 +80,10 @@ claude plugin install agent-harness@agent-harness-local
 bin/local health
 ```
 
-> **Step 5 and hosted models.** The LaunchAgent does not read `.envrc`, so its
-> proxy has no `OSS_API_KEY`. On the 32GB tier, `local-big` then falls back to a
-> weaker local model. If you need the hosted model, skip step 5 and run
-> `./setup.sh --start` from a shell with `.envrc` loaded after each reboot.
+> **Step 5 and hosted models.** The launcher reads provider keys from `.envrc`.
+> The job uses the default proxy master key unless it inherits `LITELLM_MASTER_KEY`.
+> If hosted `local-big` lacks its key, check `var/litellm.log` for the variable name.
+> After editing `.envrc`, run `bin/litellm-agent restart`.
 
 Every step is safe to run again. `bin/init` does not replace a file unless you
 pass `--force`. If you skipped `harness-init`, write

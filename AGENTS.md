@@ -157,10 +157,9 @@ bin/local health            # local-big must answer
 - **An unauthenticated probe of `:4000/health` returns 500, not 401** — litellm's
   auth-failure path crashes on a missing `prisma` module. Use `/health/liveliness`,
   or send `Authorization: Bearer <master key>`.
-- **`local-big` lost its hosted model after `bin/litellm-agent install`** — the
-  LaunchAgent does not read `.envrc`, so its proxy has no `OSS_API_KEY`. This
-  matters most on 32GB, where `local-big` is hosted. See the note in
-  `docs/SETUP.md`.
+- **`local-big` lost its hosted model after `bin/litellm-agent install`** — check
+  `var/litellm.log` for the missing key name. The launcher reads provider keys
+  from `.envrc`. After editing it, run `bin/litellm-agent restart`.
 - **`bin/litellm-serve --help` hangs** — it takes no arguments, so it starts a
   proxy in the foreground. Do not include it in a loop over `bin/*`.
 - **Connection refused on port 4000 after a reboot** — nothing restarted the proxy.

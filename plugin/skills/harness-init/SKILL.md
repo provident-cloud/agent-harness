@@ -108,9 +108,8 @@ Then offer the login job, which keeps the proxy up after a reboot:
 
     bin/litellm-agent install
 
-**Do not offer it when `local-big` is hosted** (the 32gb tier, unless overridden).
-The job does not read `.envrc`, so its proxy has no `OSS_API_KEY`. Say that the user
-runs `./setup.sh --start` after a reboot instead.
+Offer the job on hosted tiers too. The launcher reads provider keys from `.envrc`.
+After editing `.envrc`, run `bin/litellm-agent restart`.
 
 Report exactly what was written or changed. `bin/init` is idempotent; a re-run
 on an existing workspace should be visibly boring.
