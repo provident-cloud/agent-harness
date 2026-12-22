@@ -159,6 +159,16 @@ row with `terminated: true` and no cost uses the same estimate. Any other run
 with unknown cost spends the day's budget. An idle run (clean exit, zero cost,
 no timeout or direct push) uses no run allowance.
 
+**No daily budget.** Set `limits.daily_budget: false` to turn off all daily caps:
+runs, dollars, and the stop on unknown cost, for all repos. It also turns off
+`daily_usd` and `daily_runs` in the repos' enablement files. The default is
+`true`. Costs still go to the journal. `max_tries_per_issue`, the slots and the
+time limits still apply.
+
+**Claude usage limit.** When the agent stops on the account's usage limit, the
+issue keeps its try. The repo's workers start no agent for 30 minutes, then try
+again. Each worker says so in its log and in the issue comment.
+
 Then the run gets an environment with no `*_TOKEN`, `*_API_KEY` or `*_SECRET`
 variables, a `gh` that refuses `merge`, and a time limit (`worker.timeout`).
 
@@ -380,8 +390,9 @@ runs in an interactive session.
 
 The agent and gate share the tick's deadline. The worker keeps five minutes for
 the push, PR, and final report. If a gate is set, it also holds back 15 minutes
-from the agent. The gate can use time the agent leaves over. Each phase runs for
-at most 45 minutes. If fewer than five minutes remain for the agent, the worker
+from the agent. The gate can use time the agent leaves over. The agent runs for
+at most 90 minutes and the gate for at most 45. The default `worker.timeout` (1 h)
+gives the agent less: set 10800 for the full time and a wait for a gate slot. If fewer than five minutes remain for the agent, the worker
 does not start it: it comments and adds `agent:needs-human`, with no try used.
 
 The worker resets the worktree to HEAD and removes all uncommitted files before

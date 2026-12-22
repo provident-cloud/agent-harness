@@ -11,6 +11,7 @@ The cost is 0 until the agent starts, so a failure before that (a network fault,
 for example) spends no dollars. From the launch until the agent reports its cost,
 the cost is unknown: no cost file is written, and watch-tick counts the day as spent.
 Tries stay in git's common directory; the user's checkout stays untouched.
+A Claude usage limit uses no try: the repo's workers pause, then try again.
 AGENT_WORKER_CLAUDE_TIMEOUT overrides the Claude limit in seconds (tests only).
 Gate timeouts stop the process group, comment on the issue and exit 0.
 Each tick first closes listed issues whose `agent/issue-N` PR merged into the
@@ -49,12 +50,15 @@ from git_fetch import locked_fetch  # noqa: E402
 
 # watch-tick's worker.timeout (default 1 h) is the real limit: it sends TERM to
 # the worker group, and _on_term stops the child group before cleanup below.
-CLAUDE_TIMEOUT = 45 * 60
+CLAUDE_TIMEOUT = 90 * 60
 GATE_TIMEOUT = 45 * 60
 GATE_RESERVE = 15 * 60  # Hold this much back from the agent when a gate is set.
 MIN_AGENT_TIME = 5 * 60
 # Push allows 300s and gh allows 120s. Share one push window with the PR and report.
 TAIL = 5 * 60
+USAGE_PAUSE = 30 * 60  # After a Claude usage limit, no agent starts in this repo.
+USAGE_LIMIT = re.compile(r"\b(?:usage|session|weekly|hour|opus|sonnet) limit reached\b"
+                         r"|\bhit your\b.{0,40}\blimit\b", re.I)
 live_child: subprocess.Popen | None = None
 term_at: float | None = None
 finalizing = False
@@ -900,6 +904,31 @@ class Job:
         self.outcome = "worker stopped before the agent ran"
 
 
+def usage_pause(common: Path) -> Path:
+    return common / "agent-usage-pause"
+
+
+def usage_paused(common: Path) -> bool:
+    try:
+        age = time.time() - usage_pause(common).stat().st_mtime
+    except FileNotFoundError:
+        return False
+    return 0 <= age < USAGE_PAUSE
+
+
+def usage_limited(job: Job, wt: Path, text: str) -> bool:
+    """True when a failed agent stopped on the account's usage limit. That is not
+    the issue's fault: give the try back, and pause this repo's workers."""
+    if not USAGE_LIMIT.search(text):
+        return False
+    job.outcome = f"Claude usage limit; workers pause for {USAGE_PAUSE // 60} minutes"
+    print(f"agent-worker: {job.outcome}", file=sys.stderr)
+    job.status.give_back()
+    common = run("git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=wt)
+    usage_pause(Path(common.stdout.strip())).touch()
+    return True
+
+
 def add_worktree(job: Job, branch: str, start: str) -> Path:
     """A temporary worktree with branch reset to start."""
     # A caller's TMPDIR may point inside its checkout. Keep our work outside it.
@@ -952,6 +981,8 @@ def run_agent(job: Job, wt: Path, base: str, prompt: str, gate: str,
             if not math.isfinite(reported_cost) or reported_cost < 0:
                 raise ValueError("invalid cost")
         except (ValueError, TypeError, KeyError):
+            if p.returncode and usage_limited(job, wt, f"{p.stdout}\n{p.stderr}"):
+                return None
             job.outcome = "unreadable Claude result or cost"
             print(f"agent-worker: {job.outcome}", file=sys.stderr)
             print(redact(p.stderr)[-1500:], file=sys.stderr)
@@ -966,6 +997,8 @@ def run_agent(job: Job, wt: Path, base: str, prompt: str, gate: str,
             status.agent_end(job.cost)
     print(redact(f"issue #{status.n}: try {status.k}, error={result.get('is_error')}"))
     if p.returncode or result.get("is_error"):
+        if usage_limited(job, wt, f"{result.get('result')}\n{p.stderr}"):
+            return None
         print(redact(p.stderr)[-1500:], file=sys.stderr)
         return None
     return str(result.get("result") or "")
@@ -1241,6 +1274,9 @@ def main() -> int:
         worker_lock = take_lock(common, lane)  # Keep the file open (and locked) for this whole run.
         if worker_lock is None:
             print("another worker is running")
+            return 0
+        if usage_paused(common):
+            print("paused: Claude usage limit")
             return 0
         report_phase("select")
         tries = Tries(common / "agent-tries.json")

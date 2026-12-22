@@ -83,6 +83,7 @@ refused("resolve-conflicts-config-bool", {**ON, "worker": {"resolve_conflicts": 
         "org_watch.worker.resolve_conflicts must be true or false")
 refused("worker-typo", {**ON, "worker": {"scirpt": "x"}}, "org_watch.worker has unknown key(s): scirpt")
 refused("limits-typo", {**ON, "limits": {"daily_usd": 5}}, "org_watch.limits has unknown key(s): daily_usd")
+refused("limits-budget-type", {**ON, "limits": {"daily_budget": 0}}, "org_watch.limits.daily_budget")
 refused("limits-negative", {**ON, "limits": {"daily_usd_global": -1}}, "org_watch.limits.daily_usd_global")
 refused("limits-zero-slots", {**ON, "limits": {"max_concurrent_ticks": 0}},
         "org_watch.limits.max_concurrent_ticks must be an integer >= 1")
