@@ -49,6 +49,9 @@ post it.
   the base branch**, or #N is closed as completed. Use only `#N` refs on that
   line: other text stops the issue.
 - After a worker PR merges into the base branch, the worker closes its issue.
+- If a worker PR conflicts with the base branch, the worker can merge the base in
+  and push the result to the same PR (when the harness has `resolve_conflicts`
+  on). Review the new commit. To stop it, hold the issue.
 - **Hold an issue:** add `agent:needs-human`. **Release it:** remove that label.
   After the last try, removing it gives one more try.
 

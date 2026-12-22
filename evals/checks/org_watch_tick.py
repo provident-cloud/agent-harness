@@ -207,7 +207,8 @@ try:
     reset()
     before = time.time()
     code, err = tick(TEST_COST="0.5", TEST_EXIT="3", HARNESS_WATCH_TICK_TIMEOUT="90",
-                     HARNESS_BUILD_CACHE_DIR="inherited")
+                     HARNESS_BUILD_CACHE_DIR="inherited",
+                     HARNESS_WORKER_RESOLVE_CONFLICTS="1")
     after = time.time()
     env = (OUT / "env.txt").read_text() if (OUT / "env.txt").exists() else ""
     deadline = dict(line.split("=", 1) for line in env.splitlines() if "=" in line).get(
@@ -233,11 +234,12 @@ try:
                        env={**os.environ, "HARNESS_ROOT": str(ROOT)}, capture_output=True, text=True)
     check("script-outside-repo-refused", p.returncode == 1 and "outside the repo" in rows()[-1]["reason"])
 
+    check("resolve-conflicts-env-off", ran() and "HARNESS_WORKER_RESOLVE_CONFLICTS" not in env, err)
     cache_root = ROOT / "var" / "build-cache"
     check("build-cache-env-off", ran() and "HARNESS_BUILD_CACHE_DIR=" not in env
           and not cache_root.exists(), err)
     with (ROOT / "config" / "harness.yaml").open("a") as f:
-        f.write("  worker:\n    shared_build_cache: true\n")
+        f.write("  worker:\n    shared_build_cache: true\n    resolve_conflicts: true\n")
     for lane in ("0",):  # A script worker has no extra lanes; lane paths: org_watch_worker.py
         reset()
         lane_env = {} if lane == "0" else {"HARNESS_WORKER_LANE": lane}
@@ -245,6 +247,8 @@ try:
         cache = cache_root / REPO.name / f"lane-{lane}"
         check(f"build-cache-env-lane-{lane}", code == 0 and ran() and cache.is_dir()
               and f"HARNESS_BUILD_CACHE_DIR={cache}" in (OUT / "env.txt").read_text().splitlines(), err)
+        check("resolve-conflicts-env-on", "HARNESS_WORKER_RESOLVE_CONFLICTS=1"
+              in (OUT / "env.txt").read_text().splitlines(), err)
     config()
 
     # ------------------------------------------------------------ 3. budget

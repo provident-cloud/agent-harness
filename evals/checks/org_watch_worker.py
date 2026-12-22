@@ -35,6 +35,7 @@ FAKEBIN, SEED = TMP / "fakebin", TMP / "seed"
 GENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 GENV.pop("CARGO_TARGET_DIR", None)
 GENV.pop("HARNESS_BUILD_CACHE_DIR", None)
+GENV.pop("HARNESS_WORKER_RESOLVE_CONFLICTS", None)
 GENV.pop("HARNESS_GATE_SLOTS", None)
 GENV.pop("HARNESS_GATE_SLOTS_DIR", None)
 GENV.pop("HARNESS_WORKER_DEADLINE", None)
@@ -146,6 +147,27 @@ elif a[:2] == ["pr", "list"] and "--head" in a:
 elif a[:2] == ["pr", "list"]:
     assert opt("--state") == "open"
     print(json.dumps(fixture["prs"]))
+elif a[:2] == ["pr", "view"]:
+    # The head is the real one; a view of a pushed branch must not be a stale fixture.
+    import subprocess
+    if os.environ.get("TEST_VIEW_FAIL"):
+        sys.exit(1)
+    pr = dict(next(p for p in fixture["prs"] if str(p["number"]) == a[2]))
+    ref = "refs/heads/" + pr["headRefName"]
+    real = os.environ["TEST_REAL_GIT"]
+    pr["headRefOid"] = subprocess.run([real, "ls-remote", "origin", ref], check=True,
+                                      capture_output=True, text=True).stdout.split()[0]
+    pr.update(fixture.get("view", {}))
+    ran = (out / "claude.jsonl").exists()
+    if ran and os.environ.get("TEST_PR_MERGED"):
+        pr["state"] = "MERGED"
+    print(json.dumps(pr))
+    sys.stdout.flush()
+    if ran and os.environ.get("TEST_RACE_VIEW") and not (out / "raced").exists():
+        # A person pushes after the worker's last look and before its push.
+        (out / "raced").write_text("")
+        subprocess.run([real, "push", "-q", "origin", f"origin/person:{ref}"],
+                       check=True, capture_output=True)
 elif a[:2] == ["issue", "comment"]:
     print("commented")
 elif a[:2] == ["pr", "create"]:
@@ -207,6 +229,22 @@ if mode in ("commit", "commit-dirty", "edit-gate-dirty", "leak-commit", "slow-co
     Path("work.txt").write_text("fixed the acme issue\n")
     git("add", "work.txt")
     git("commit", "-qm", "Fix the acme issue")
+if mode.startswith("resolve"):
+    text = Path("work.txt").read_text()
+    assert "<<<<<<< HEAD" in text and git("rev-parse", "MERGE_HEAD")
+    if mode == "resolve-drop":
+        git("merge", "--abort")
+    if mode != "resolve-markers":
+        Path("work.txt").write_text("acme base and PR\n")
+    if mode == "resolve-edit-gate":
+        g = Path("scripts/gate.sh")
+        g.write_text(g.read_text() + "# loosened\n")
+    git("add", "-A")
+    git("commit", "-qm", "Drop") if mode == "resolve-drop" else git("commit", "-q", "--no-edit")
+if mode == "resolve-race":
+    git("push", "-q", "origin", "origin/person:refs/heads/agent/issue-1")
+if mode == "resolve-slow":
+    time.sleep(4)
 if mode == "commit-dirty":
     Path("extra.txt").write_text("acme uncommitted file\n")
 if mode == "slow-commit":
@@ -1458,6 +1496,169 @@ try:
               and "issue #1: skipped; another worker has it" in out2
               and pushed(1) and pushed(2) and try_counts(tries()) == {"1": 1, "2": 1}
               and clean(), err1 + err2)
+
+    # ---------------------------------------------------- merge conflicts
+    def conflict(name: str, issues: list | None = None, clean_merge: bool = False,
+                 view: dict | None = None, **fields: object) -> str:
+        """Issue 1 has an open PR #9 that conflicts with next. Returns the PR's head.
+
+        A person's later commit on the PR waits in the remote branch `person`."""
+        setup(name, issues=issues or [issue(1), issue(2)])
+        def commit(text: str, path: str = "work.txt") -> None:
+            (REPO / path).write_text(text)
+            git(REPO, "add", path)
+            git(REPO, "commit", "-qm", text.strip())
+        git(REPO, "checkout", "-q", "-b", "agent/issue-1", "origin/next")
+        commit("acme PR side\n")
+        head = git(REPO, "rev-parse", "HEAD")
+        git(REPO, "push", "-q", "origin", "agent/issue-1")
+        commit("a person\n", "person.txt")
+        git(REPO, "push", "-q", "origin", "HEAD:person")
+        git(REPO, "checkout", "-q", "-B", "next", "origin/next")
+        commit("acme base side\n", "other.txt" if clean_merge else "work.txt")
+        git(REPO, "push", "-q", "origin", "next")
+        git(REPO, "checkout", "-q", "main")
+        git(REPO, "branch", "-qD", "agent/issue-1", "next")
+        global BASES
+        BASES = git(BARE, "show-ref", "--heads", "main", "next")
+        data = json.loads((OUT / "fixture.json").read_text())
+        data["prs"] = [{"number": 9, "state": "OPEN", "isDraft": False, "mergeable": "CONFLICTING",
+                        "baseRefName": "next", "headRefName": "agent/issue-1",
+                        "isCrossRepository": False, **fields}]
+        data["view"] = view or {}
+        (OUT / "fixture.json").write_text(json.dumps(data))
+        return head
+
+    def resolve(mode: str = "resolve", gate: str = "scripts/gate.sh",
+                **extra: str) -> subprocess.CompletedProcess:
+        return tick(mode, gate, HARNESS_WORKER_RESOLVE_CONFLICTS="1", **extra)
+
+    def remote() -> str:
+        return git(BARE, "rev-parse", "agent/issue-1")
+
+    def pr_comments() -> list[str]:
+        return [json.loads(r["stdin"])["body"] for r in api_rows("POST")
+                if "repos/{owner}/{repo}/issues/9/comments" in r["argv"]]
+
+    with case("conflict-off"):
+        old = conflict("conflict-off")
+        p = tick(gate="scripts/gate.sh")
+        check("conflict-off", p.returncode == 0 and agent_branches() == ["agent/issue-2"]
+              and remote() == old and not calls("pr", "view") and clean(), p.stderr)
+
+    with case("conflict-resolved"):
+        old = conflict("conflict-resolved")
+        TRIES.write_text(json.dumps({"1": 1}))
+        p = resolve()
+        agents = rows("claude")
+        parents = git(BARE, "log", "-1", "--format=%P", "agent/issue-1").split()
+        check("conflict-resolved", p.returncode == 0 and agent_branches() == ["agent/issue-1"]
+              and agents[0]["start"] == old and parents == [old, git(BARE, "rev-parse", "next")]
+              and git(BARE, "show", "agent/issue-1:work.txt") == "acme base and PR"
+              and "`work.txt`" in agents[0]["argv"][1] and "Bash(git rm:*)" in str(agents[0]["argv"])
+              and [r["head"] for r in rows("gate")] == [remote()]
+              and not calls("pr", "create") and not pushed(2) and clean() and cost() == 0.25, p.stderr)
+        check("conflict-reported", len(pr_comments()) == 1 and "`work.txt`" in pr_comments()[0]
+              and remote() in pr_comments()[0] and len(commit_statuses()) == 1
+              and any("resolving conflicts in PR #9" in b for b in posts())
+              and "PR #9: conflicts resolved" in patches()[-1], str(posts()))
+        check("conflict-labels", label_edit(add=("agent:running",), remove=("agent:needs-human",))
+              and label_edit(add=("agent:complete",), remove=("agent:running", "agent:needs-human")),
+              str(edits()))
+        check("conflict-tries", agents[0]["tries"]["_conflicts"] == {"1": 1}
+              and tries()["1"] == 1 and tries()["_conflicts"] == {}, str(tries()))
+
+    human = [issue(1, labels=("agent:needs-human",)), issue(2)]
+    for name, kw, env in (
+            ("unknown", {"mergeable": "UNKNOWN"}, {}), ("mergeable", {"mergeable": "MERGEABLE"}, {}),
+            ("draft", {"isDraft": True}, {}), ("fork", {"isCrossRepository": True}, {}),
+            ("other-base", {"baseRefName": "main"}, {}), ("needs-human", {"issues": human}, {}),
+            ("unlisted", {"issues": [issue(1, author="acme-stranger"), issue(2)]}, {}),
+            ("changed", {"view": {"mergeable": "MERGEABLE"}}, {}),
+            ("clean-probe", {"clean_merge": True}, {}), ("view-fails", {}, {"TEST_VIEW_FAIL": "1"})):
+        with case(f"conflict-skip-{name}"):
+            old = conflict(f"conflict-skip-{name}", **kw)
+            p = resolve(mode="commit", **env)
+            check(f"conflict-skip-{name}", p.returncode == 0 and remote() == old
+                  and agent_branches() == ["agent/issue-2"] and pushed(2)
+                  and not tries().get("_conflicts") and clean(), p.stdout + p.stderr)
+
+    # mode, extra env, outcome text, needs a person at once, tries left on the count
+    for name, mode, env, said, person, used in (
+            ("markers", "resolve-markers", {}, "conflict markers are left", False, 1),
+            ("drop", "resolve-drop", {}, "does not contain the base branch", False, 1),
+            ("no-commit", "nothing", {}, "agent did not finish the merge", True, 1),
+            ("edit-gate", "resolve-edit-gate", {}, "gate edited", True, 1),
+            ("gate-fails", "resolve", {"TEST_GATE_FAIL": "1"}, "gate failed", False, 1),
+            ("agent-error", "is_error", {}, "agent failed", False, 1),
+            ("merged-during", "resolve", {"TEST_PR_MERGED": "1"}, "is not open now", False, 0)):
+        with case(f"conflict-{name}"):
+            old = conflict(f"conflict-{name}")
+            p = resolve(mode, **env)
+            check(f"conflict-{name}", p.returncode == int(name == "agent-error") and remote() == old
+                  and said in patches()[-1] and not pr_comments() and not commit_statuses()
+                  and tries()["_conflicts"] == {"1": used} and "1" not in try_counts(tries())
+                  and (tries().get("_parked", []) == (["1"] if person else []))
+                  and label_edit(add=("agent:needs-human",) if person else (),
+                                 remove=("agent:running",)) and clean() and cost() == 0.25,
+                  f"{p.stderr} {patches()[-1:]} {tries()}")
+
+    for name, mode, env in (("race-agent", "resolve-race", {}),
+                            ("race-push", "resolve", {"TEST_RACE_VIEW": "1"})):
+        with case(f"conflict-{name}"):
+            conflict(f"conflict-{name}")
+            p = resolve(mode, **env)
+            check(f"conflict-{name}", p.returncode == 0 and remote() == git(BARE, "rev-parse", "person")
+                  and "got a new commit" in patches()[-1] and tries()["_conflicts"] == {"1": 0}
+                  and not pr_comments() and never_added("agent:needs-human") and clean(), p.stderr)
+
+    with case("conflict-last-try"):
+        old = conflict("conflict-last-try")
+        TRIES.write_text(json.dumps({"_conflicts": {"1": 1}}))
+        p = resolve(TEST_GATE_FAIL="1")
+        check("conflict-last-try", p.returncode == 0 and remote() == old
+              and tries()["_conflicts"] == {"1": 2} and tries()["_parked"] == ["1"]
+              and label_edit(add=("agent:needs-human",), remove=("agent:running",)), p.stderr)
+
+    with case("conflict-tries-used"):
+        old = conflict("conflict-tries-used")
+        TRIES.write_text(json.dumps({"_conflicts": {"1": 2}}))
+        p = resolve(mode="commit")
+        check("conflict-tries-used", p.returncode == 0 and remote() == old
+              and agent_branches() == ["agent/issue-2"] and "tries are used" in p.stdout, p.stderr)
+
+    with case("conflict-unparked"):
+        old = conflict("conflict-unparked")
+        TRIES.write_text(json.dumps({"1": 1, "_conflicts": {"1": 2}, "_parked": ["1"]}))
+        p = resolve()
+        check("conflict-unparked", p.returncode == 0 and remote() != old and pr_comments()
+              and tries() == {**tries(), "1": 1, "_conflicts": {}, "_parked": []}, p.stderr)
+
+    with case("conflict-count-pruned"):
+        setup("conflict-count-pruned", issues=[])
+        TRIES.write_text(json.dumps({"_conflicts": {"1": 1}}))
+        p = resolve()
+        check("conflict-count-pruned", p.returncode == 0 and tries()["_conflicts"] == {}, p.stderr)
+
+    with case("conflict-killed-repaired"):
+        setup("conflict-killed-repaired", issues=[], running=[{"number": 1}])
+        TRIES.write_text(json.dumps({"1": 1, "_conflicts": {"1": 2}}))
+        p = resolve()
+        check("conflict-killed-repaired", p.returncode == 0 and "2 of 2" in posts()[0]
+              and label_edit(add=("agent:needs-human",), remove=("agent:running",)), p.stderr)
+
+    with case("conflict-two-lanes"):
+        conflict("conflict-two-lanes")
+        with worker(mode="resolve-slow", HARNESS_WORKER_RESOLVE_CONFLICTS="1") as first:
+            wait_for(lambda: len(rows("claude")) == 1)
+            with worker(mode="commit", HARNESS_WORKER_LANE="1",
+                        HARNESS_WORKER_RESOLVE_CONFLICTS="1") as second:
+                out2, err2 = second.communicate(timeout=90)
+            out1, err1 = first.communicate(timeout=90)
+        check("conflict-two-lanes", first.returncode == 0 and second.returncode == 0
+              and sorted(agent_branches()) == ["agent/issue-1", "agent/issue-2"]
+              and "PR #9: skipped; another worker has issue #1" in out2
+              and pushed(2) and len(pr_comments()) == 1 and clean(), err1 + err2)
 
     with case("tries-no-lost-update"):
         setup("tries-no-lost-update", issues=[])

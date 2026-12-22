@@ -766,6 +766,8 @@ class OrgWatchSettings:
     worker_interval: int = 1800
     worker_timeout: int = 3600
     worker_shared_build_cache: bool = False
+    # Off: a worker PR that conflicts with its base waits for a person.
+    worker_resolve_conflicts: bool = False
     post_register: tuple[str, ...] = ()
     limits: OrgWatchLimits = field(default_factory=OrgWatchLimits)
     # The worker's GitHub App (`bin/org-watch app setup`). Not secrets: the
@@ -875,7 +877,8 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
     worker = section.get("worker") or {}
     if not isinstance(worker, dict):
         raise _ow_fail("worker", "must be a mapping")
-    unknown = sorted(set(worker) - {"script", "interval", "timeout", "shared_build_cache"})
+    unknown = sorted(set(worker) - {"script", "interval", "timeout", "shared_build_cache",
+                                    "resolve_conflicts"})
     if unknown:
         raise _ow_fail("worker", f"has unknown key(s): {', '.join(unknown)}")
 
@@ -939,6 +942,8 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
         worker_timeout=_ow_int(worker, "timeout", 3600, 60, "worker.timeout"),
         worker_shared_build_cache=_ow_bool(worker, "shared_build_cache", False,
                                           "worker.shared_build_cache"),
+        worker_resolve_conflicts=_ow_bool(worker, "resolve_conflicts", False,
+                                         "worker.resolve_conflicts"),
         post_register=_ow_strs(section, "post_register", ()),
         limits=lim,
         app_id=app_ids["id"],

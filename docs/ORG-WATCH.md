@@ -286,12 +286,53 @@ has a top-level `Cargo.toml`, Claude and the gate use that path as
 is idle. If watch-tick cannot create the directory, it skips the run and records
 the error.
 
+### Merge conflicts
+
+A worker PR can conflict with the base branch after other PRs merge. By default
+it then waits for a person. Set `org_watch.worker.resolve_conflicts` to `true`
+to let the standard worker resolve it. The setting applies to all repos.
+
+There is no label for this state: the worker reads `mergeable` from GitHub on
+each tick. It takes a PR when all of these are true:
+
+- the head is `agent/issue-N` in the same repo, and the base is the worker's
+  base branch
+- the PR is open, not a draft, and GitHub says `CONFLICTING`
+- issue N is still a ready issue from an allowed author, without
+  `agent:needs-human`
+- a trial merge on this machine conflicts too (GitHub's answer can be old)
+
+A PR in conflict goes before new issues. The worker merges the base into the PR
+branch in a temporary worktree. The agent resolves the conflicts and commits.
+It gets the same tools as for an issue, plus `git rm`. Before the gate, the
+worker checks that the result contains both sides and has no conflict markers.
+The gate must pass. Then the worker pushes to the same PR, posts the `gate`
+status, and comments on the PR with the files and the agent's summary. It never
+forces a push and never merges the PR.
+
+**Review the new commit.** The merge is new code. `merge-on-approval.yml` counts
+only an approval of the latest commit, so an old approval does not merge it.
+
+| Result | What happens |
+|---|---|
+| The agent does not commit the merge, or changes the gate | `agent:needs-human` at once |
+| Gate fails, a side or a marker problem, agent error, timeout | Another try, up to `max_tries_per_issue` |
+| Someone pushes to the PR or closes it during the run, or no gate slot is free | Nothing is pushed. No try is used. The agent cost counts. |
+
+Conflict tries have their own count (`_conflicts` in `agent-tries.json`). A
+resolved PR starts again at zero. To hold a PR, add `agent:needs-human` to its
+**issue**. Remove it for one more try.
+
+Limits: a PR that merges cleanly but breaks the tests of the base is not found.
+When many open PRs change the same files, each merge can put the others in
+conflict again, and each fix is a paid run. The daily limits apply.
+
 ### What the issue shows
 
 | Label | Colour | Meaning |
 |---|---|---|
 | `agent:running` | Yellow (`fbca04`) | A worker is on this issue now. |
-| `agent:complete` | Green (`0e8a16`) | The worker opened a PR. |
+| `agent:complete` | Green (`0e8a16`) | The worker opened a PR. It stays while the worker resolves conflicts in that PR. |
 | `agent:needs-human` | Red (`d93f0b`) | The worker stopped. A person must act. |
 
 Each try has one status comment. The worker edits that comment in place.
