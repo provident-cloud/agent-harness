@@ -14,7 +14,7 @@ environment. Every gate fails closed, and every outcome is journaled.
 Gates, in order (the first that fails ends the tick, exit 0 unless noted):
   1. var/org-watch/STOP exists, or org_watch.enabled is not true.
   2. The repo is not `trusted` in var/org-watch/state.json, or is suspended.
-  3. A daily cap is spent: the repo's runs or dollars (its enablement policy,
+  3. (Skipped when limits.daily_budget is false.) A daily cap is spent: the repo's runs or dollars (its enablement policy,
      never above the harness caps), or the global dollars. Spend is read from
      var/org-watch/runs.jsonl, which this file writes itself and does NOT
      route through log_usage: that one swallows errors and can be switched off,
@@ -470,6 +470,8 @@ def budget_rows(day: str) -> tuple[list[dict], dict[str, deque]]:
 
 
 def budget_problem(name: str, policy: dict[str, Any], settings: h.OrgWatchSettings, day: str) -> str:
+    if not settings.limits.daily_budget:
+        return ""
     try:
         rows, recent = budget_rows(day)
         worked = sum(1 for row in rows if row.get("repo") == name and not idle(row))
@@ -714,7 +716,7 @@ def run_cost(path: Path, name: str) -> float | None:
     except (OSError, ValueError, KeyError, TypeError):
         pass
     h.warn(f"watch-tick {name}: the poll script wrote no cost to HARNESS_COST_FILE; "
-           "unknown spend counts as the day's budget")
+           "unknown spend counts as the day's budget, unless limits.daily_budget is false")
     return None
 
 

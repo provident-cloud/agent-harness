@@ -228,6 +228,13 @@ with (Path(os.environ["OUT"]) / "claude.jsonl").open("a") as f:
                         "start": git("rev-parse", "HEAD"),
                         "tries": json.loads((common / "agent-tries.json").read_text())}) + "\n")
 mode = os.environ.get("TEST_MODE", "commit")
+if mode == "usage-limit":
+    print(json.dumps({"is_error": True, "total_cost_usd": 0,
+                      "result": "You've hit your session limit · resets 3pm"}))
+    sys.exit(1)
+if mode == "usage-limit-text":
+    print("Claude AI usage limit reached")
+    sys.exit(1)
 if mode == "hang-child":
     import time
     child = subprocess.Popen(["sleep", "300"])
@@ -595,7 +602,7 @@ try:
         setup("happy-path", issues=[issue(2), issue(1)])
         p = tick()
         agents, prs = rows("claude"), calls("pr", "create")
-        check("no-deadline", any("agent time limit 45 minutes" in b for b in posts())
+        check("no-deadline", any("agent time limit 90 minutes" in b for b in posts())
               and p.stderr.count("HARNESS_WORKER_DEADLINE") == 1, p.stderr)
         check("happy-path", p.returncode == 0 and len(agents) == 1 and len(prs) == 1
               and Path(agents[0]["cwd"]) != REPO and not Path(agents[0]["cwd"]).is_relative_to(REPO)
@@ -737,6 +744,25 @@ try:
               and not rows("gate") and not pushed() and not calls("pr", "create")
               and cost() == 0.25 and stopped() and never_added("agent:needs-human")
               and "no gate slot free in time" in patches()[-1] and clean(), p.stderr)
+
+    for mode in ("usage-limit", "usage-limit-text"):
+        with case(mode):
+            setup(mode)
+            TRIES.write_text(json.dumps({"1": 1}))
+            pause = TRIES.parent / "agent-usage-pause"
+            pause.unlink(missing_ok=True)
+            p = tick(mode=mode)
+            check(f"{mode}-keeps-try", p.returncode == 1 and tries()["1"] == 1 and pause.exists()
+                  and never_added("agent:needs-human") and "usage limit" in patches()[-1]
+                  and not pushed() and clean(), p.stderr)
+            p = tick()
+            check(f"{mode}-pauses", p.returncode == 0 and "paused" in p.stdout
+                  and len(rows("claude")) == 1 and cost() == 0, p.stderr)
+            os.utime(pause, (time.time() - 1801,) * 2)
+            p = tick()
+            check(f"{mode}-resumes", p.returncode == 0 and len(rows("claude")) == 2 and pushed(),
+                  p.stderr)
+            pause.unlink(missing_ok=True)
 
     with case("gate-short-time-runs"):
         # An agent that used all its time leaves a bit less than GATE_RESERVE:

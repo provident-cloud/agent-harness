@@ -107,12 +107,13 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 
 def config(enabled: bool = True, slots: int = 1, lanes: int = 1,
-           load_limit: float = 0) -> None:
+           load_limit: float = 0, budget: bool = True) -> None:
     (ROOT / "config" / "harness.yaml").write_text(
         f"version: 1\ntier: 32gb\nworkspace_root: {WS}\norg_watch:\n"
         f"  enabled: {str(enabled).lower()}\n  owners: [acme]\n  approvers: [alice]\n"
         f"  quarantine_dir: '{TMP / 'q'}'\n  limits:\n    max_concurrent_ticks: {slots}\n"
         f"    admit_load_per_core: {load_limit}\n    max_concurrent_gates: 2\n"
+        f"    daily_budget: {str(budget).lower()}\n"
         "    daily_usd_per_repo: 10\n    daily_usd_global: 20\n    daily_runs_per_repo: 12\n"
         f"    max_parallel_workers_per_repo: {lanes}\n")
 
@@ -298,6 +299,13 @@ try:
     code, err = tick(TEST_COST="0.1")
     check("no-cost-spends-the-day", not ran() and "reported no cost" in rows()[-1]["reason"],
           str(rows()[-1]))
+    config(budget=False)  # same journal: one unknown cost, then dollars and runs over the caps
+    for spent in ("50", "50", "50", "50", "0.1"):
+        (OUT / "ran").unlink(missing_ok=True)
+        code, err = tick(TEST_COST=spent)
+    check("budget-off-never-stops", ran() and rows()[-1]["outcome"] == "ran"
+          and rows()[-1]["cost_usd"] == 0.1, str(rows()[-1]))
+    config()
     reset()
     with RUNS.open("a") as fh:
         fh.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),

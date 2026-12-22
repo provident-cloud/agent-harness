@@ -723,6 +723,8 @@ class OrgWatchLimits:
     max_concurrent_gates: int = 1
     admit_load_per_core: float = 0.0
     max_tries_per_issue: int = 3
+    # False: no daily cap (runs, dollars, unknown cost) stops a run.
+    daily_budget: bool = True
     daily_usd_per_repo: float = 10.0
     daily_usd_global: float = 40.0
     daily_runs_per_repo: int = 12
@@ -904,6 +906,7 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
     lim = OrgWatchLimits(
         max_parallel_workers_per_repo=lanes,
         max_concurrent_gates=gates, admit_load_per_core=float(load),
+        daily_budget=_ow_bool(limits, "daily_budget", d.daily_budget, "limits.daily_budget"),
         **{k: _ow_int(limits, k, getattr(d, k), 1, f"limits.{k}")
            for k in ("max_new_repos_per_tick", "max_managed_watches", "max_concurrent_ticks",
                      "max_tries_per_issue", "daily_runs_per_repo")},
