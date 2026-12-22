@@ -319,8 +319,8 @@ harness root and passes its path in `HARNESS_BUILD_CACHE_DIR`. If the worktree
 has a top-level `Cargo.toml`, the worker links `<worktree>/target` to that path.
 So tools that read files from `target/` find the new build. Git must ignore the
 link: use `/target` or `target` in `.gitignore`. The pattern `target/` matches
-only a directory, not a link. If git does not ignore the link, the worker sets
-`CARGO_TARGET_DIR` to the cache path instead. To clear a lane's cache, delete its
+only a directory, not a link. If git does not ignore the link, the worker removes
+it. `CARGO_TARGET_DIR` always names the cache path. To clear a lane's cache, delete its
 directory while the lane is idle. If watch-tick cannot create the directory, it
 skips the run and records the error.
 
@@ -441,7 +441,8 @@ Each issue names its round on one line: `Build round: rate-limits`. A name has
 If the line is missing or the name is bad, the worker comments once and the
 issue waits.
 
-1. One round is active in each repo: the round of the oldest ready issue. If the
+1. One round is active in each repo: the round of the oldest issue that can start.
+   A round with merged PRs stays active until it is in the base branch. If the
    branch does not exist, the worker makes it from the base branch.
 2. Agents start from the round branch, and their PRs target it.
 3. Before a PR merges into the round, the harness runs `check`, not the gate.
@@ -452,7 +453,8 @@ issue waits.
 6. The worker merges the base branch into the round and runs the gate. If the
    base moves during the gate, it does this step again.
 7. The round goes to the base branch in its own PR, `round/<name>` to the base.
-   When the gate is green, the worker merges it and deletes the round branch. If
+   When the gate is green, the worker merges it and deletes the round branch. It
+   keeps the branch while an open PR targets it. If
    issues with that name are left, the same name starts again from the new base.
 
 **When the gate runs.** The round is due at the first of these. The settings are
@@ -481,13 +483,18 @@ restart does not lose them. The worker looks at them on each tick.
 
 **Red round.** If the gate fails, one fix agent gets the log and the history of
 the round. Then the gate runs again. After 3 red gates, the worker adds
-`agent:needs-human` and comments on the round PR. The base branch does not get
-the round.
+`agent:needs-human` to the round PR and comments there. The base branch does not
+get the round, and no new issue starts in the repo. Remove the label to let the
+worker try again, or merge the PR yourself. The same stop occurs when the base
+branch does not merge cleanly into the round, and when three pushes or merges of
+the round are refused.
 
 **When a person must act.**
 
 - An issue with `agent:needs-human` does not hold its round. It goes into a later
   run of the same round name.
+- A `round/` branch with no worker PR in it belongs to a person. The worker does
+  not merge or delete it.
 - A PR that changes the trust surface or `.github/` needs a person, both into the
   round and from the round into the base branch.
 

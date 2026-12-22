@@ -92,7 +92,8 @@ if a[:3] == ["api", "-X", "PUT"]:  # the merge: a real one, in the bare remote
     into = known.get("baseRefName", "next")
     g("fetch", "-q", "origin", into)
     base = g("rev-parse", "FETCH_HEAD")
-    sha = g("commit-tree", head + "^{tree}", "-p", base, "-p", head, "-m", f"Merge PR {number}")
+    sha = g("commit-tree", head + "^{tree}", "-p", base, "-p", head, "-m",
+            f"Merge pull request #{number} from acme/{known.get('headRefName', 'agent/issue-1')}")
     g("push", "-q", "origin", f"{sha}:refs/heads/{into}")
     (out / "merged.json").write_text(json.dumps({"number": int(number), "sha": sha}))
     if os.environ.get("TEST_MERGE_LOST_ANSWER"):
@@ -160,6 +161,8 @@ if a[:2] in (["issue", "list"], ["pr", "list"]):
         limit = "10" if "--head" in a else "100"
     if a[:2] == ["issue", "list"] and opt("--label") == "agent:running":
         limit = "100"
+    if a[:2] == ["pr", "list"] and "--base" in a and opt("--state") == "open":
+        limit = "100" if "--head" in a else "1"
     if "--limit" not in a or opt("--limit") != limit:
         sys.exit(2)
 if a[:2] == ["label", "list"]:
@@ -227,7 +230,10 @@ elif a[:2] == ["pr", "list"] and opt("--state") == "all" and "isCrossRepository"
 elif a[:2] == ["pr", "list"] and "--head" in a:
     assert opt("--state") in ("all", "open")
     found = fixture["prs"] + (fixture.get("closed", []) if opt("--state") == "all" else [])
-    print(json.dumps([p for p in found if p["headRefName"] == opt("--head")]))
+    print(json.dumps([p for p in found if p["headRefName"] == opt("--head")
+                      and ("--base" not in a or p["baseRefName"] == opt("--base"))]))
+elif a[:2] == ["pr", "list"] and "--base" in a:
+    print(json.dumps([p for p in fixture["prs"] if p["baseRefName"] == opt("--base")]))
 elif a[:2] == ["pr", "list"]:
     assert opt("--state") == "open"
     print(json.dumps(fixture["prs"]))
@@ -762,7 +768,7 @@ try:
                 (cache / "older-build").write_text("acme")
                 extra["HARNESS_BUILD_CACHE_DIR"] = str(cache)
             p = tick(gate="scripts/gate.sh", HARNESS_WORKER_LANE="2", **extra, **env)
-            expected = {"link": (str(cache), None), "env": (None, str(cache)), None: (None, None)}[used]
+            expected = {"link": (str(cache), str(cache)), "env": (None, str(cache)), None: (None, None)}[used]
             check(name, p.returncode == 0 and pushed() and clean() and all(
                 [(row["link"], row["target_dir"]) for row in rows(tool)] == [expected]
                 for tool in ("claude", "gate")), f"{p.stderr} {rows('claude')} {rows('gate')}")
@@ -794,7 +800,7 @@ try:
         p = subprocess.run([WORKER_PYTHON, "-c", probe, str(TARGET / "bin/agent-worker")], cwd=REPO,
                            env={**GENV, "HARNESS_BUILD_CACHE_DIR": str(cache)},
                            capture_output=True, text=True, timeout=60)
-        check("build-cache-link-states", p.stdout.splitlines() == ["link -", "link -", "none env", "dir env"]
+        check("build-cache-link-states", p.stdout.splitlines() == ["link env", "link env", "none env", "dir env"]
               and [f.name for f in cache.iterdir()] == ["older-build"], p.stdout + p.stderr)
 
     with case("gate-fails"):
@@ -2366,7 +2372,7 @@ try:
         if merge:
             side = g("rev-parse", "HEAD")
             g("checkout", "-q", "--detach", tip)
-            g("merge", "-q", "--no-ff", "-m", f"Merge PR for {path}", side)
+            g("merge", "-q", "--no-ff", "-m", f"Merge pull request #7 from acme/agent/issue-7 ({path})", side)
         g("push", "-q", "origin", f"HEAD:refs/heads/{ref}")
         g("checkout", "-q", "main")
         return git(BARE, "rev-parse", ref)
@@ -2571,6 +2577,77 @@ try:
         p = rounds()
         check("round-name-again", rows("claude")[0]["start"] == base and len(merges()) == 1,
               p.stdout + p.stderr)
+
+    with case("round-base-name"):
+        setup("round-base-name", issues=[of(1)])
+        p = rounds(HARNESS_BASE_BRANCH="round/one")
+        check("round-base-name", p.returncode == 1 and not rows("claude"), p.stdout + p.stderr)
+
+    with case("round-off-check-is-no-proof"):  # rounds were turned off, the PR retargeted
+        head, base = green("round-off-check-is-no-proof", moved=False)
+        rec = tries()
+        rec["_merge"]["1"]["kind"] = "check"
+        TRIES.write_text(json.dumps(rec))
+        p = merging("is_error")
+        check("round-off-check-is-no-proof", not merges() and "only the check" in p.stdout, p.stdout)
+
+    with case("round-of-a-person"):  # no worker PR in it: it is not ours
+        setup("round-of-a-person", issues=[])
+        change("round/mine", "origin/next", "mine.txt", merge=False)
+        p = rounds(limits={"size": 1, "hours": 1})
+        check("round-of-a-person", p.returncode == 0 and not rows("gate") and has_round("mine"),
+              p.stdout + p.stderr)
+
+    with case("round-person-worktree"):
+        filled("round-person-worktree")
+        mine = OUT / "mine"
+        git(REPO, "fetch", "-q", "origin")
+        git(REPO, "worktree", "add", "-q", "-b", "round/one", str(mine), "origin/round/one")
+        (mine / "work.txt").write_text("not committed\n")
+        p = rounds()
+        check("round-person-worktree", len(merges()) == 1
+              and (mine / "work.txt").read_text() == "not committed\n", p.stdout + p.stderr)
+
+    with case("round-unlisted-claim"):  # another lane has an issue that this tick does not list
+        filled("round-unlisted-claim")
+        claims = TRIES.parent / "agent-claims"
+        claims.mkdir()
+        with (claims / "issue-5.lock").open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            p = rounds(limits={"size": 1})
+        check("round-unlisted-claim", not rows("gate") and "waits for #5" in p.stdout, p.stdout + p.stderr)
+
+    with case("round-recovers-first-branch"):  # killed after the push, before the PR
+        setup("round-recovers-first-branch", issues=[of(1)])
+        p = rounds(TEST_PR_FAIL="1")
+        made = pushed() and not merges()
+        p = rounds()
+        check("round-recovers-first-branch", made and len(rows("claude")) == 1 and "1" in tries()["_merge"]
+              and option(calls("pr", "create")[-1], "--base") == "round/one", p.stdout + p.stderr)
+
+    with case("round-push-refused"):
+        filled("round-push-refused")
+        change("next", "origin/next", "person.txt", merge=False)
+        hook = BARE / "hooks/pre-receive"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        for _ in range(3):
+            p = rounds()
+        check("round-push-refused", len(rows("gate")) == 3 and not merges() and human_label()
+              and "could not push" in posts()[-1], p.stdout + p.stderr)
+
+    with case("round-fork-pr"):
+        filled("round-fork-pr", prs=[{"number": 8, "headRefName": "round/one", "baseRefName": "next",
+                                      "labels": [], "state": "OPEN", "mergeable": "MERGEABLE",
+                                      "isDraft": False, "isCrossRepository": True}])
+        p = rounds()
+        check("round-fork-pr", len(calls("pr", "create")) == 1 and len(merges()) == 1, p.stdout + p.stderr)
+
+    with case("round-gate-status"):
+        head = filled("round-gate-status")
+        p = rounds()
+        check("round-gate-status", [s["sha"] for s in commit_statuses()] == [head], p.stderr)
 
     with case("round-keeps-branch-of-open-pr"):
         filled("round-keeps-branch-of-open-pr", issues=[of(1, labels=("agent:needs-human",))],

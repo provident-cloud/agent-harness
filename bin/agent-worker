@@ -27,7 +27,7 @@ worker runs the gate there; after a red gate an agent gets one chance to fix it.
 With worker.check in the policy (a quick script, such as a compile), agents run
 that and never the gate. A red gate on a new issue then also gets one fix.
 With HARNESS_BUILD_CACHE_DIR, a Cargo worktree's `target` is a link to that
-directory if git ignores the link; else CARGO_TARGET_DIR names it.
+directory if git ignores the link. CARGO_TARGET_DIR always names it.
 With HARNESS_AUTO_MERGE, this code (never the agent) merges a worker PR whose
 exact commit passed the gate on the current base. One merge at a time in a repo.
 If the base moved, a later tick merges the base in and gates again, with no agent.
@@ -1080,10 +1080,8 @@ def build_env(wt: Path) -> dict:
     env = os.environ.copy()
     cache = env.get("HARNESS_BUILD_CACHE_DIR")
     if cache and (wt / "Cargo.toml").is_file():
-        if link_target(wt, cache):
-            env.pop("CARGO_TARGET_DIR", None)  # It would send the build past the link.
-        else:
-            env["CARGO_TARGET_DIR"] = cache
+        link_target(wt, cache)
+        env["CARGO_TARGET_DIR"] = cache  # Also with the link: a repo's own Cargo config can name another.
     return env
 
 
@@ -1607,7 +1605,7 @@ def resolve_conflict(job: Job, issue: dict, pr: dict, target: str, base: str, ga
     job.outcome = f"PR #{number}: conflicts resolved"
     # A PR with a person's commits has no record of its old head: it stays with people.
     if auto and tries.get("_merge", {}).get(n, {}).get("head") == old:
-        remember_merge(n, head, target, tries)
+        remember_merge(n, head, target, tries, job.kind)
         job.outcome += merge_after_push(job, n, number, base, common, tries, auto)
     return 0
 
@@ -1656,11 +1654,12 @@ class MergeStatus(Status):
                 "again." + (f"\n\n{self.problem}" if self.problem else ""))
 
 
-def remember_merge(n: str, head: str, base: str, tries: Tries) -> None:
-    """Record that head passed the gate with the commit base merged in. Only a
-    recorded head is ever merged, so a person's later push stops the auto-merge."""
+def remember_merge(n: str, head: str, base: str, tries: Tries, kind: str) -> None:
+    """Record that head passed the gate (or the check: kind) with the commit base merged
+    in. Only a recorded head is ever merged, so a person's later push stops the auto-merge."""
     tries.update(lambda t: t.setdefault("_merge", {}).__setitem__(
-        n, {"head": head, "base": base, "tries": t["_merge"].get(n, {}).get("tries", 0)}))
+        n, {"head": head, "base": base, "kind": kind,
+            "tries": t["_merge"].get(n, {}).get("tries", 0)}))
 
 
 def forget_merge(n: str, tries: Tries) -> None:
@@ -1814,7 +1813,10 @@ def find_merge(prs: list, order: list, base: str, tries: Tries, common: Path) ->
         try:
             tries.reload()
             rec = tries.get("_merge", {}).get(n)
-            why = "it was handled" if rec is None else merge_blocked(n, pr["number"], rec["head"], base)
+            # A check is no proof for a PR into the base: rounds were turned off since.
+            weak = rec is not None and rec.get("kind", "gate") == "check" and not rounds_on
+            why = "it was handled" if rec is None else (
+                "it passed only the check, not the gate" if weak else None) or merge_blocked(n, pr["number"], rec["head"], base)
             if why is None:
                 target = base_commit(common, base)
                 if target == rec["base"]:
@@ -1869,7 +1871,7 @@ def merge_pr(job: Job, n: str, pr: dict, target: str, base: str, gate: str,
         status.local("push")
         # Never force: git refuses this push if someone else pushed first.
         run("git", "push", "origin", f"{head}:refs/heads/{branch}", cwd=wt, timeout=300)
-        remember_merge(n, head, target, tries)
+        remember_merge(n, head, target, tries, job.kind)
         report_gate_status(job, head, gate, wt)
     job.outcome = "the merge call failed"
     why = merge_now(job, n, number, head, target, base, common, auto)
@@ -1946,14 +1948,17 @@ class Rounds:
                 if other and is_ancestor(other[0], f"origin/{self.land}"):
                     continue
                 changes.append((int(when), subject))
-            if changes:
+            # A branch that holds no worker PR belongs to a person: never land or delete it.
+            if any(re.search(r"\bagent/issue-\d+", subject) for _, subject in changes):
                 found[name] = changes
         return found
 
     def live(self, but: str = "") -> list[str]:
-        """The issues (not `but`) that a run works on now."""
+        """The issues (not `but`) that a run works on now. From the claim files: another
+        lane can have an issue that this tick's list does not."""
         found = []
-        for n in self.names:
+        for path in sorted(claim_path(self.common, "0").parent.glob("issue-*.lock")):
+            n = path.stem.removeprefix("issue-")
             if n == but:
                 continue
             claim = try_lock(claim_path(self.common, n))
@@ -1977,12 +1982,18 @@ class Rounds:
             dep_state(d, ROUND + name, self.merged, states) == "done" for d in deps)
 
     def pending(self, issue: dict) -> bool:
-        """Its open PR can go into its round, or has a conflict that a run can resolve."""
+        """Its open PR can go into its round, or has a conflict that a run can resolve, or
+        its pushed branch still needs a PR."""
         n = str(issue["number"])
         base = ROUND + (self.names[n] or "")
         pr = next((pr for pr in self.prs if pr["headRefName"] == f"agent/issue-{n}"), None)
-        if (pr is None or pr["baseRefName"] != base
-                or NEEDS_HUMAN in {label["name"] for label in issue.get("labels", [])}):
+        if NEEDS_HUMAN in {label["name"] for label in issue.get("labels", [])}:
+            return False
+        if pr is None:
+            branch = f"agent/issue-{n}"
+            return branch in self.pushed and not gh(
+                "pr", "list", "--state", "all", "--head", branch, "--limit", "1", "--json", "number")
+        if pr["baseRefName"] != base:
             return False
         if conflicting(pr, base):
             return self.resolve and tries_used(self.tries, n, conflict=True) < self.maximum
@@ -2002,7 +2013,7 @@ class Rounds:
             return landing
         if self.commits:
             return min(self.commits, key=lambda name: self.commits[name][0][0])
-        live = [self.names[n] for n in self.live() if self.names[n]]
+        live = [self.names[n] for n in self.live() if self.names.get(n)]
         if live:
             return live[0]
         return next((self.names[str(i["number"])] for i in self.order
@@ -2040,7 +2051,8 @@ class Rounds:
             changed = sum(int(k) for k in re.findall(r"(\d+) (?:insertion|deletion)", stat))
             if changed >= lines:
                 return f"{changed} changed lines"
-        if not any(self.startable(i) for i in self.issues(self.active)) and not self.live():
+        if not self.live() and not any(self.startable(i) or self.pending(i)
+                                       for i in self.issues(self.active)):
             return "no work is left in it"
         return ""
 
@@ -2050,7 +2062,7 @@ class Rounds:
         self.tries.reload()
         if self.tries.get("_landing"):
             return "a round is in its gate"
-        if any(self.names[k] and self.names[k] != self.active for k in self.live(but=n)):
+        if any(self.names.get(k) and self.names[k] != self.active for k in self.live(but=n)):
             return "a run works on another round"
         return None
 
@@ -2124,8 +2136,10 @@ def label_for_person(number: str) -> bool:
 def round_pr(rounds: Rounds, due: str) -> tuple[int, bool]:
     """(number, waits for a person) of the active round's PR. Opens it if there is none."""
     branch = ROUND + rounds.active
-    found = gh("pr", "list", "--state", "open", "--head", branch, "--base", rounds.land,
-               "--limit", "1", "--json", "number,labels")
+    # A fork can have a branch of the same name.
+    found = [pr for pr in gh("pr", "list", "--state", "open", "--head", branch, "--base", rounds.land,
+                             "--limit", "100", "--json", "number,labels,isCrossRepository")
+             if not pr["isCrossRepository"]]
     if found:
         return found[0]["number"], NEEDS_HUMAN in {label["name"] for label in found[0]["labels"]}
     changes = "\n".join(f"- {subject}" for _, subject in rounds.commits[rounds.active])
@@ -2134,6 +2148,18 @@ def round_pr(rounds: Rounds, due: str) -> tuple[int, bool]:
                 f"The full gate runs on this round now: {due}. When it is green, the worker merges "
                 f"the round into `{rounds.land}`.\n\n" + fenced(changes, 6000)))
     return int(re.search(r"/pull/(\d+)", p.stdout)[1]), False
+
+
+def push_round(job: Job, wt: Path, head: str, branch: str) -> bool:
+    """Never force: git refuses this push if someone else pushed first. A failure counts,
+    so that a branch rule cannot make the worker gate the same round for ever."""
+    p = run("git", "push", "origin", f"{head}:refs/heads/{branch}", cwd=wt, timeout=300, check=False)
+    if p.returncode:
+        job.status.failed()
+        job.outcome = "push failed"
+        job.status.report("The worker could not push to the round.\n\n"
+                          + fenced(redact(p.stderr)[-1500:], 3000))
+    return p.returncode == 0
 
 
 def finish_round(job: Job, rounds: Rounds, due: str, gate: str, check: str,
@@ -2163,7 +2189,10 @@ def finish_round(job: Job, rounds: Rounds, due: str, gate: str, check: str,
     job.outcome = "the round run failed"
     status.local("setup")
     target = base_commit(common, land)
-    wt = add_worktree(job, branch, old)
+    # Not the round's own name: add_worktree removes a worktree that has the branch, and
+    # a person can have the round checked out.
+    local = f"round-gate/{name}"
+    wt = add_worktree(job, local, old)
     if not is_ancestor(target, old):
         p = run("git", "-c", "rerere.enabled=false", "merge", "--no-ff", "-m",
                 f"Merge {land} into {branch}", target, cwd=wt, timeout=300, check=False)
@@ -2189,7 +2218,7 @@ def finish_round(job: Job, rounds: Rounds, due: str, gate: str, check: str,
             if status.k >= status.maximum:
                 return 0
             fixed = fix_red_gate(
-                job, wt, land, branch, commit, gate, check, deadline,
+                job, wt, land, local, commit, gate, check, deadline,
                 f"It holds build round {name}: work of several agents that was merged with no test "
                 "run.", f"`git log --first-parent origin/{land}..HEAD` lists the merged changes, and "
                 "`git show -m --first-parent <commit>` shows one of them. Fix what they broke",
@@ -2201,13 +2230,13 @@ def finish_round(job: Job, rounds: Rounds, due: str, gate: str, check: str,
                 status.non_retryable = True
                 job.outcome = "the fix agent changed the history of the round"
                 return 0
-            if head != commit:  # Keep the fix, also when this run stops before the next gate.
-                job.outcome = "push failed"
-                run("git", "push", "origin", f"{head}:refs/heads/{branch}", cwd=wt, timeout=300)
-        job.outcome = "push failed"
+            # Keep the fix, also when this run stops before the next gate.
+            if head != commit and not push_round(job, wt, head, branch):
+                return 1
         status.local("push")
-        # Never force: git refuses this push if someone else pushed first.
-        run("git", "push", "origin", f"{head}:refs/heads/{branch}", cwd=wt, timeout=300)
+        if not push_round(job, wt, head, branch):
+            return 1
+        report_gate_status(job, head, gate, wt)
         tries.update(lambda t: t.setdefault("_rounds", {}).setdefault(name, {}).update(
             green=[head, target]))
     if for_a_person(str(number), number, target, head, tries, auto):
@@ -2229,7 +2258,7 @@ def finish_round(job: Job, rounds: Rounds, due: str, gate: str, check: str,
         t.get("_rounds", {}).pop(name, None)
     tries.update(landed)
     # GitHub closes the PRs into a deleted branch. One that waits for a person needs it.
-    if not any(pr["baseRefName"] == branch for pr in rounds.prs):
+    if not gh("pr", "list", "--state", "open", "--base", branch, "--limit", "1", "--json", "number"):
         p = run("git", "push", f"--force-with-lease=refs/heads/{branch}:{head}", "origin",
                 f":refs/heads/{branch}", timeout=300, check=False)
         if p.returncode:
@@ -2273,6 +2302,8 @@ def main() -> int:
         limits = json.loads(os.environ.get("HARNESS_ROUND_LIMITS") or "{}")
         full_gate, land = gate, base
         if rounds_on:
+            if base.startswith(ROUND):
+                raise ValueError(f"the base branch must not start with {ROUND} when rounds are on")
             if not (auto and gate and check):
                 print("agent-worker: build rounds need worker.gate, worker.check and auto-merge "
                       "for this repo; nothing starts", file=sys.stderr)
@@ -2473,12 +2504,12 @@ def main() -> int:
             return 0
         job.outcome = "push failed"
         status.local("push")
-        run("git", "push", "-u", "origin", f"{head}:refs/heads/{branch}", cwd=wt, timeout=300)
-        report_gate_status(job, head, gate, wt)
-        if auto:
+        if auto:  # Before the push: a run that is killed after it can still be finished.
             # The commit the agent started from: origin/<base> can have moved since.
             started = run("git", "merge-base", head, f"origin/{base}", cwd=wt).stdout.strip()
-            remember_merge(n, head, started, tries)
+            remember_merge(n, head, started, tries, job.kind)
+        run("git", "push", "-u", "origin", f"{head}:refs/heads/{branch}", cwd=wt, timeout=300)
+        report_gate_status(job, head, gate, wt)
         job.outcome = "PR creation failed"
         p = run("gh", "pr", "create", "--base", base, "--head", branch,
                 "--title", redact(pick["title"]),
