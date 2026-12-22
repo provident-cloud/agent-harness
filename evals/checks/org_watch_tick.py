@@ -90,7 +90,9 @@ if [ "$1" = api ]; then
     # Fail the first FAKE_PULLS_FAIL calls, or every call after FAKE_PULLS_OK.
     if [ "$n" -le "${FAKE_PULLS_FAIL:-0}" ] || [ "$n" -gt "${FAKE_PULLS_OK:-999}" ]; then
       echo "gh: error (HTTP 500)" >&2; exit 1
-    fi ;;
+    fi
+    # The first FAKE_PULLS_CARRIED calls find a pull request.
+    if [ "$n" -le "${FAKE_PULLS_CARRIED:-0}" ]; then echo '[{"number": 7}]'; exit 0; fi ;;
   esac
   echo "${FAKE_PULLS:-[]}"; exit 0
 fi
@@ -464,6 +466,7 @@ os.execv(os.environ["TEST_REAL_GIT"], ["git", *sys.argv[1:]])
     git_shim.chmod(0o755)
     # Long sleeps in the tick are recorded, not slept. TEST_SLEEP_JUMP moves its
     # clock by that much too; TEST_SLEEP_SIGNAL sends it that signal instead;
+    # TEST_SIGNAL_BURST then repeats it before each change of the signal mask;
     # TEST_SLEEP_HOLD waits for $OUT/release. TEST_HANG cuts the timeout of a
     # command with that word in it to 1 s.
     clock = TMP / "clock"
@@ -478,6 +481,7 @@ def sleep(secs):
         print(int(secs), file=log)
     skew[0] += float(os.environ.get("TEST_SLEEP_JUMP", 0))
     if os.environ.get("TEST_SLEEP_SIGNAL"):
+        burst.append(getattr(signal, os.environ["TEST_SLEEP_SIGNAL"]))
         os.kill(os.getpid(), getattr(signal, os.environ["TEST_SLEEP_SIGNAL"]))
         with open(os.path.join(os.environ["OUT"], "sleeps"), "a") as log:
             print(999, file=log)  # not reached: the signal ends the wait at once
@@ -487,6 +491,13 @@ def sleep(secs):
             if os.path.exists(os.path.join(os.environ["OUT"], "release")):
                 break
             real_sleep(0.1)
+burst, real_mask = [], signal.pthread_sigmask
+def mask(how, signals):
+    if burst and os.environ.get("TEST_SIGNAL_BURST"):
+        os.kill(os.getpid(), burst[0])
+        real_sleep(0.01)  # let the handler run, if the signal is not blocked
+    return real_mask(how, signals)
+signal.pthread_sigmask = mask
 time.sleep, time.monotonic = sleep, lambda: real_clock() + skew[0]
 import subprocess
 real_run = subprocess.run
@@ -544,6 +555,11 @@ signal.signal(signal.SIGINT, signal.default_int_handler)  # a background job ign
     check("push-check-sigint-in-wait-revokes", code == 130 and s["state"] == "pending-approval"
           and "stopped before a retry" in s["revoked"]["why"] and one_row(),
           f"{code} {s} {rows()} {err[-300:]}")
+    for sig, stopped in (("SIGTERM", 143), ("SIGINT", 130)):
+        code, err, s, r, *_ = pushes(TEST_FETCH_FAILS="99", TEST_SLEEP_SIGNAL=sig, TEST_SIGNAL_BURST="1")
+        check(f"push-check-{sig.lower()}-burst-revokes", code == stopped
+              and s["state"] == "pending-approval" and "stopped before a retry" in s["revoked"]["why"]
+              and one_row(), f"{code} {s} {rows()} {err[-300:]}")
     code, err, s, r, waits, fetches, _ = pushes(TEST_FETCH_TERM="1")
     check("push-check-sigterm-in-first-call-writes-row", code == 143 and one_row(failures=None)
           and "nobody checked this run" in err, f"{code} {rows()} {err[-300:]}")
@@ -659,6 +675,9 @@ os.execv({str(TARGET / "bin" / "org-watch")!r}, ["org-watch", *sys.argv[1:]])
     check("direct-push-stops-the-search", s["state"] == "pending-approval"
           and "direct push to main during" in s["revoked"]["why"] and len(r["direct_push"]) == 1
           and (calls, waits) == (1, []), f"{s} {calls} {waits} {r} {err[-300:]}")
+    code, err, s, r, waits, fetches, calls = pushes(TEST_PUSH_MAIN="2", FAKE_PULLS_CARRIED="1")
+    check("direct-push-under-a-newer-pr-revokes", s["state"] == "pending-approval"
+          and "direct push to main during" in s["revoked"]["why"] and calls == 2, f"{s} {calls} {err[-300:]}")
     code, err, s, r, waits, fetches, calls = pushes(
         TEST_PUSH_MAIN="1", FAKE_PULLS_FAIL="1", FAKE_PULLS='[{"number": 7}]')
     check("push-check-transient-query-keeps-trust", s["state"] == "trusted"
