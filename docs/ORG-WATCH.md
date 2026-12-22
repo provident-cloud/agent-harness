@@ -229,7 +229,7 @@ and keeps the record under `_queued`. When `watch-tick` skips the worker (daily
 limit, busy slot), no comment comes until the next tick that runs.
 
 **More than one worker in a repo.** Each worker runs in a lane
-(`HARNESS_WORKER_LANE`, 0 to 3; 0 by default). A lane runs one worker at a
+(`HARNESS_WORKER_LANE`, 0 to 7; 0 by default). A lane runs one worker at a
 time: lane 0 holds `agent-worker.lock`, lane N holds `agent-worker-laneN.lock`,
 in git's common directory. A worker claims its issue with
 `agent-claims/issue-N.lock` and holds the claim until it exits. Another lane
@@ -241,12 +241,12 @@ pick. A repair skips an issue whose claim is held. Every write to
 `agent-tries.json` re-reads the file under `agent-tries.lock` and replaces it
 whole, so two workers never lose each other's counts.
 
-**Lanes.** `limits.max_parallel_workers_per_repo` (1 to 4, default 1) sets the
+**Lanes.** `limits.max_parallel_workers_per_repo` (1 to 8, default 1) sets the
 number of lanes for each repo on the standard worker. A repo can lower it with
 `limits.max_parallel_workers` in its enablement file; it cannot raise it. When
 the repo does not set the key, the harness value applies, also after you raise
 it. Each tick of `bin/org-watch` installs one launchd job per extra lane,
-`local.agent-harness.watch.<name>+laneN` (N = 1 to 3), and removes the lanes
+`local.agent-harness.watch.<name>+laneN` (N = 1 to 7), and removes the lanes
 above the limit. A lane job is `bin/issue-watch install ... --lane N`: the same
 `bin/watch-tick`, with `HARNESS_WORKER_LANE=N` and the log
 `.claude/dev-loop/log/launchd.laneN.log`. Each lane tick is a normal tick: it
@@ -255,6 +255,12 @@ repos), passes the same budget check, and writes its own journal row with
 `lane`. A lane above the limit defers and runs nothing. Lanes do not count
 against `max_managed_watches`. `bin/org-watch status` shows `lanes 0,1` and one
 `RUNNING` entry for each lane that runs.
+
+Every lane polls GitHub, also when it is idle, and an idle poll holds a slot for
+some seconds. With many lanes, raise `worker.interval` and set
+`max_concurrent_ticks` above the number of workers you want. The App has an
+hourly API limit for all repos together. Many workers also finish near the same
+time: raise `worker.timeout` so that they can wait for a gate slot.
 
 The worker and watch-tick take `agent-fetch.lock` in git's common directory
 before they fetch. After 120 seconds they warn and fetch without the lock.

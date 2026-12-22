@@ -261,7 +261,7 @@ try:
     run(str(ROOT / "bin" / "issue-watch"), "uninstall", "--name", "standard+lane2")
     for bad, args, needle in (("lane-needs-standard", ("--managed-by", "org-watch"), "--lane requires"),
                               ("lane-range", ("--script", "@standard", "--managed-by", "org-watch",
-                                              "--lane", "4"), "--lane takes 1, 2 or 3"),
+                                              "--lane", "8"), "--lane takes 1 to 7"),
                               ("lane-plus-name", ("--script", "@standard", "--managed-by", "org-watch",
                                                   "--name", "a+b"), "cannot hold '+'")):
         extra = () if "--lane" in args else ("--lane", "1") if bad == "lane-needs-standard" else ()

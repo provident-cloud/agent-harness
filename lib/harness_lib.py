@@ -712,7 +712,7 @@ ORG_WATCH_CREDENTIALS = ("github_app",)
 ORG_WATCH_MIN_INTERVAL = 60
 
 
-MAX_WORKER_LANES = 4  # bin/agent-worker takes HARNESS_WORKER_LANE 0-3.
+MAX_WORKER_LANES = 8  # bin/agent-worker takes HARNESS_WORKER_LANE 0-7.
 
 
 @dataclass(frozen=True)

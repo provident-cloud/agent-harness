@@ -21,7 +21,7 @@ HARNESS_RUN_STATUS_FILE (optional): this run's issue and phase go there as JSON,
 for bin/agents. For display only: a write that fails never affects the run, and
 the agent and the gate do not get the variable.
 
-Parallel runs: HARNESS_WORKER_LANE (0-3) picks the worker lock, so one worker
+Parallel runs: HARNESS_WORKER_LANE (0-7) picks the worker lock, so one worker
 runs per lane. A run claims its issue (`agent-claims/issue-N.lock`, held until
 exit) and then checks again that it is free. Only one run at a time does the
 housekeeping (close, repair, waiting and queued comments).
@@ -402,7 +402,7 @@ DEPENDS_LINE = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*\s*depends\s+on\b\s*[*_:]*\s*(
 NO_DEPS = {"", "#", "none", "-"}
 CLOSE_CAP = 10  # Most issues closed in one tick.
 QUEUED_CAP = 10  # Most "queued" comments in one tick.
-MAX_LANE = 3  # Lanes 0-3: at most four workers in one repo.
+MAX_LANE = 7  # Lanes 0-7: at most eight workers in one repo.
 
 
 def parse_depends(body: str | None) -> list[int] | None:
