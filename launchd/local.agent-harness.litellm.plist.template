@@ -12,11 +12,13 @@
   /opt/homebrew/bin on Apple Silicon and /usr/local/bin on Intel, so the
   installer resolves it and bakes the real directory in.
 
-  A custom LITELLM_MASTER_KEY is NOT baked in. The harness default
-  (sk-harness-local) is applied by bin/litellm-serve, which is what makes the
-  no-secrets path work unattended. If you set a non-default key in .envrc, add it
-  to EnvironmentVariables below by hand -- and note that puts the key in a
-  plaintext file outside the repo.
+  The launcher reads provider keys from the harness root .envrc.
+  After editing .envrc, run bin/litellm-agent restart.
+
+  A custom LITELLM_MASTER_KEY is NOT read from .envrc. The harness default
+  (sk-harness-local) is applied by bin/litellm-serve, so clients that start without
+  .envrc still connect. To use a custom key, add it to EnvironmentVariables below by
+  hand, and note that this puts the key in a plaintext file outside the repo.
 -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">

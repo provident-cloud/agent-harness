@@ -8,11 +8,14 @@
 This exists for launchd. `setup.sh --start` deliberately backgrounds litellm and
 writes var/litellm.pid, which is right for an interactive shell and wrong for a
 process manager: launchd tracks its own child, so a job that forks and exits
-looks like a job that crashed instantly. This script never forks -- it resolves
+looks like a job that crashed instantly. This script resolves
 the profile, then `execv`s litellm in place, so the pid launchd supervises IS the
 proxy.
 
-Everything else matches start_proxy() in setup.sh on purpose:
+At startup the launcher reads provider variables from the harness root .envrc.
+After editing .envrc, run bin/litellm-agent restart.
+
+Other settings match start_proxy() in setup.sh:
 
 * cwd is pinned to the harness root, because the profiles' `disk_cache_dir` is
   the relative path `var/litellm-cache`. Start from anywhere else and the
@@ -33,7 +36,10 @@ installed; see bin/litellm-agent.
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import signal
+import subprocess
 import sys
 from pathlib import Path
 
@@ -60,13 +66,87 @@ def resolve_litellm_bin() -> str:
     )
 
 
+ENV_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+
+
+def load_envrc(names: set[str]) -> None:
+    """Source the trusted shell file in isolation. Only return selected values."""
+    script = r'''set -e
+if command -v direnv >/dev/null; then
+    stdlib=$(direnv stdlib)
+    eval "$stdlib" >/dev/null
+fi
+source ./.envrc >/dev/null
+'''
+    wanted = sorted(name for name in names if not os.environ.get(name))
+    if wanted:
+        # Names are validated shell identifiers. Values expand inside the builtin.
+        script += r"builtin printf '%s\0' " + " ".join('"${' + n + '-}"' for n in wanted)
+    try:
+        with subprocess.Popen(
+            ["/bin/bash", "--noprofile", "--norc", "-c", script, "envrc"],
+            cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+        ) as proc:
+            try:
+                data, _ = proc.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                h.warn(".envrc timed out")
+                return
+    except OSError:
+        h.warn("could not load .envrc")
+        return
+
+    values = data.split(b"\0")
+    if proc.returncode or len(values) != len(wanted) + 1 or values[-1]:
+        h.warn("could not load .envrc")
+        return
+    for name, value in zip(wanted, values):
+        if value:
+            os.environ[name] = os.fsdecode(value)
+
+
+def configure_provider_env(cfg: h.Config, profile: Path) -> None:
+    names = {"OSS_API_BASE", "OSS_API_KEY"}
+    for section in ("oss", "frontier"):
+        provider = cfg.raw.get(section) or {}
+        if provider.get("enabled"):
+            name = provider.get("api_key_env")
+            if isinstance(name, str) and re.fullmatch(ENV_NAME, name):
+                names.add(name)
+
+    hosted_keys = set()
+    for entry in h.load_yaml(profile)["model_list"]:
+        params = entry["litellm_params"]
+        key = params.get("api_key") or ""
+        match = re.fullmatch(rf"os\.environ/({ENV_NAME})", key)
+        if match:
+            names.add(match[1])
+        local = params["model"].startswith(("ollama/", "ollama_chat/"))
+        if entry["model_name"] == "local-big" and not local:
+            if match:
+                hosted_keys.add(match[1])
+            elif not key:
+                hosted_keys.add("OSS_API_KEY")
+
+    # Clients without .envrc use the default proxy password. Importing the
+    # server password here would lock those clients out.
+    names -= {"PATH", "HARNESS_ROOT", "LITELLM_MASTER_KEY"}
+    load_envrc(names)
+    for key in sorted(hosted_keys):
+        if not os.environ.get(key):
+            h.warn(f"local-big is hosted and {key} is unset")
+
+
 def main() -> None:
     cfg = h.load_config()
     profile = h.runtime_profile(cfg.tier)
     if not profile.is_file():
         sys.exit(f"no LiteLLM profile at {profile} (tier {cfg.tier})")
 
-    os.environ.setdefault("LITELLM_MASTER_KEY", h.DEFAULT_MASTER_KEY)
+    os.environ["LITELLM_MASTER_KEY"] = os.environ.get("LITELLM_MASTER_KEY") or h.DEFAULT_MASTER_KEY
+    configure_provider_env(cfg, profile)
 
     binary = resolve_litellm_bin()
     argv = [
