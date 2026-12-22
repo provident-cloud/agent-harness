@@ -27,6 +27,9 @@ if any(shutil.which(t) is None for t in ("uv", "git")):
     sys.exit(77)
 
 FAILS: list[str] = []
+# "K/N" runs only every Nth case, from K (0 to N-1): start N processes to save time.
+SHARD, SHARDS = (int(x) for x in os.environ.get("WORKER_CHECK_SHARD", "0/1").split("/"))
+CASES = 0
 TMP = Path(tempfile.mkdtemp()).resolve()
 FAKEBIN, SEED = TMP / "fakebin", TMP / "seed"
 GENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -252,11 +255,19 @@ def check(name: str, cond: object, detail: str = "") -> None:
         FAILS.append(name)
 
 
+class OtherShard(Exception):
+    pass
+
+
 @contextmanager
 def case(name: str):
     """An unexpected result fails this case, without hiding later cases."""
+    global CASES
+    CASES += 1
     try:
         yield
+    except OtherShard:
+        pass
     except Exception as exc:
         check(name, False, f"{type(exc).__name__}: {exc}")
 
@@ -278,6 +289,8 @@ def setup(name: str, issues: list | None = None, prs: list | None = None,
           running: list | None = None, merged: list | None = None,
           states: dict | None = None) -> None:
     global REPO, BARE, OUT, COST, TRIES, BEFORE, BASES, WORKTREES
+    if (CASES - 1) % SHARDS != SHARD:
+        raise OtherShard  # case() ends the case here, before it does any work
     case = TMP / name
     case.mkdir()
     REPO, BARE, OUT = case / "checkout", case / "origin.git", case / "out"
