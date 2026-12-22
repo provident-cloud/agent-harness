@@ -409,6 +409,14 @@ comments that the combination was not tested.
 | `agent:complete` | Green (`0e8a16`) | The worker opened a PR. It stays while the worker resolves conflicts in that PR. |
 | `agent:needs-human` | Red (`d93f0b`) | The worker stopped. A person must act. |
 
+The worker retries a failed final label edit up to twice. If `agent:running` stays
+after the claim is released, the next tick checks the PR. An open or merged PR
+from the issue branch in the same repo into the configured base shows the run
+finished. The worker replaces `agent:running` with `agent:complete` and keeps
+any `agent:needs-human` label. If the lookup fails, repair waits for another tick.
+If there is no matching PR, or a conflict run is still recorded, the worker
+reports the stopped run. It adds `agent:needs-human` if no tries remain.
+
 Each try has one status comment. The worker edits that comment in place.
 It shows these phases: started, agent working, agent finished, gate, and end.
 The gate phase appears only when a gate is set. The end shows the PR or the
@@ -690,7 +698,7 @@ Checkouts and worktrees stay for review.
 | Runs skip with `daily ... spent` | A cap is reached, or a run reported no cost. | Wait for the next day (UTC), or fix the poll script so it writes its cost. |
 | Runs skip with `STOP file present` | `off` was run. | `bin/org-watch on`. |
 | `last tick is older than 2x the interval` | launchd is not running the job. | `bin/org-watch install` again; see `var/org-watch/launchd.log`. |
-| `agent:running` stays after a worker stops | The worker stopped before it could report. | The next tick repairs the label and adds a comment. If no tries remain, it adds `agent:needs-human`. |
+| `agent:running` stays after a worker stops | The final label edit may have failed. | The next tick checks whether the run finished. See [What the issue shows](#what-the-issue-shows). |
 | The status comment says the commit status `gate` was not posted (HTTP 403). | The App has no Commit statuses permission, so approve to merge does not fire. | Give the App Commit statuses read and write. Accept the change on the installation. |
 | `another worker is running` | Another run of the same lane holds its lock (`agent-worker.lock`, or `agent-worker-laneN.lock`) in git's common directory. | Wait for that run to end. |
 | Ticks defer with `lane N is off` | The lane's job exists, but the repo has fewer lanes now. | Nothing: the next `bin/org-watch` tick removes the job. |

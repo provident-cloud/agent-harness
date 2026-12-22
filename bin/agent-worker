@@ -481,15 +481,6 @@ def claim_path(common: Path, n: str) -> Path:
     return common / "agent-claims" / f"issue-{n}.lock"
 
 
-def claim_held(common: Path, n: str) -> bool:
-    """True while a live run holds the claim on issue n."""
-    fh = try_lock(claim_path(common, n))
-    if fh is None:
-        return True
-    fh.close()
-    return False
-
-
 def recheck(n: str, branch: str, recover: bool, tries: Tries, maximum: int) -> str | None:
     """Why a just-claimed issue is no longer free, or None.
 
@@ -507,26 +498,59 @@ def recheck(n: str, branch: str, recover: bool, tries: Tries, maximum: int) -> s
     return None
 
 
-def repair_stale(tries: Tries, maximum: int, common: Path) -> None:
+def finished_pr(n: str, base: str) -> bool | None:
+    """None means the lookup was inconclusive. Leave the labels for a later tick."""
+    head = f"agent/issue-{n}"
+    try:
+        prs = json.loads(run("gh", "pr", "list", "--state", "all", "--head", head,
+                             "--base", base, "--limit", "100", "--json",
+                             "headRefName,baseRefName,isCrossRepository,state").stdout)
+        if isinstance(prs, list):
+            for pr in prs:
+                if (pr["headRefName"] == head and pr["baseRefName"] == base
+                        and pr["isCrossRepository"] is False and pr["state"] in ("OPEN", "MERGED")):
+                    return True
+            if len(prs) < 100:
+                return False
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        pass
+    print(f"agent-worker: could not check the PR for issue #{n}; skipping repair", file=sys.stderr)
+    return None
+
+
+def repair_stale(tries: Tries, maximum: int, common: Path, base: str) -> set[str]:
+    """Return issues to skip this tick because their PR lookup failed."""
+    deferred: set[str] = set()
     p = _status_gh("issue", "list", "--label", RUNNING, "--state", "all", "--limit", "100",
                    "--json", "number")
     if p is None:
-        return
+        return deferred
     try:
         for issue in json.loads(p.stdout):
             n = str(issue["number"])
-            if claim_held(common, n):
+            claim = try_lock(claim_path(common, n))
+            if claim is None:
                 continue  # A live run in another lane: not stale.
-            # A conflict count exists only until the conflicts are resolved.
-            k = tries_used(tries, n, conflict=n in tries.get("_conflicts", {}))
-            ensure_labels()  # A stale issue is picked for repair, even with no new work.
-            changed = labels(n, (NEEDS_HUMAN,) if k >= maximum else (), (RUNNING,), force=True)
-            if k >= maximum and changed:
-                park(n, tries)
-            comment(n, "The previous worker run on this issue stopped without a report "
-                    f"(killed, crashed or timed out). {k} of {maximum} tries used.")
+            with claim:
+                tries.reload()
+                conflict = n in tries.get("_conflicts", {})
+                finished = False if conflict else finished_pr(n, base)
+                if finished is None:
+                    deferred.add(n)
+                    continue
+                ensure_labels()
+                if finished:
+                    labels(n, (COMPLETE,), (RUNNING,), force=True)
+                    continue
+                k = tries_used(tries, n, conflict=conflict)
+                changed = labels(n, (NEEDS_HUMAN,) if k >= maximum else (), (RUNNING,), force=True)
+                if k >= maximum and changed:
+                    park(n, tries)
+                comment(n, "The previous worker run on this issue stopped without a report "
+                        f"(killed, crashed or timed out). {k} of {maximum} tries used.")
     except Exception:
         status_failed()
+    return deferred
 
 
 # A `Depends on` line: optional list dash and markdown emphasis, then the refs.
@@ -891,9 +915,13 @@ class Status:
         if self.recover and not self.succeeded:
             return  # A failed recovery changes nothing on the issue.
         human = not self.succeeded and (self.non_retryable or self.k >= self.maximum)
-        # Removal gets one attempt even if optional comments tripped the breaker.
-        changed = labels(self.n, (COMPLETE,) if self.succeeded else (NEEDS_HUMAN,) if human else (),
-                         (RUNNING, NEEDS_HUMAN) if self.succeeded else (RUNNING,), force=True)
+        add = (COMPLETE,) if self.succeeded else (NEEDS_HUMAN,) if human else ()
+        remove = (RUNNING, NEEDS_HUMAN) if self.succeeded else (RUNNING,)
+        for attempt in range(3):
+            changed = labels(self.n, add, remove, force=True)
+            if changed or not labels_ready or term_at is not None or attempt == 2:
+                break
+            time.sleep(time_left(0.25))
         # A failed label write is not a person's removal granting another try.
         if human and changed:
             park(self.n, self.tries)
@@ -1824,19 +1852,21 @@ def main() -> int:
         maximum = policy["max_tries_per_issue"]
         # One worker at a time closes, repairs and comments; the others only pick.
         house = try_lock(common / "agent-housekeeping.lock")
+        deferred: set[str] = set()
         if house is None:
             print("housekeeping: another worker is doing it")
         else:
-            repair_stale(tries, maximum, common)
+            deferred = repair_stale(tries, maximum, common, base)
         issues = []
         for author in policy["issue_authors"]:
             issues += gh("issue", "list", "--state", "open", "--label", policy["label"],
                          "--author", author, "--limit", "1000",
                          "--json", "number,title,createdAt,labels,body")
         merged: dict = {}  # (head, base or None) -> merged PRs, for this tick only
+        issues = [i for i in issues if str(i["number"]) not in deferred]
         closed = close_merged(issues, base, merged) if house else set()
         issues = [i for i in issues if str(i["number"]) not in closed]
-        listed = {str(i["number"]) for i in issues}
+        listed = {str(i["number"]) for i in issues} | deferred
         for record in ("_waiting", "_queued", "_merge"):
             if house and any(n not in listed for n in tries.get(record, {})):
                 tries.update(lambda t, record=record: t.__setitem__(

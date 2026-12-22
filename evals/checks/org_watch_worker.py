@@ -128,6 +128,11 @@ if statuses and os.environ.get("TEST_COMMIT_STATUS_FAIL"):
     sys.exit(1)
 if a[:2] == ["issue", "edit"] and "--remove-label" in a and "agent:running" in opt("--remove-label"):
     time.sleep(float(os.environ.get("TEST_SLOW_FINAL_LABEL", "0")))
+    fail = os.environ.get("TEST_FINAL_LABEL_FAIL")
+    marker = out / "final-label-failed"
+    if fail == "always" or (fail == "once" and not marker.exists()):
+        marker.touch()
+        sys.exit(1)
     if os.environ.get("TEST_TERM_FINISH"):
         import signal
         os.kill(os.getppid(), signal.SIGTERM)
@@ -141,6 +146,8 @@ if select and a[:2] == [select.split("-")[1], "list"] and "agent:running" not in
     sys.exit(1)
 if a[:2] in (["issue", "list"], ["pr", "list"]):
     limit = "1" if "--head" in a else "1000"
+    if "--base" in a and opt("--state") == "all":
+        limit = "100"
     if "--state" in a and opt("--state") == "merged":
         limit = "10" if "--head" in a else "100"
     if a[:2] == ["issue", "list"] and opt("--label") == "agent:running":
@@ -202,6 +209,12 @@ elif a[:2] == ["issue", "close"]:
     assert opt("--reason") == "completed"
     if os.environ.get("TEST_CLOSE_FAIL"):
         sys.exit(1)
+elif a[:2] == ["pr", "list"] and "--base" in a and opt("--state") == "all":
+    if os.environ.get("TEST_STALE_PR") == "error":
+        sys.exit(1)
+    found = [p for p in fixture["prs"] + fixture["closed"] + fixture["merged"]
+             if p["headRefName"] == opt("--head") and p["baseRefName"] == opt("--base")]
+    print("?" if os.environ.get("TEST_STALE_PR") == "bad-json" else json.dumps(found))
 elif a[:2] == ["pr", "list"] and "--head" in a:
     assert opt("--state") in ("all", "open")
     found = fixture["prs"] + (fixture.get("closed", []) if opt("--state") == "all" else [])
@@ -1279,6 +1292,65 @@ try:
               and [r["branch"] for r in rows("claude")] == ["agent/issue-1"]
               and tries()["1"] == 2 and "1" not in tries().get("_parked", [])
               and pushed() and clean() and cost() == 0.25, p.stderr)
+
+    stale_pr = {"number": 7, "state": "OPEN", "headRefName": "agent/issue-1",
+                "baseRefName": "next", "isCrossRepository": False}
+
+    for fail in ("once", "always"):
+        name = f"final-label-fails-{fail}"
+        with case(name):
+            setup(name)
+            TRIES.write_text(json.dumps({"1": 1}))
+            p = tick(gate="scripts/gate.sh", TEST_FINAL_LABEL_FAIL=fail)
+            attempts = [a for a in edits() if "agent:complete" in adds(a)]
+            completed = [r for r in rows("events") if r["tool"] == "gh-done"
+                         and r["argv"] in attempts]
+            check(name, p.returncode == 0 and calls("pr", "create") and tries()["1"] == 2
+                  and len(attempts) >= 2 and len(completed) == int(fail == "once")
+                  and not tries().get("_parked"), p.stderr)
+            if fail == "always":
+                fixture = json.loads((OUT / "fixture.json").read_text())
+                fixture.update(running=[{"number": 1}], prs=[stale_pr])
+                (OUT / "fixture.json").write_text(json.dumps(fixture))
+                before = len(edits())
+                p = tick()
+                repair = edits()[before:]
+                check("next-tick-repairs-final-label", p.returncode == 0 and len(repair) == 1
+                      and adds(repair[0]) == {"agent:complete"}
+                      and removes(repair[0]) == {"agent:running"}
+                      and not tries().get("_parked") and not failure_comments()
+                      and len(rows("claude")) == 1, p.stderr)
+
+    for kind in ("conflict", "closed", "fork", "other-base", "merged", "error", "bad-json"):
+        name = f"stale-pr-{kind}"
+        with case(name):
+            pr = dict(stale_pr)
+            if kind == "fork":
+                pr["isCrossRepository"] = True
+            if kind == "other-base":
+                pr["baseRefName"] = "main"
+            bucket = kind if kind in ("closed", "merged") else "prs"
+            if bucket != "prs":
+                pr["state"] = kind.upper()
+            lookup_failed = kind in ("error", "bad-json")
+            setup(name, issues=[issue()] if lookup_failed else [], running=[{"number": 1}],
+                  **{bucket: [] if lookup_failed else [pr]})
+            data = {"1": 1, "_conflicts": {"1": 2}} if kind == "conflict" else {"1": 2}
+            if lookup_failed:
+                data = {"1": 1, "_queued": {"1": []}}
+            TRIES.write_text(json.dumps(data))
+            p = tick(TEST_STALE_PR=kind)
+            if lookup_failed:
+                expected = not edits() and not posts() and not rows("claude") and tries() == data
+            elif kind == "merged":
+                expected = (len(edits()) == 1 and adds(edits()[0]) == {"agent:complete"}
+                            and removes(edits()[0]) == {"agent:running"} and not posts()
+                            and tries() == data)
+            else:
+                expected = (label_edit(add=("agent:needs-human",), remove=("agent:running",))
+                            and never_added("agent:complete") and tries().get("_parked") == ["1"]
+                            and any("stopped without a report" in body for body in posts()))
+            check(name, p.returncode == 0 and expected, p.stderr)
 
     for used in (1, 2):
         name = "stale-running-repaired" if used == 1 else "stale-running-last-try"
