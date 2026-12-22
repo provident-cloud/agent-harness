@@ -1,0 +1,432 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["textual>=8.2,<9"]
+# ///
+"""See every agent that runs on this machine: repos, their agents, a live log.
+
+    bin/agents            full screen: enter opens, esc goes back, ? shows keys
+    bin/agents --once     one plain table (also when the output is not a terminal)
+    bin/agents --json     the same, for a script
+
+It only looks. It never stops, signals or changes an agent.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import threading
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import agent_sessions as s  # noqa: E402
+
+REFRESH_SECS = 2.0
+STALE_SECS = 10.0
+LOG_LINES = 5000
+LOG_WINDOW = 1024 * 1024     # a log opens with this much of the transcript's end
+ALL = "all"
+WIDE = 100                   # below this width PID and STARTED BY are dropped
+BUSY = ("busy", "active")
+
+HELP = """\
+arrows, j k   move
+enter         open: repo, then its agents, then an agent's log
+esc           clear the filter, or go back
+/             filter the rows
+0             the agents of all repos
+h             hide or show interactive sessions
+f             log: follow new steps, on or off
+q             quit (the agents keep running)
+
+STATE
+busy idle waiting   what Claude says about its own session
+active quiet        a guess: written in the last 2 minutes, or not.
+                    quiet is not hung; a long build looks the same
+no agent            a worker run with no agent process: setup, or the final gate
+
+LOG
+▶ task   » agent says   ⚙ tool call   ✗ failed tool call   ✓ codex finished
+
+Arrows scroll. Any other key closes this."""
+
+
+def harness_root() -> Path:
+    env = os.environ.get("HARNESS_ROOT")
+    return Path(env).expanduser().resolve() if env else Path(__file__).resolve().parent.parent
+
+
+def span(secs: float) -> str:
+    secs = max(int(secs), 0)
+    if secs >= 86400:
+        return f"{secs // 86400}d{secs % 86400 // 3600:02d}h"
+    return s.age(secs) if secs < 60 or secs >= 3600 else f"{secs // 60}m"
+
+
+def ago(then: float | None, now: float) -> str:
+    return span(now - then) if then else "-"
+
+
+def repo_rows(agents: list[s.Agent], now: float) -> list[tuple[str, list[str]]]:
+    """(key, cells) for each repo with an agent, by name; "all" is first."""
+    groups: dict[str, list[s.Agent]] = {}
+    for a in agents:
+        groups.setdefault(a.repo, []).append(a)
+
+    def last(group: list[s.Agent]) -> s.Agent:
+        return max(group, key=lambda a: a.last_write or 0)
+
+    def cells(name: str, group: list[s.Agent], step: str) -> list[str]:
+        return [name, str(len(group)), str(sum(a.state in BUSY for a in group)),
+                str(sum(a.state == "waiting" for a in group)),
+                span(now - min(a.started for a in group)) if group else "-",
+                ago(last(group).last_write, now) if group else "-", step]
+
+    rows = [("repo:" + name, cells(name, g, last(g).step)) for name, g in sorted(groups.items())]
+    return [(ALL, cells(ALL, agents, "")), *rows]
+
+
+REPO_HEAD = ["REPO", "AGENTS", "BUSY", "WAITING", "LONGEST", "LAST", "LAST STEP"]
+
+
+def agent_head(all_repos: bool, wide: bool) -> list[str]:
+    return ([*(["REPO"] if all_repos else []), "AGENT", *(["PID", "STARTED BY"] if wide else []),
+             "UP", "STATE", "LAST", "CURRENT STEP"])
+
+
+def agent_rows(agents: list[s.Agent], now: float, all_repos: bool, wide: bool) -> list[tuple[str, list[str]]]:
+    return [(agent_key(a), [*([a.repo] if all_repos else []), a.kind,
+                            *([str(a.pid), a.started_by] if wide else []),
+                            span(now - a.started), a.state, ago(a.last_write, now), a.step or a.task])
+            for a in sorted(agents, key=lambda a: (a.repo, a.started, a.pid))]
+
+
+def agent_key(a: s.Agent) -> str:
+    return f"{a.pid}:{a.started}"
+
+
+def fit(head: list[str], rows: list[tuple[str, list[str]]], width: int, pad: int) -> list[tuple[str, list[str]]]:
+    """Cut the last column, the step, to what is left of the line."""
+    used = sum(max([len(head[i]), *(len(c[i]) for _, c in rows)]) + pad for i in range(len(head) - 1))
+    left = max(width - used - pad, 12)
+    return [(k, [*c[:-1], s.one_line(c[-1], left)]) for k, c in rows]
+
+
+def print_table(agents: list[s.Agent], width: int) -> None:
+    if not agents:
+        print("no agents running")
+        return
+    head = agent_head(True, width >= WIDE)
+    rows = fit(head, agent_rows(agents, time.time(), True, width >= WIDE), width, 2)
+    sizes = [max([len(head[i]), *(len(c[i]) for _, c in rows)]) for i in range(len(head) - 1)]
+    for cells in [head, *(c for _, c in rows)]:
+        print("  ".join([*(c.ljust(n) for c, n in zip(cells, sizes)), cells[-1]]).rstrip())
+
+
+def build_app(collector: s.Collector):
+    # Here, not at the top: --once and --json do not need the UI library.
+    from rich.text import Text
+    from textual import events
+    from textual.app import App, ComposeResult
+    from textual.binding import Binding
+    from textual.containers import VerticalScroll
+    from textual.message import Message
+    from textual.screen import ModalScreen
+    from textual.widgets import ContentSwitcher, DataTable, Footer, Input, RichLog, Static
+
+    class Snapshot(Message):
+        def __init__(self, agents: list[s.Agent] | None, error: str = "") -> None:
+            super().__init__()
+            self.agents, self.error = agents, error
+
+    class Help(ModalScreen):
+        CSS = """
+        Help { align: center middle; }
+        Help VerticalScroll { width: 88; max-width: 100%; height: auto; max-height: 100%;
+                              border: round $accent; padding: 0 1; }
+        """
+
+        def compose(self) -> ComposeResult:
+            with VerticalScroll():
+                yield Static(HELP, markup=False)
+
+        def on_key(self, event: events.Key) -> None:
+            if event.key not in ("up", "down", "pageup", "pagedown"):
+                event.stop()
+                self.dismiss()
+
+    @dataclass
+    class Drawn:
+        head: list[str] = field(default_factory=list)
+        rows: list[tuple[str, list[str]]] = field(default_factory=list)
+
+    class Agents(App):
+        ENABLE_COMMAND_PALETTE = False
+        CSS = """
+        #top { height: 1; background: $panel; }
+        #where { height: 1; text-style: bold; }
+        #filter { display: none; border: none; height: 1; }
+        ContentSwitcher { height: 1fr; }
+        DataTable, RichLog { height: 1fr; }
+        """
+        BINDINGS = [
+            Binding("escape", "back", "back"),
+            Binding("slash", "filter", "filter"),
+            Binding("0", "all", "all repos"),
+            Binding("h", "interactive", "interactive"),
+            Binding("f", "follow", "follow"),
+            Binding("j", "move(1)", show=False),
+            Binding("k", "move(-1)", show=False),
+            Binding("question_mark", "help", "help"),
+            Binding("q", "quit", "quit"),
+            Binding("ctrl+c", "quit", show=False, priority=True),
+        ]
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.view = "repos"
+            self.repo = ALL
+            self.agents: list[s.Agent] = []
+            self.updated = 0.0
+            self.error = ""
+            self.show_interactive = True
+            self.needle = ""
+            self.open: s.Agent | None = None      # the agent in the log view
+            self.tail: s.Tail | None = None
+            self.ended = False
+            self.drawn = {"repos": Drawn(), "agents": Drawn()}
+            self.stopping = threading.Event()
+
+        def compose(self) -> ComposeResult:
+            yield Static(id="top", markup=False)
+            yield Static(id="where", markup=False)
+            yield Input(id="filter", placeholder="filter: enter keeps it, esc clears it")
+            with ContentSwitcher(initial="repos"):
+                yield DataTable(id="repos", cursor_type="row", cell_padding=1)
+                yield DataTable(id="agents", cursor_type="row", cell_padding=1)
+                yield RichLog(id="log", wrap=True, markup=False, highlight=False, max_lines=LOG_LINES)
+            yield Footer()
+
+        def on_mount(self) -> None:
+            self.query_one("#repos").focus()
+            self.draw()
+            self.set_interval(1.0, self.tick)
+            threading.Thread(target=self.collect, daemon=True).start()
+
+        def on_unmount(self) -> None:
+            self.stopping.set()
+
+        # -- data ------------------------------------------------------------
+
+        def collect(self) -> None:
+            """Off the UI thread, one snapshot at a time."""
+            while not self.stopping.is_set():
+                try:
+                    msg = Snapshot(collector.snapshot())
+                except Exception as exc:  # keep the last good data on screen, and say so
+                    msg = Snapshot(None, f"{type(exc).__name__}: {exc}")
+                if not self.stopping.is_set():
+                    self.post_message(msg)
+                self.stopping.wait(REFRESH_SECS)
+
+        def on_snapshot(self, msg: Snapshot) -> None:
+            self.error = msg.error
+            if msg.agents is not None:
+                self.agents, self.updated = msg.agents, time.time()
+            self.draw()
+
+        def shown(self) -> list[s.Agent]:
+            return [a for a in self.agents if self.show_interactive or a.headless]
+
+        # -- drawing ---------------------------------------------------------
+
+        def tick(self) -> None:
+            self.draw_top()
+            if self.view == "log":
+                self.read_log()
+
+        def draw_top(self) -> None:
+            agents, late = self.shown(), time.time() - self.updated
+            if not self.updated:
+                fresh = "reading..."
+            elif self.error or late > STALE_SECS:
+                fresh = f"STALE {span(late)}"
+            else:
+                fresh = f"updated {span(late)} ago"
+            text = f"agents   repos {len({a.repo for a in agents})}   agents {len(agents)}   {fresh}"
+            if not self.show_interactive:
+                text += "   headless only"
+            if self.error:
+                text += "   " + s.one_line(self.error, 80)
+            self.query_one("#top", Static).update(text)
+            where = {"repos": "repos", "agents": f"repos > {self.repo}"}.get(self.view, "")
+            if self.view == "log" and self.open:
+                a = self.open
+                follow = "on" if self.query_one("#log", RichLog).auto_scroll else "off"
+                where = (f"repos > {self.repo} > {a.kind} {a.pid}   {'exited' if self.ended else a.state}"
+                         f"   {a.started_by}   follow {follow}   {a.task}")
+            if self.view == "agents" and not any(self.repo in (ALL, a.repo) for a in agents):
+                where += "   no agents now"
+            if self.needle:
+                where += f"   filter: {self.needle}"
+            self.query_one("#where", Static).update(s.one_line(where, max(self.size.width, 20)))
+
+        def draw(self) -> None:
+            self.draw_top()
+            now = time.time()
+            if self.view == "repos":
+                self.draw_table("repos", REPO_HEAD, repo_rows(self.shown(), now))
+            elif self.view == "agents":
+                every, wide = self.repo == ALL, self.size.width >= WIDE
+                mine = [a for a in self.shown() if every or a.repo == self.repo]
+                self.draw_table("agents", agent_head(every, wide), agent_rows(mine, now, every, wide))
+
+        def draw_table(self, name: str, head: list[str], rows: list[tuple[str, list[str]]]) -> None:
+            if self.needle:
+                rows = [r for r in rows if r[0] == ALL or self.needle.lower() in " ".join(r[1]).lower()]
+            rows = fit(head, rows, self.size.width - 2, 2)
+            table, was = self.query_one(f"#{name}", DataTable), self.drawn[name]
+            if (head, rows) == (was.head, was.rows):
+                return
+            # Draw it again, and keep the cursor on the same repo or agent.
+            old = [k for k, _ in was.rows]
+            at = table.cursor_row
+            key = old[at] if 0 <= at < len(old) else None
+            top = table.scroll_y
+            table.clear(columns=True)
+            table.add_columns(*head)
+            for k, cells in rows:
+                table.add_row(*(Text(c) for c in cells), key=k)
+            keys = [k for k, _ in rows]
+            if keys:
+                table.move_cursor(row=keys.index(key) if key in keys else min(at, len(keys) - 1), scroll=False)
+                table.scroll_to(y=top, animate=False)
+            self.drawn[name] = Drawn(head, rows)
+
+        def read_log(self) -> None:
+            log = self.query_one("#log", RichLog)
+            if self.open and not self.ended:
+                live = next((a for a in self.agents if agent_key(a) == agent_key(self.open)), None)
+                if live:
+                    self.open = live
+                path = self.open.transcript
+                if path and (self.tail is None or self.tail.path != path):
+                    if self.tail:
+                        log.write(Text("── new session ──"))
+                    self.tail = s.Tail(path, self.open.kind, LOG_WINDOW)
+                if self.tail:
+                    for line in self.tail.poll()[-LOG_LINES:]:
+                        log.write(Text(line if len(line) <= 4000 else line[:4000] + "…"))
+                if live is None:
+                    self.ended = True
+                    log.write(Text("■ exited"))
+
+        # -- moving around ---------------------------------------------------
+
+        def go(self, view: str) -> None:
+            self.view = view
+            self.needle = ""
+            box = self.query_one("#filter", Input)
+            box.value, box.display = "", False
+            self.query_one(ContentSwitcher).current = view
+            self.query_one(f"#{view}").focus()
+            self.draw()
+
+        def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+            key = str(event.row_key.value)
+            if self.view == "repos":
+                self.show_repo(ALL if key == ALL else key.removeprefix("repo:"))
+            elif self.view == "agents":
+                agent = next((a for a in self.agents if agent_key(a) == key), None)
+                if agent and agent.kind == "-":
+                    self.notify("No agent runs here now, so there is no log.", markup=False)
+                elif agent:
+                    self.open, self.tail, self.ended = agent, None, False
+                    log = self.query_one("#log", RichLog)
+                    log.clear()
+                    log.auto_scroll = True
+                    if not agent.transcript:
+                        log.write(Text("No transcript yet. Steps appear here when there is one."))
+                    self.go("log")
+                    self.read_log()
+
+        def show_repo(self, repo: str) -> None:
+            self.repo = repo
+            self.drawn["agents"] = Drawn()
+            self.go("agents")
+            self.query_one("#agents", DataTable).move_cursor(row=0)
+
+        def action_all(self) -> None:
+            self.show_repo(ALL)
+
+        def action_back(self) -> None:
+            if self.needle or self.query_one("#filter").display:
+                self.go(self.view)
+            elif self.view != "repos":
+                self.go({"log": "agents", "agents": "repos"}[self.view])
+
+        def action_filter(self) -> None:
+            if self.view != "log":
+                box = self.query_one("#filter", Input)
+                box.display = True
+                box.focus()
+
+        def on_input_changed(self, event: Input.Changed) -> None:
+            self.needle = event.value.strip()
+            self.draw()
+
+        def on_input_submitted(self) -> None:
+            self.query_one("#filter").display = False
+            self.query_one(f"#{self.view}").focus()
+
+        def action_interactive(self) -> None:
+            self.show_interactive = not self.show_interactive
+            self.draw()
+
+        def action_follow(self) -> None:
+            log = self.query_one("#log", RichLog)
+            log.auto_scroll = not log.auto_scroll
+            if log.auto_scroll:
+                log.scroll_end(animate=False)
+            self.draw_top()
+
+        def action_move(self, step: int) -> None:
+            if self.view == "log":
+                self.query_one("#log", RichLog).scroll_relative(y=step, animate=False)
+            else:
+                table = self.query_one(f"#{self.view}", DataTable)
+                table.move_cursor(row=table.cursor_row + step)
+
+        def action_help(self) -> None:
+            self.push_screen(Help())
+
+        def on_resize(self) -> None:
+            self.draw()
+
+    return Agents()
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="agents", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--once", action="store_true", help="print one plain table and exit")
+    p.add_argument("--json", action="store_true", help="print the agents as JSON and exit")
+    args = p.parse_args(argv)
+    collector = s.Collector(harness_root())
+    if args.json:
+        print(json.dumps([{**asdict(a), "transcript": str(a.transcript or "")}
+                          for a in collector.snapshot()], indent=2))
+    elif args.once or not (sys.stdout.isatty() and sys.stdin.isatty()):
+        print_table(collector.snapshot(), shutil.get_terminal_size((160, 24)).columns)
+    else:
+        build_app(collector).run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

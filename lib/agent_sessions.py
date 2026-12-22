@@ -27,6 +27,8 @@ import os
 import re
 import shutil
 import subprocess
+import time
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -303,9 +305,11 @@ def read_rows(path: Path, offset: int) -> tuple[list[dict], int]:
     rows = []
     for line in data[:end].splitlines():
         try:
-            rows.append(json.loads(line))
+            row = json.loads(line)
         except ValueError:
             continue
+        if isinstance(row, dict):
+            rows.append(row)
     return rows, offset + end
 
 
@@ -331,3 +335,221 @@ def age(secs: float) -> str:
 
 def tag(s: dict) -> str:
     return f"[{s['kind']} {s['pid']} {one_line(Path(s['cwd']).name, 200) or '?'}]"
+
+
+# --------------------------------------------------------------------------
+# Collector: the same sessions as a repeated, cheap snapshot (bin/agents)
+# --------------------------------------------------------------------------
+
+ACTIVE_SECS = 120            # no `status` from the CLI: written this recently = "active"
+STEP_WINDOW = 64 * 1024      # read this much of a transcript's end to find the last step
+MAX_WINDOW = 8 * 1024 * 1024
+NO_AGENT = "no agent"
+
+
+@dataclass
+class Agent:
+    pid: int
+    kind: str                # claude, codex, or "-": a worker run with no agent process
+    started: float
+    started_by: str          # "watch lane N", "watch", "delegate" or "manual"
+    headless: bool
+    repo: str = "?"
+    cwd: str = ""
+    state: str = "starting"  # busy / idle / waiting (Claude says), active / quiet (guessed)
+    task: str = ""
+    step: str = ""           # the last logged step
+    last_write: float | None = None
+    transcript: Path | None = None
+    argv: str = ""
+
+
+@dataclass
+class Tail:
+    """New rendered steps of one transcript at each poll()."""
+    path: Path
+    kind: str
+    window: int = STEP_WINDOW
+    offset: int | None = None
+    inode: int = 0
+    restarted: bool = False  # this poll began again: the file was replaced or got shorter
+
+    def _render(self, rows: list[dict]) -> list[str]:
+        out: list[str] = []
+        for row in rows:
+            try:
+                out += [clean(line) for line in render_event(self.kind, row)]
+            except (AttributeError, KeyError, TypeError):
+                continue  # a row shape this code does not know
+        return out
+
+    def poll(self) -> list[str]:
+        try:
+            st = self.path.stat()
+        except OSError:
+            return []
+        self.restarted = self.offset is not None and (st.st_ino != self.inode or st.st_size < self.offset)
+        self.inode = st.st_ino
+        if self.offset is not None and not self.restarted:
+            if st.st_size == self.offset:
+                return []
+            rows, self.offset = read_rows(self.path, self.offset)
+            return self._render(rows)
+        window = self.window
+        while True:  # one row can be larger than the window: look further back
+            start = max(0, st.st_size - window)
+            rows, self.offset = read_rows(self.path, start)
+            lines = self._render(rows)
+            if lines or start == 0 or window >= MAX_WINDOW:
+                return lines
+            window *= 4
+
+
+@dataclass
+class _Known:
+    """What does not change for one process, and its open transcript."""
+    cwd: str = ""
+    repo: str = ""
+    task: str = ""
+    step: str = ""
+    tail: Tail | None = None
+
+
+def _repo_name(cwd: str) -> str:
+    """The main checkout's folder name, also from inside a linked worktree; for a
+    folder outside git, its own name."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        p = subprocess.run(["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                           capture_output=True, text=True, timeout=5, env=env, check=False)
+        if p.returncode == 0 and p.stdout.strip():
+            common = Path(p.stdout.strip())
+            return common.parent.name if common.name == ".git" else common.name.removesuffix(".git")
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "~" if Path(cwd) == Path.home() else Path(cwd).name or cwd
+
+
+@dataclass
+class Collector:
+    """snapshot() lists every agent now. It raises when `ps` gives nothing; the
+    caller then keeps its last snapshot. It never opens a slot or claim lock: a
+    probe takes the lock for a moment, and a real tick can then find none free."""
+    root: Path                                      # the harness checkout, for run markers
+    _known: dict[tuple[int, float], _Known] = field(default_factory=dict)
+    _markers: dict[Path, dict] = field(default_factory=dict)
+
+    def _runs(self, table: dict[int, tuple[int, float, str]]) -> dict[int, dict]:
+        """pid -> marker for each live run that bin/watch-tick recorded. A marker
+        whose start time does not match the process is stale: ignored, not removed."""
+        seen: dict[Path, dict] = {}
+        for f in sorted((self.root / "var/org-watch/running").glob("*.json")):
+            try:
+                rec = json.loads(f.read_text())
+                born = datetime.strptime(rec["lstart"], "%a %b %d %H:%M:%S %Y").timestamp()
+                seen[f] = {"pid": int(rec["pid"]), "repo": str(rec["repo"]),
+                           "lane": int(rec.get("lane") or 0), "born": born}
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, KeyError, TypeError):
+                if f in self._markers:  # read while it was being written
+                    seen[f] = self._markers[f]
+        self._markers = seen
+        return {r["pid"]: r for r in seen.values()
+                if r["pid"] in table and table[r["pid"]][1] == r["born"]}
+
+    def _processes(self, table: dict[int, tuple[int, float, str]]) -> list[tuple[Agent, dict]]:
+        """(agent, Claude's session record) for each agent CLI process."""
+        found = []
+        with_file = {int(f.stem) for f in (_claude_dir() / "sessions").glob("*.json") if f.stem.isdigit()}
+        codex = {pid for pid, (_, _, cmd) in table.items() if (_classify(cmd, True) or ("",))[0] == "codex"}
+        for pid, (ppid, started, cmd) in table.items():
+            rec = claude_session_file(pid, started) if pid in with_file else {}
+            hit = _classify(cmd, True)
+            if not hit and rec:  # argv does not say it, e.g. the desktop app's sessions
+                hit = "claude", False
+            if not hit or (pid in codex and ppid in codex):  # codex's launcher and its child
+                continue
+            found.append((Agent(pid, hit[0], started, _launched_by(pid, table), hit[1],
+                                argv=cmd), rec))
+        return sorted(found, key=lambda f: f[0].started)
+
+    def snapshot(self) -> list[Agent]:
+        table = ps_table()
+        if not table:
+            raise RuntimeError("ps returned no processes")
+        runs = self._runs(table)
+        found = self._processes(table)
+        known = {(a.pid, a.started): self._known.get((a.pid, a.started)) or _Known() for a, _ in found}
+        self._known = known
+        cwds = _proc_cwds([a.pid for a, _ in found if not known[a.pid, a.started].cwd])
+        taken = {k.tail.path for k in known.values() if k.tail}
+        with_agent = set()
+        for a, rec in found:
+            k = known[a.pid, a.started]
+            if not k.cwd:
+                k.cwd = cwds.get(a.pid, "") or str(rec.get("cwd") or "")
+                k.repo = clean(_repo_name(k.cwd)) if k.cwd else "?"
+            a.cwd, a.repo = k.cwd, k.repo
+            pid = a.pid
+            for _ in range(12):  # up the process tree to a recorded run
+                if pid in runs:
+                    with_agent.add(pid)
+                    a.repo = clean(runs[pid]["repo"])
+                    a.started_by = f"watch lane {runs[pid]['lane']}"
+                    break
+                if pid not in table:
+                    break
+                pid = table[pid][0]
+            self._read(a, rec, k, taken)
+        for pid, run in runs.items():
+            if pid not in with_agent:
+                found.append((Agent(pid, "-", run["born"], f"watch lane {run['lane']}", True,
+                                    repo=clean(run["repo"]), state=NO_AGENT,
+                                    step="setup, or the final gate"), {}))
+        return [a for a, _ in found]
+
+    def _read(self, a: Agent, rec: dict, k: _Known, taken: set[Path]) -> None:
+        """Fill in the agent's transcript, last step and state."""
+        sid = rec.get("sessionId")
+        if k.tail and sid and k.tail.path.stem != sid:  # /clear or /resume in the session
+            k.tail, k.task, k.step = None, "", ""
+        if not k.tail and k.cwd:
+            finder = _claude_transcript if a.kind == "claude" else _codex_transcript
+            path = finder(a.pid, a.argv, k.cwd, a.started, taken)
+            if path:
+                taken.add(path)
+                k.tail = Tail(path, a.kind)
+        if k.tail:
+            a.transcript = k.tail.path
+            lines = k.tail.poll()
+            if lines:
+                k.step = one_line(lines[-1], 500)
+            if not k.task:
+                k.task = self._task(k.tail)
+            try:
+                a.last_write = k.tail.path.stat().st_mtime
+            except OSError:
+                pass
+        a.task, a.step = k.task, k.step
+        if rec.get("status"):
+            a.state = one_line(str(rec["status"]), 12)
+        elif a.last_write:
+            a.state = "active" if time.time() - a.last_write < ACTIVE_SECS else "quiet"
+
+    @staticmethod
+    def _task(tail: Tail) -> str:
+        """The first real user message, looked for in the first 256 KB."""
+        try:
+            with tail.path.open("rb") as fh:
+                head = fh.read(256 * 1024)
+        except OSError:
+            return ""
+        rows = []
+        for line in head.splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+        lines = tail._render([r for r in rows if isinstance(r, dict)])
+        return next((one_line(ln[2:], 500) for ln in lines if ln.startswith("▶ ")), "")
