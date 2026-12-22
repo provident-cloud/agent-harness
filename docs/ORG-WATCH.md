@@ -145,6 +145,11 @@ The final `ran` row has the same ID. Until then, the start reserves one run
 and one typical run's cost against both dollar caps. An unmatched start expires
 at midnight UTC. Status counts completed runs.
 
+On an unprotected branch, the direct-push check comes after the run. Before it,
+watch-tick writes a `checking` row with the same ID and the run's cost, in
+`runs.jsonl` only. The caps use that cost until the `ran` row is there. If the
+cost is unknown, the day's budget counts as spent.
+
 The estimate is the mean of the known costs in the repo's last ten non-idle
 runs, across all days. With no known cost in that window, use $1.00. A `ran`
 row with `terminated: true` and no cost uses the same estimate. Any other run
@@ -595,7 +600,9 @@ Checkouts and worktrees stay for review.
   again after 5, 15 and 45 seconds. The whole check has these three retries, and
   none starts later than 10 minutes into the check. If the check still cannot
   run, trust is revoked. The run row counts the failed calls in
-  `push_check_failures`.
+  `push_check_failures`. The check compares the branch head before and after the
+  run. If a direct push is force-reset before the head is read, also during a
+  retry wait, the check does not see it.
 - **The push guard is a hook.** Private repos on the Free plan have no branch
   rules, and the App token can write to any branch of its repo. The pre-push
   hook refuses the long-lived branches, but `git push --no-verify` skips it.

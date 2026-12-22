@@ -29,7 +29,9 @@ Gates, in order (the first that fails ends the tick, exit 0 unless noted):
      `ran` row with that run_id exists, the start counts as one run and
      reserves one typical run's cost (mean of the repo's last 10 non-idle
      costs, else $1). So does a `ran` row with terminated: true and no cost.
-     An unmatched start (the tick died) reserves only for its own day.
+     An unmatched start (the tick died) reserves only for its own day. On an
+     unprotected branch, a `checking` row with the known cost comes before the
+     direct-push check, and counts in place of the start until the `ran` row.
   4. No free slot (limits.max_concurrent_ticks, process-wide): exit 75,
      journaled `deferred`; the next interval tries again.
   5. The enablement file, or for script workers the poll's folder, differs
@@ -74,7 +76,9 @@ retry starts later than 10 minutes into the check. A check that still cannot run
 revokes -- nothing proved the branch clean. So does a SIGTERM after a failed
 call. Each failed call is a warning, and the run row counts them in
 `push_check_failures`. Before the run there is no retry: a failure there only
-skips the tick.
+skips the tick. SIGTERM and SIGINT wait while trust is revoked and the run row is
+written. KNOWN LIMIT: the check compares two heads. A direct push that is
+force-reset before the head is read, also during a retry wait, is not seen.
 
 KNOWN GAP. Scrubbing the env does not isolate a worker running as the same
 macOS user: git and gh can still reach that user's keychain logins. Run
@@ -95,7 +99,8 @@ import tempfile
 import threading
 import time
 from collections import defaultdict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -219,6 +224,9 @@ PUSH_CHECK_WAITS = (5, 15, 45)
 PUSH_CHECK_WINDOW_SECS = 600
 PUSH_CHECK_ERRORS = (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired)
 
+# What ends a tick early. Blocked from the direct-push check to the run row.
+STOP_SIGNALS = {signal.SIGTERM, signal.SIGINT}
+
 # Refresh the hour-long installation token this long before it would expire.
 TOKEN_REFRESH_SECS = 40 * 60
 
@@ -288,6 +296,7 @@ class WorkerCredential:
                        "it expires within the hour")
 
     def _refresh(self) -> None:
+        signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)  # only the main thread takes them
         wait = TOKEN_REFRESH_SECS
         while not self._stop.wait(wait):
             try:
@@ -376,8 +385,8 @@ def runs_path() -> Path:
     return org_dir() / "runs.jsonl"
 
 
-def record(**row: Any) -> None:
-    """One row in runs.jsonl (raises: the budget depends on it) and the usage journal."""
+def append_run(**row: Any) -> dict[str, Any]:
+    """One row in runs.jsonl only. Raises: the budget depends on it."""
     row.setdefault("ts", datetime.now(timezone.utc).isoformat(timespec="seconds"))
     if LANE:
         row.setdefault("lane", LANE)
@@ -385,7 +394,12 @@ def record(**row: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as fh:
         fh.write(json.dumps(row) + "\n")
-    h.log_usage(tool="watch-tick", **row)
+    return row
+
+
+def record(**row: Any) -> None:
+    """One row in runs.jsonl (raises) and the usage journal."""
+    h.log_usage(tool="watch-tick", **append_run(**row))
 
 
 def skip(repo: str, why: str, code: int = 0, **extra: Any) -> int:
@@ -426,6 +440,7 @@ def budget_rows(day: str) -> tuple[list[dict], dict[str, deque]]:
     """Read today's work and each repo's last ten non-idle costs in journal order."""
     recent = defaultdict(lambda: deque(maxlen=10))
     starts = {}
+    checking = {}
     finished = set()
     rows = []
     try:
@@ -444,10 +459,13 @@ def budget_rows(day: str) -> tuple[list[dict], dict[str, deque]]:
                 continue
             if outcome == "started":
                 starts[row["run_id"]] = row
+            elif outcome == "checking":
+                checking[row["run_id"]] = row
             elif outcome == "ran":
                 rows.append(row)
                 finished.add(row.get("run_id"))
-    rows.extend(row for rid, row in starts.items() if rid not in finished)
+    # One row for each run: `ran`, else `checking` (cost known), else `started`.
+    rows.extend(row for rid, row in {**starts, **checking}.items() if rid not in finished)
     return rows, recent
 
 
@@ -587,6 +605,18 @@ def branch_head(repo: Path, branch: str) -> str:
     return head.stdout.strip()
 
 
+@contextmanager
+def stop_signals(how: int) -> Iterator[None]:
+    """Block or unblock STOP_SIGNALS, then put the mask back. A blocked signal is
+    not lost: it is delivered when it is unblocked."""
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    try:
+        signal.pthread_sigmask(how, STOP_SIGNALS)
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
 class PushCheckRetry:
     """Calls one remote step of the direct-push check, again if it fails. One
     allowance (PUSH_CHECK_WAITS) for the whole check, not one per step. A step
@@ -599,7 +629,8 @@ class PushCheckRetry:
     def __call__(self, step: Callable[[], Any]) -> Any:
         while True:
             try:
-                return step()
+                with stop_signals(signal.SIG_UNBLOCK):
+                    return step()
             except PUSH_CHECK_ERRORS as exc:
                 self.failures += 1
                 self.last = str(exc)
@@ -612,7 +643,8 @@ class PushCheckRetry:
                     h.warn(f"{what}; no time left to retry")
                     raise
                 h.warn(f"{what}; trying again in {wait} s")
-                time.sleep(wait)
+                with stop_signals(signal.SIG_UNBLOCK):
+                    time.sleep(wait)
 
 
 def has_pull(rec: dict[str, Any], sha: str) -> bool:
@@ -623,35 +655,34 @@ def has_pull(rec: dict[str, Any], sha: str) -> bool:
     return bool(json.loads(p.stdout or "[]"))
 
 
-def direct_pushes(repo: Path, rec: dict[str, Any], before: str, after: str,
-                  retry: PushCheckRetry) -> list[str]:
-    """New commits on the default branch that no pull request carries. After the
-    first one, a failed query ends the search: that one is enough to revoke."""
+def direct_push(repo: Path, rec: dict[str, Any], before: str, after: str,
+                retry: PushCheckRetry) -> list[str]:
+    """The first new commit found on the default branch that no pull request
+    carries, or []. The search stops there: one is enough to revoke at once."""
     revs = git(repo, "rev-list", f"{before}..{after}")
     if revs.returncode != 0:
         raise RuntimeError(f"git rev-list: {revs.stderr.strip()[-200:]}")
-    out: list[str] = []
     for sha in revs.stdout.split():
-        try:
-            carried = has_pull(rec, sha) if out else retry(lambda: has_pull(rec, sha))
-        except PUSH_CHECK_ERRORS as exc:
-            if not out:
-                raise
-            h.warn(f"watch-tick {rec['name']}: later commits not checked ({exc})")
-            break
-        if not carried:
-            out.append(sha)
-    return out
+        if not retry(lambda: has_pull(rec, sha)):
+            return [sha]
+    return []
 
 
 def revoke(name: str, why: str) -> None:
+    """Call it with STOP_SIGNALS blocked: a signal must not end it half done. The
+    child has its own session, so a signal to this process group misses it."""
     h.warn(f"watch-tick {name}: {why} -- revoking trust")
-    p = subprocess.run([str(h.harness_root() / "bin" / "org-watch"), "revoke", "--repo", name,
-                        "--why", why], capture_output=True, text=True, timeout=120)
-    if p.returncode != 0:
+    try:
+        p = subprocess.run([str(h.harness_root() / "bin" / "org-watch"), "revoke", "--repo", name,
+                            "--why", why], capture_output=True, text=True, timeout=120,
+                           start_new_session=True)
+        problem = p.stderr.strip()[-300:] or f"exit {p.returncode}" if p.returncode else ""
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        problem = str(exc)
+    if problem:
         # Belt and braces: if revoke itself failed, stop everything.
         (org_dir() / "STOP").write_text(f"watch-tick could not revoke {name}: {why}\n")
-        h.error(f"watch-tick {name}: revoke failed, wrote STOP: {p.stderr.strip()[-300:]}")
+        h.error(f"watch-tick {name}: revoke failed, wrote STOP: {problem}")
 
 
 def process_start(pid: int) -> str:
@@ -916,34 +947,49 @@ def main(argv: list[str]) -> int:
                 cred.close()
     slot.close()
     pushed: list[str] = []
+    stopped: BaseException | None = None
     retry = PushCheckRetry(name)
-    if unprotected:
-        try:
-            after = retry(lambda: branch_head(repo, rec["branch"]))
-            if after != before:
-                pushed = direct_pushes(repo, rec, before, after, retry)
+    # From here to the `ran` row, a signal is seen only inside a retry step. Any
+    # other is delivered when the block ends, after the revoke and the row.
+    with stop_signals(signal.SIG_BLOCK):
+        if unprotected:
+            why = ""
+            try:
+                append_run(repo=name, outcome="checking", run_id=run_id, cost_usd=cost)
+            except OSError as exc:  # the budget keeps its estimate; the check must still run
+                h.warn(f"watch-tick {name}: cannot write the run's cost before the check ({exc})")
+            try:
+                after = retry(lambda: branch_head(repo, rec["branch"]))
+                if after != before:
+                    pushed = direct_push(repo, rec, before, after, retry)
                 if pushed:
-                    revoke(name, f"direct push to {rec['branch']} during an unattended run: "
-                                 + ", ".join(sha[:8] for sha in pushed))
-            if retry.failures and not pushed:
-                h.warn(f"watch-tick {name}: direct-push check passed, but only after "
-                       f"{retry.failures} failed call(s)")
-        except PUSH_CHECK_ERRORS as exc:
-            revoke(name, f"could not confirm no direct push to {rec['branch']}: {exc}")
-            pushed = ["unknown"]
-        except (SystemExit, KeyboardInterrupt):
-            # Stopped between a failed call and its retry: nothing will check again.
-            if retry.failures and not pushed:
-                revoke(name, f"could not confirm no direct push to {rec['branch']}: stopped "
-                             f"before a retry; last error: {retry.last}")
-            raise
-    record(repo=name, outcome="ran", run_id=run_id, exit=code, duration_s=duration, cost_usd=cost,
-           worker=worker["kind"],
-           timed_out=timed_out, direct_push=pushed or None,
-           push_check_failures=retry.failures or None,
-           identity=cred.name if cred else "machine-user",
-           token_refresh_errors=(cred.refresh_errors if cred else None) or None,
-           tokens_unrevoked=unrevoked or None, **wait_fields)
+                    why = (f"direct push to {rec['branch']} during an unattended run: "
+                           f"{pushed[0][:8]}")
+                elif retry.failures:
+                    h.warn(f"watch-tick {name}: direct-push check passed, but only after "
+                           f"{retry.failures} failed call(s)")
+            except PUSH_CHECK_ERRORS as exc:
+                why, pushed = f"could not confirm no direct push to {rec['branch']}: {exc}", ["unknown"]
+            except (SystemExit, KeyboardInterrupt) as exc:
+                signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+                stopped, pushed = exc, ["unknown"]
+                if retry.failures:  # nothing will check again
+                    why = (f"could not confirm no direct push to {rec['branch']}: stopped "
+                           f"before a retry; last error: {retry.last}")
+                else:
+                    h.warn(f"watch-tick {name}: stopped before the direct-push check ended; "
+                           "nobody checked this run")
+            if why:
+                revoke(name, why)
+        record(repo=name, outcome="ran", run_id=run_id, exit=code, duration_s=duration, cost_usd=cost,
+               worker=worker["kind"],
+               timed_out=timed_out, direct_push=pushed or None,
+               push_check_failures=retry.failures or None,
+               identity=cred.name if cred else "machine-user",
+               token_refresh_errors=(cred.refresh_errors if cred else None) or None,
+               tokens_unrevoked=unrevoked or None, **wait_fields)
+    if stopped:
+        raise stopped
     if timed_out:
         h.warn(f"watch-tick {name}: killed after {timeout}s")
     return code if code >= 0 else 1

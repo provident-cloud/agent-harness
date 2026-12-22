@@ -146,7 +146,7 @@ def tick(*args: str, **env_extra: str) -> tuple[int, str]:
         env.pop("HARNESS_WORKER_LANE", None)
     env.pop("HARNESS_NO_USAGE_LOG", None)
     p = subprocess.run([str(ROOT / "bin" / "watch-tick"), str(REPO), *args], env=env,
-                       capture_output=True, text=True, timeout=180)
+                       capture_output=True, text=True, timeout=180, start_new_session=True)
     return p.returncode, p.stderr
 
 
@@ -434,10 +434,13 @@ try:
           and json.loads(STATE.read_text())["repos"]["ID-app"]["state"] == "trusted")
     git_shim = FAKEBIN / "git"
     git_shim.write_text('''#!/usr/bin/env python3
-import fcntl, os, sys
+import fcntl, os, signal, sys
 from pathlib import Path
 
 out = Path(os.environ["OUT"])
+broken = os.environ.get("TEST_GIT_BREAK")
+if broken and (out / "ran").exists() and broken in sys.argv and "--git-common-dir" not in sys.argv:
+    sys.exit(f"{broken} is broken")
 if "fetch" in sys.argv and (out / "ran").exists():
     with Path(".git/agent-fetch.lock").open() as lock:
         try:
@@ -449,13 +452,20 @@ if "fetch" in sys.argv and (out / "ran").exists():
     attempts = out / "post-fetches"
     with attempts.open("a") as log:
         print("fetch", file=log)
+    if os.environ.get("TEST_FETCH_TERM"):
+        os.kill(os.getppid(), signal.SIGTERM)
+        signal.pause()
     if len(attempts.read_text().splitlines()) <= int(os.environ["TEST_FETCH_FAILS"]):
+        if os.environ["TEST_FETCH_ERROR"] == "hang":
+            signal.pause()
         sys.exit(os.environ["TEST_FETCH_ERROR"])
 os.execv(os.environ["TEST_REAL_GIT"], ["git", *sys.argv[1:]])
 ''')
     git_shim.chmod(0o755)
     # Long sleeps in the tick are recorded, not slept. TEST_SLEEP_JUMP moves its
-    # clock by that much too; TEST_SLEEP_TERM sends it SIGTERM instead.
+    # clock by that much too; TEST_SLEEP_SIGNAL sends it that signal instead;
+    # TEST_SLEEP_HOLD waits for $OUT/release. TEST_HANG cuts the timeout of a
+    # command with that word in it to 1 s.
     clock = TMP / "clock"
     clock.mkdir()
     (clock / "sitecustomize.py").write_text('''
@@ -467,22 +477,45 @@ def sleep(secs):
     with open(os.path.join(os.environ["OUT"], "sleeps"), "a") as log:
         print(int(secs), file=log)
     skew[0] += float(os.environ.get("TEST_SLEEP_JUMP", 0))
-    if os.environ.get("TEST_SLEEP_TERM"):
-        os.kill(os.getpid(), signal.SIGTERM)
+    if os.environ.get("TEST_SLEEP_SIGNAL"):
+        os.kill(os.getpid(), getattr(signal, os.environ["TEST_SLEEP_SIGNAL"]))
+        with open(os.path.join(os.environ["OUT"], "sleeps"), "a") as log:
+            print(999, file=log)  # not reached: the signal ends the wait at once
+    if os.environ.get("TEST_SLEEP_HOLD"):
+        open(os.path.join(os.environ["OUT"], "holding"), "w").close()
+        for _ in range(600):
+            if os.path.exists(os.path.join(os.environ["OUT"], "release")):
+                break
+            real_sleep(0.1)
 time.sleep, time.monotonic = sleep, lambda: real_clock() + skew[0]
+import subprocess
+real_run = subprocess.run
+def run(cmd, **kw):
+    if os.environ.get("TEST_HANG", "?") in cmd:
+        kw["timeout"] = 1
+    return real_run(cmd, **kw)
+subprocess.run = run
+signal.signal(signal.SIGINT, signal.default_int_handler)  # a background job ignores it
 ''')
 
     def pushes(**env_extra: str) -> tuple[int, str, dict, dict, list[int], int, int]:
         """One tick: exit, stderr, repo state, last row, waits, fetches, gh queries."""
         state(key2={"fingerprint": "f", "unprotected": True, "commit": TRUSTED})
         reset()
-        code, err = tick(TEST_COST="0.1", PYTHONPATH=str(clock), TEST_REAL_GIT=REAL_GIT,
-                         **{"TEST_FETCH_FAILS": "0", "TEST_FETCH_ERROR": "remote unavailable",
+        code, err = tick(PYTHONPATH=str(clock), TEST_REAL_GIT=REAL_GIT,
+                         **{"TEST_COST": "0.1", "TEST_FETCH_FAILS": "0", "TEST_FETCH_ERROR": "remote unavailable",
                             **env_extra})
         lines = {f: (OUT / f).read_text().split() if (OUT / f).exists() else []
                  for f in ("sleeps", "post-fetches", "pulls-calls")}
         return (code, err, json.loads(STATE.read_text())["repos"]["ID-app"], rows()[-1],
                 [int(x) for x in lines["sleeps"]], len(lines["post-fetches"]), len(lines["pulls-calls"]))
+
+    def one_row(failures: int | None = 1) -> bool:
+        """The run has one `ran` row, with what the tick knew when it ended."""
+        done = [x for x in rows() if x["outcome"] == "ran"]
+        return (len(done) == 1 and done[0]["run_id"] == rows()[0]["run_id"]
+                and done[0]["cost_usd"] == 0.1 and done[0]["exit"] == 0
+                and done[0].get("push_check_failures") == failures and bool(done[0]["direct_push"]))
 
     REAL_GIT = shutil.which("git") or "git"
     code, err, s, r, waits, fetches, _ = pushes(TEST_FETCH_FAILS="1", TEST_FETCH_ERROR="cannot lock ref")
@@ -503,24 +536,129 @@ time.sleep, time.monotonic = sleep, lambda: real_clock() + skew[0]
     code, err, s, r, waits, fetches, _ = pushes(TEST_FETCH_FAILS="99", TEST_SLEEP_JUMP="590")
     check("push-check-time-window-revokes", s["state"] == "pending-approval" and fetches == 2
           and waits == [5] and "no time left" in err, f"{s} {fetches} {waits} {err[-300:]}")
-    code, err, s, r, waits, fetches, _ = pushes(TEST_FETCH_FAILS="99", TEST_SLEEP_TERM="1")
+    code, err, s, r, waits, fetches, _ = pushes(TEST_FETCH_FAILS="99", TEST_SLEEP_SIGNAL="SIGTERM")
     check("push-check-sigterm-in-wait-revokes", code == 143 and s["state"] == "pending-approval"
-          and "stopped before a retry" in s["revoked"]["why"] and fetches == 1,
-          f"{code} {s} {fetches} {err[-300:]}")
+          and "stopped before a retry" in s["revoked"]["why"] and fetches == 1 and waits == [5]
+          and one_row(), f"{code} {s} {fetches} {rows()} {err[-300:]}")
+    code, err, s, r, waits, fetches, _ = pushes(TEST_FETCH_FAILS="99", TEST_SLEEP_SIGNAL="SIGINT")
+    check("push-check-sigint-in-wait-revokes", code == 130 and s["state"] == "pending-approval"
+          and "stopped before a retry" in s["revoked"]["why"] and one_row(),
+          f"{code} {s} {rows()} {err[-300:]}")
+    code, err, s, r, waits, fetches, _ = pushes(TEST_FETCH_TERM="1")
+    check("push-check-sigterm-in-first-call-writes-row", code == 143 and one_row(failures=None)
+          and "nobody checked this run" in err, f"{code} {rows()} {err[-300:]}")
+    code, err, s, r, waits, fetches, _ = pushes(TEST_FETCH_FAILS="1", TEST_FETCH_ERROR="hang",
+                                                TEST_HANG="fetch")
+    check("push-check-hung-fetch-retried", code == 0 and s["state"] == "trusted" and fetches == 2
+          and waits == [5] and "timed out" in err, f"{code} {s['state']} {fetches} {err[-300:]}")
+    code, err, s, r, waits, fetches, _ = pushes(TEST_FETCH_FAILS="99", TEST_FETCH_ERROR="hang",
+                                                TEST_HANG="fetch", TEST_SLEEP_JUMP="590")
+    check("push-check-hung-fetch-revokes", code == 0 and s["state"] == "pending-approval"
+          and "timed out" in s["revoked"]["why"] and fetches == 2, f"{code} {s} {fetches} {err[-300:]}")
+
+    # A signal to the tick and to its process group while `org-watch revoke` runs.
+    # The stand-in takes signals again first, as a child of uv does.
+    revoker = ROOT / "bin" / "org-watch"
+    revoker.unlink()
+    revoker.write_text(f'''#!{sys.executable}
+import os, signal, sys, time
+signal.pthread_sigmask(signal.SIG_SETMASK, ())
+open(os.environ["OUT"] + "/revokes", "a").write("revoke\\n")
+if os.environ.get("TEST_REVOKE") == "hang":
+    signal.pause()
+if os.environ.get("TEST_REVOKE") == "fail":
+    sys.exit("no state file")
+tick = os.getppid()
+if os.environ.get("TEST_REVOKE") == "signal":
+    os.kill(tick, signal.SIGTERM)
+    time.sleep(0.2)
+    os.killpg(os.getpgid(tick), signal.SIGTERM)
+    time.sleep(0.5)
+os.execv({str(TARGET / "bin" / "org-watch")!r}, ["org-watch", *sys.argv[1:]])
+''')
+    revoker.chmod(0o755)
+    for label, env_extra, failures, why in (
+            ("second-signal-in-wait", {"TEST_FETCH_FAILS": "99", "TEST_SLEEP_SIGNAL": "SIGTERM"},
+             1, "stopped before a retry"),
+            ("signal-in-revoke-after-failure", {"TEST_FETCH_FAILS": "99"}, 4, "remote unavailable"),
+            ("signal-in-revoke-after-direct-push", {"TEST_PUSH_MAIN": "1"}, None,
+             "direct push to main during")):
+        code, err, s, r, *_ = pushes(TEST_REVOKE="signal", **env_extra)
+        check(f"push-check-{label}-revokes", code == 143 and s["state"] == "pending-approval"
+              and why in s["revoked"]["why"] and one_row(failures=failures),
+              f"{code} {s} {rows()} {err[-300:]}")
+    for how in ("fail", "hang"):
+        code, err, s, r, *_ = pushes(TEST_FETCH_FAILS="99", TEST_REVOKE=how, TEST_HANG="revoke")
+        check(f"push-check-revoke-{how}-writes-stop", code == 0 and (ORG / "STOP").exists()
+              and "wrote STOP" in err and one_row(failures=4), f"{code} {rows()} {err[-300:]}")
+        (ORG / "STOP").unlink(missing_ok=True)
+    revoker.unlink()
+    revoker.symlink_to(TARGET / "bin" / "org-watch")
+
+    # Another tick while the check waits: no slot is held, and the cost is known.
+    config(slots=2)
+    for label, cost, needle in (("known", "5", "daily budget spent ($5.00/$5.00)"),
+                                ("unknown", "", "reported no cost"),
+                                ("small", "0.1", None)):
+        reset()  # no `holding` file from the last round
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(pushes, TEST_COST=cost, TEST_FETCH_FAILS="1", TEST_SLEEP_HOLD="1")
+            try:
+                until = time.monotonic() + 30
+                while not (OUT / "holding").exists() and not first.done() and time.monotonic() < until:
+                    time.sleep(0.05)
+                with (slot_dir / "slot-0.lock").open("a") as fh:
+                    try:
+                        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        slot_free = True
+                    except BlockingIOError:
+                        slot_free = False
+                held = [x["outcome"] for x in rows()]
+                tick(TEST_COST="0.1", TEST_REAL_GIT=REAL_GIT, TEST_FETCH_FAILS="0",
+                     TEST_FETCH_ERROR="")
+                second = rows()[-1]
+            finally:
+                (OUT / "release").touch()
+            code, err, s, r, *_ = first.result()
+        admitted = second["outcome"] == "ran" and second["cost_usd"] == 0.1
+        check(f"push-check-other-tick-{label}-cost", held == ["started", "checking"] and slot_free
+              and (needle in second.get("reason", "") if needle else admitted)
+              and r["outcome"] == "ran" and s["state"] == "trusted",
+              f"{held} slot {slot_free} {second} {err[-300:]}")
+        usage = [json.loads(x) for x in (ROOT / "var" / "usage.jsonl").read_text().splitlines()]
+        check(f"push-check-{label}-row-not-in-usage-journal",
+              usage and not any(x.get("outcome") == "checking" for x in usage))
+    config()
+    # A run with all three rows counts once: 3 runs of $1 leave room for a fourth.
+    reset()
+    state(key2={"fingerprint": "f", "unprotected": True, "commit": TRUSTED})
+    for i in range(3):
+        seed("started", run_id=f"r{i}")
+        seed("checking", run_id=f"r{i}", cost_usd=1)
+        seed("ran", run_id=f"r{i}", cost_usd=1, exit=0)
+    tick(TEST_COST="0.1", TEST_REAL_GIT=REAL_GIT, TEST_FETCH_FAILS="0", TEST_FETCH_ERROR="")
+    check("budget-checking-row-counts-once", ran() and rows()[-1]["outcome"] == "ran", str(rows()[-1:]))
+    # The tick died in the check: its known cost stays.
+    reset()
+    seed("started", run_id="dead")
+    seed("checking", run_id="dead", cost_usd=5)
+    tick(TEST_COST="0.1")
+    check("budget-checking-row-survives-kill", not ran()
+          and "daily budget spent ($5.00/$5.00)" in rows()[-1].get("reason", ""), str(rows()[-1:]))
     code, err, s, r, waits, fetches, _ = pushes(TEST_FETCH_FAILS="1", TEST_PUSH_MAIN="1")
     check("push-check-direct-push-after-transient-revokes", s["state"] == "pending-approval"
-          and "direct push to main" in s["revoked"]["why"] and fetches == 2 and waits == [5]
+          and "direct push to main during" in s["revoked"]["why"] and fetches == 2 and waits == [5]
           and len(r["direct_push"][0]) == 40, f"{s} {fetches} {waits} {r} {err[-300:]}")
     code, err, s, r, waits, fetches, calls = pushes(TEST_PUSH_MAIN="1", FAKE_PULLS='[{"number": 7}]')
     check("push-via-pr-keeps-trust", s["state"] == "trusted" and calls == 1 and waits == [], str(r))
     code, err, s, r, waits, fetches, calls = pushes(TEST_PUSH_MAIN="1")
     check("direct-push-revokes", s["state"] == "pending-approval"
-          and "direct push to main" in s["revoked"]["why"] and r.get("direct_push")
+          and "direct push to main during" in s["revoked"]["why"] and r.get("direct_push")
           and (fetches, calls, waits) == (1, 1, []), f"{s} {fetches} {calls} {waits} {err[-300:]}")
     code, err, s, r, waits, fetches, calls = pushes(TEST_PUSH_MAIN="2", FAKE_PULLS_OK="1")
-    check("direct-push-then-error-revokes-at-once", s["state"] == "pending-approval"
-          and "direct push to main" in s["revoked"]["why"] and len(r["direct_push"]) == 1
-          and (calls, waits) == (2, []), f"{s} {calls} {waits} {r} {err[-300:]}")
+    check("direct-push-stops-the-search", s["state"] == "pending-approval"
+          and "direct push to main during" in s["revoked"]["why"] and len(r["direct_push"]) == 1
+          and (calls, waits) == (1, []), f"{s} {calls} {waits} {r} {err[-300:]}")
     code, err, s, r, waits, fetches, calls = pushes(
         TEST_PUSH_MAIN="1", FAKE_PULLS_FAIL="1", FAKE_PULLS='[{"number": 7}]')
     check("push-check-transient-query-keeps-trust", s["state"] == "trusted"
@@ -532,6 +670,14 @@ time.sleep, time.monotonic = sleep, lambda: real_clock() + skew[0]
           and "could not confirm" in s["revoked"]["why"] and "HTTP 500" in s["revoked"]["why"]
           and (fetches, calls, waits) == (3, 2, [5, 15, 45]),
           f"{s} {fetches} {calls} {waits} {err[-300:]}")
+    code, err, s, r, waits, fetches, calls = pushes(TEST_PUSH_MAIN="1", FAKE_PULLS="{not json")
+    check("push-check-bad-json-revokes", code == 0 and s["state"] == "pending-approval"
+          and "could not confirm" in s["revoked"]["why"] and calls == 4, f"{code} {s} {calls} {err[-300:]}")
+    for broken, fetched in (("rev-list", 1), ("rev-parse", 4)):
+        code, err, s, r, waits, fetches, calls = pushes(TEST_PUSH_MAIN="1", TEST_GIT_BREAK=broken)
+        check(f"push-check-{broken}-error-revokes", code == 0 and s["state"] == "pending-approval"
+              and f"{broken} is broken" in s["revoked"]["why"] and fetches == fetched,
+              f"{code} {s} {fetches} {err[-300:]}")
     git_shim.unlink()
 
     # ------------------------------------------------------------ 7. drift
