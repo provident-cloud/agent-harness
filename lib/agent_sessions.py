@@ -345,6 +345,16 @@ ACTIVE_SECS = 120            # no `status` from the CLI: written this recently =
 STEP_WINDOW = 64 * 1024      # read this much of a transcript's end to find the last step
 MAX_WINDOW = 8 * 1024 * 1024
 NO_AGENT = "no agent"
+# bin/agent-worker's phases: (state, step) for a run with no agent process.
+PHASES = {
+    "select": ("select", "looks for an issue"),
+    "setup": ("setup", "prepares the worktree"),
+    "agent": ("agent", "starts the agent, or reads its result"),
+    "gate_wait": ("gate wait", "waits for a gate slot"),
+    "gate": ("gate", "runs the final gate"),
+    "push": ("push", "pushes, opens the PR"),
+    "finish": ("finish", "reports the result"),
+}
 
 
 @dataclass
@@ -362,6 +372,10 @@ class Agent:
     last_write: float | None = None
     transcript: Path | None = None
     argv: str = ""
+    issue: int | None = None     # a standard worker's issue
+    pr: int | None = None        # the PR whose merge conflicts it resolves
+    phase: str = ""              # a key of PHASES
+    phase_since: float | None = None
 
 
 @dataclass
@@ -448,7 +462,8 @@ class Collector:
                 rec = json.loads(f.read_text())
                 born = datetime.strptime(rec["lstart"], "%a %b %d %H:%M:%S %Y").timestamp()
                 seen[f] = {"pid": int(rec["pid"]), "repo": str(rec["repo"]),
-                           "lane": int(rec.get("lane") or 0), "born": born}
+                           "lane": int(rec.get("lane") or 0), "born": born,
+                           "run_id": str(rec.get("run_id") or "")}
             except FileNotFoundError:
                 continue
             except (OSError, ValueError, KeyError, TypeError):
@@ -457,6 +472,21 @@ class Collector:
         self._markers = seen
         return {r["pid"]: r for r in seen.values()
                 if r["pid"] in table and table[r["pid"]][1] == r["born"]}
+
+    def _phase(self, a: Agent, run_id: str) -> None:
+        """Fill in the issue and phase that bin/agent-worker wrote. Absent for a
+        repo's own poll script, and for a run that an older tick started."""
+        if not re.fullmatch(r"[0-9a-f]{32}", run_id):
+            return
+        try:
+            rec = json.loads((self.root / "var/org-watch/run-status" / f"{run_id}.json").read_text())
+            if rec["phase"] not in PHASES:
+                return
+            since = float(rec["since"])
+            issue, pr = (int(rec[k]) if rec.get(k) is not None else None for k in ("issue", "pr"))
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        a.phase, a.phase_since, a.issue, a.pr = rec["phase"], since, issue, pr
 
     def _processes(self, table: dict[int, tuple[int, float, str]]) -> list[tuple[Agent, dict]]:
         """(agent, Claude's session record) for each agent CLI process."""
@@ -497,6 +527,7 @@ class Collector:
                     with_agent.add(pid)
                     a.repo = clean(runs[pid]["repo"])
                     a.started_by = f"watch lane {runs[pid]['lane']}"
+                    self._phase(a, runs[pid]["run_id"])
                     break
                 if pid not in table:
                     break
@@ -504,9 +535,14 @@ class Collector:
             self._read(a, rec, k, taken)
         for pid, run in runs.items():
             if pid not in with_agent:
-                found.append((Agent(pid, "-", run["born"], f"watch lane {run['lane']}", True,
-                                    repo=clean(run["repo"]), state=NO_AGENT,
-                                    step="setup, or the final gate"), {}))
+                a = Agent(pid, "-", run["born"], f"watch lane {run['lane']}", True,
+                          repo=clean(run["repo"]), state=NO_AGENT, step="setup, or the final gate")
+                self._phase(a, run["run_id"])
+                if a.phase:
+                    a.state, a.step = PHASES[a.phase]
+                    if a.pr:
+                        a.step += f" (conflicts in PR #{a.pr})"
+                found.append((a, {}))
         return [a for a, _ in found]
 
     def _read(self, a: Agent, rec: dict, k: _Known, taken: set[Path]) -> None:
