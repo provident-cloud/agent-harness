@@ -39,6 +39,7 @@ GENV.pop("CARGO_TARGET_DIR", None)
 GENV.pop("HARNESS_BUILD_CACHE_DIR", None)
 GENV.pop("HARNESS_WORKER_RESOLVE_CONFLICTS", None)
 GENV.pop("HARNESS_AUTO_MERGE", None)
+GENV.pop("HARNESS_ROUND_LIMITS", None)
 GENV.pop("HARNESS_GATE_SLOTS", None)
 GENV.pop("HARNESS_GATE_SLOTS_DIR", None)
 GENV.pop("HARNESS_WORKER_DEADLINE", None)
@@ -86,10 +87,13 @@ if a[:3] == ["api", "-X", "PUT"]:  # the merge: a real one, in the bare remote
     def g(*args):
         return subprocess.run([os.environ["TEST_REAL_GIT"], *args], check=True,
                               capture_output=True, text=True).stdout.strip()
-    g("fetch", "-q", "origin", "next")
+    made = json.loads((out / "created.json").read_text()) if (out / "created.json").exists() else {}
+    known = next((p for p in fixture["prs"] if str(p["number"]) == number), made)
+    into = known.get("baseRefName", "next")
+    g("fetch", "-q", "origin", into)
     base = g("rev-parse", "FETCH_HEAD")
     sha = g("commit-tree", head + "^{tree}", "-p", base, "-p", head, "-m", f"Merge PR {number}")
-    g("push", "-q", "origin", f"{sha}:refs/heads/next")
+    g("push", "-q", "origin", f"{sha}:refs/heads/{into}")
     (out / "merged.json").write_text(json.dumps({"number": int(number), "sha": sha}))
     if os.environ.get("TEST_MERGE_LOST_ANSWER"):
         print("gh: bad gateway (HTTP 502)", file=sys.stderr)
@@ -116,6 +120,8 @@ if a[:1] == ["api"] and "--method" not in a and "-X" not in a:  # reads
             sys.exit(1)
         for c in fixture.get("comments", {}).get(m[1], []):
             print(json.dumps(c, ensure_ascii=False))  # as jq does
+    sys.exit(0)
+if a[:3] == ["api", "--method", "POST"] and a[3].endswith("/labels"):
     sys.exit(0)
 status = a[:1] in (["label"], ["api"]) or a[:2] == ["issue", "edit"]
 if status and os.environ.get("TEST_STATUS_HANG") == "1":
@@ -148,7 +154,7 @@ if select and a[:2] == [select.split("-")[1], "list"] and "agent:running" not in
     sys.exit(1)
 if a[:2] in (["issue", "list"], ["pr", "list"]):
     limit = "1" if "--head" in a else "1000"
-    if "--base" in a and opt("--state") == "all":
+    if "--head" in a and opt("--state") == "all" and "isCrossRepository" in opt("--json"):
         limit = "100"
     if "--state" in a and opt("--state") == "merged":
         limit = "10" if "--head" in a else "100"
@@ -211,11 +217,12 @@ elif a[:2] == ["issue", "close"]:
     assert opt("--reason") == "completed"
     if os.environ.get("TEST_CLOSE_FAIL"):
         sys.exit(1)
-elif a[:2] == ["pr", "list"] and "--base" in a and opt("--state") == "all":
+elif a[:2] == ["pr", "list"] and opt("--state") == "all" and "isCrossRepository" in opt("--json"):
     if os.environ.get("TEST_STALE_PR") == "error":
         sys.exit(1)
     found = [p for p in fixture["prs"] + fixture["closed"] + fixture["merged"]
-             if p["headRefName"] == opt("--head") and p["baseRefName"] == opt("--base")]
+             if p["headRefName"] == opt("--head")
+             and ("--base" not in a or p["baseRefName"] == opt("--base"))]
     print("?" if os.environ.get("TEST_STALE_PR") == "bad-json" else json.dumps(found))
 elif a[:2] == ["pr", "list"] and "--head" in a:
     assert opt("--state") in ("all", "open")
@@ -231,8 +238,10 @@ elif a[:2] == ["pr", "view"]:
         sys.exit(1)
     new = {"number": 1, "state": "OPEN", "isDraft": False, "mergeable": "UNKNOWN",  # just created
            "baseRefName": "next", "headRefName": "agent/issue-1", "isCrossRepository": False}
+    if (out / "created.json").exists():
+        new.update(json.loads((out / "created.json").read_text()))
     pr = dict(next((p for p in fixture["prs"] if str(p["number"]) == a[2]), new))
-    pr.update(labels=[], latestReviews=[])
+    pr = {**pr, "labels": pr.get("labels", []), "latestReviews": []}
     ref = "refs/heads/" + pr["headRefName"]
     real = os.environ["TEST_REAL_GIT"]
     pr["headRefOid"] = subprocess.run([real, "ls-remote", "origin", ref], check=True,
@@ -256,6 +265,7 @@ elif a[:2] == ["pr", "create"]:
     if os.environ.get("TEST_PR_FAIL"):
         print("PR creation failed", file=sys.stderr)
         sys.exit(1)
+    (out / "created.json").write_text(json.dumps({"baseRefName": opt("--base"), "headRefName": opt("--head")}))
     print("https://example.com/acme/app/pull/1")
 else:
     sys.exit(2)
@@ -528,7 +538,8 @@ def api_rows(method: str) -> list[dict]:
 
 
 def posts() -> list[str]:
-    return [json.loads(r["stdin"])["body"] for r in api_rows("POST")]
+    return [json.loads(r["stdin"])["body"] for r in api_rows("POST")
+            if not r["argv"][3].endswith("/labels")]
 
 
 def patches() -> list[str]:
@@ -2322,6 +2333,251 @@ try:
             p = merging("resolve", HARNESS_WORKER_RESOLVE_CONFLICTS="1")
             check(f"merge-resolved-{name}", p.returncode == 0 and remote() != old
                   and merges() == ([remote()] if known else []), p.stdout + p.stderr)
+
+    # ---------------------------------------------------- build rounds
+    def rounds(mode: str = "commit", limits: dict | None = None, policy: dict | None = None,
+               **extra: str) -> subprocess.CompletedProcess:
+        (OUT / "token").write_text("acme-app-token")
+        worker_policy = policy or {"kind": "standard", "gate": "scripts/gate.sh",
+                                   "check": "scripts/check.sh", "rounds": "required"}
+        off = {"size": 0, "lines": 0, "hours": 0}
+        return tick(mode, **{"HARNESS_POLICY": json.dumps({**POLICY, "worker": worker_policy}),
+                             "HARNESS_ROUND_LIMITS": json.dumps({**off, **(limits or {})}),
+                             "HARNESS_AUTO_MERGE": AUTO, "AGENT_WORKER_MERGE_WAIT": "0", **extra})
+
+    def of(n: int, name: str = "one", more: str = "", **kw: object) -> dict:
+        return issue(n, body=f"Do it.\n\nBuild round: {name}\n{more}", **kw)
+
+    def change(ref: str, start: str, path: str, text: str = "acme\n", merge: bool = True,
+               when: str = "") -> str:
+        """Put a change to path on branch ref, as a merged PR or a direct commit."""
+        env = {**GENV, **({"GIT_COMMITTER_DATE": when} if when else {})}
+        def g(*args: str) -> str:
+            return subprocess.run(["git", *args], cwd=REPO, env=env, check=True, capture_output=True,
+                                  text=True).stdout.strip()
+        g("fetch", "-q", "origin")
+        g("checkout", "-q", "--detach", start)
+        tip = g("rev-parse", "HEAD")
+        (REPO / path).parent.mkdir(parents=True, exist_ok=True)
+        (REPO / path).write_text(text)
+        g("add", path)
+        g("commit", "-qm", f"Change {path}")
+        if merge:
+            side = g("rev-parse", "HEAD")
+            g("checkout", "-q", "--detach", tip)
+            g("merge", "-q", "--no-ff", "-m", f"Merge PR for {path}", side)
+        g("push", "-q", "origin", f"HEAD:refs/heads/{ref}")
+        g("checkout", "-q", "main")
+        return git(BARE, "rev-parse", ref)
+
+    def has_round(name: str = "one") -> bool:
+        return f"refs/heads/round/{name}" in git(BARE, "for-each-ref", "--format=%(refname)").split("\n")
+
+    def human_label() -> bool:
+        return any(a[3].endswith("/issues/1/labels") for a in calls("api", "--method", "POST"))
+
+    def filled(name: str, issues: list | None = None, n: int = 1, when: str = "", **kw: object) -> str:
+        """round/one with n merged changes. Returns its head."""
+        setup(name, issues=issues or [], **kw)
+        head = "origin/next"
+        for k in range(n):
+            head = change("round/one", head, f"part{k}.txt", when=when)
+        return head
+
+    with case("round-first-issue"):
+        setup("round-first-issue", issues=[of(1), of(2, "two")])
+        base = git(BARE, "rev-parse", "next")
+        p = rounds()
+        head = git(BARE, "rev-parse", "agent/issue-1")
+        check("round-first-issue", p.returncode == 0 and agent_branches() == ["agent/issue-1"]
+              and option(calls("pr", "create")[0], "--base") == "round/one" and merges() == [head]
+              and git(BARE, "log", "-1", "--format=%P", "round/one").split() == [base, head]
+              and git(BARE, "rev-parse", "next") == base and not has_round("two"), p.stdout + p.stderr)
+        check("round-no-gate", not rows("gate") and len(rows("check")) == 1 and not commit_statuses()
+              and agent_tools() == [(False, True)], str(agent_tools()))
+        check("round-prompt", "Do not run the gate" not in option(rows("claude")[0]["argv"], "-p"))
+
+    with case("round-check-red"):
+        setup("round-check-red", issues=[of(1)])
+        p = rounds(TEST_GATE_FAIL="1")
+        check("round-check-red", not merges() and not pushed() and not rows("gate")
+              and len(rows("check")) == 2 and len(rows("claude")) == 2
+              and "The worker's check failed" in failure_comments()[0], p.stdout + p.stderr)
+
+    for name, body in (("missing", "Do it."), ("empty", "Build round:\n<!-- Build round: x -->"),
+                       ("bad", "Build round: Not Good"), ("two", "Build round: a\nBuild round: b")):
+        with case(f"round-line-{name}"):
+            setup(f"round-line-{name}", issues=[issue(1, body=body)])
+            p = rounds()
+            again = rounds()
+            check(f"round-line-{name}", p.returncode == 0 and not rows("claude") and len(posts()) == 1
+                  and "Build round: <name>" in posts()[0] and again.returncode == 0, p.stdout + p.stderr)
+
+    with case("round-line-forms"):
+        setup("round-line-forms", issues=[issue(1, body="- **Build round:** `one`\nDepends on #")])
+        p = rounds()
+        check("round-line-forms", p.returncode == 0 and has_round() and len(merges()) == 1, p.stderr)
+
+    with case("round-needs-auto-merge"):
+        setup("round-needs-auto-merge", issues=[of(1)])
+        p = rounds(HARNESS_AUTO_MERGE="")
+        check("round-needs-auto-merge", p.returncode == 0 and not rows("claude") and not has_round()
+              and "auto-merge" in p.stderr, p.stderr)
+
+    with case("round-off-ignores-line"):
+        setup("round-off-ignores-line", issues=[of(1)])
+        p = tick(gate="scripts/gate.sh")
+        check("round-off-ignores-line", p.returncode == 0 and len(rows("gate")) == 1 and not has_round()
+              and option(calls("pr", "create")[0], "--base") == "next", p.stderr)
+
+    with case("round-stays-active"):  # an older issue of another round waits
+        filled("round-stays-active", issues=[of(1, "two"), of(2)])
+        p = rounds()
+        check("round-stays-active", agent_branches() == ["agent/issue-2"] and not rows("gate")
+              and not has_round("two"), p.stdout + p.stderr)
+
+    with case("round-skips-blocked"):  # the oldest issue waits for a later round
+        setup("round-skips-blocked", issues=[of(1, "two", "Depends on #2"), of(2)],
+              states={"2": {"state": "OPEN", "stateReason": None}})
+        p = rounds()
+        check("round-skips-blocked", agent_branches() == ["agent/issue-2"], p.stdout + p.stderr)
+
+    with case("round-dependency"):
+        filled("round-dependency", issues=[of(3, more="Depends on #1, #2")],
+               merged=[{**merged_pr(1), "baseRefName": "round/one"}],
+               states={"2": {"state": "CLOSED", "stateReason": "COMPLETED"}})
+        p = rounds()
+        check("round-dependency", agent_branches() == ["agent/issue-3"], p.stdout + p.stderr)
+
+    with case("round-closes-issue"):
+        filled("round-closes-issue", issues=[of(1), of(2)],
+               merged=[{**merged_pr(1), "baseRefName": "round/one"}])
+        p = rounds()
+        check("round-closes-issue", [a[2] for a in calls("issue", "close")] == ["1"]
+              and "merged into `round/one`" in posts()[0], p.stdout + p.stderr)
+
+    # Each trigger, and just below it. Issue 9 can start, so "no work left" is not the reason.
+    OLD, NOW = "2026-01-01T00:00:00Z", ""
+    for name, n, limits, when, fires in (
+            ("size", 2, {"size": 2}, NOW, True), ("size-below", 1, {"size": 2}, NOW, False),
+            ("lines", 2, {"lines": 2}, NOW, True), ("lines-below", 1, {"lines": 2}, NOW, False),
+            ("hours", 1, {"hours": 4}, OLD, True), ("hours-below", 1, {"hours": 4}, NOW, False),
+            ("off", 3, {}, OLD, False)):
+        with case(f"round-due-{name}"):
+            head = filled(f"round-due-{name}", issues=[of(9)], n=n, when=when)
+            base = git(BARE, "rev-parse", "next")
+            p = rounds(limits=limits)
+            if fires:
+                good = (len(rows("gate")) == 1 and not rows("claude") and merges() == [head]
+                        and next_parents() == [base, head] and not has_round() and "_landing" not in tries())
+            else:
+                good = agent_branches() == ["agent/issue-9"] and not rows("gate")
+            check(f"round-due-{name}", p.returncode == 0 and good, p.stdout + p.stderr)
+
+    with case("round-due-no-work"):
+        head = filled("round-due-no-work", issues=[of(1, labels=("agent:needs-human",)), of(2, "two")])
+        p = rounds()
+        check("round-due-no-work", merges() == [head] and len(rows("gate")) == 1 and not rows("claude"),
+              p.stdout + p.stderr)
+        p = rounds()
+        check("round-next-round", agent_branches() == ["agent/issue-2"] and has_round("two"),
+              p.stdout + p.stderr)
+
+    with case("round-empty-no-gate"):
+        setup("round-empty-no-gate", issues=[])
+        p = rounds(limits={"size": 1, "lines": 1, "hours": 1})
+        check("round-empty-no-gate", p.returncode == 0 and not rows("gate") and not merges()
+              and not calls("pr", "create"), p.stdout + p.stderr)
+
+    with case("round-waits-for-live"):
+        filled("round-waits-for-live", issues=[of(1), of(2)])
+        claims = TRIES.parent / "agent-claims"
+        claims.mkdir()
+        with (claims / "issue-1.lock").open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            p = rounds(limits={"size": 1})
+        check("round-waits-for-live", p.returncode == 0 and "waits for #1" in p.stdout and not rows("gate")
+              and not rows("claude") and tries()["_landing"] == "one", p.stdout + p.stderr)
+        p = rounds()  # still due, with the trigger off
+        check("round-lands-after-live", len(rows("gate")) == 1 and len(merges()) == 1, p.stdout + p.stderr)
+
+    with case("round-base-moved"):
+        old = filled("round-base-moved")
+        base = change("next", "origin/next", "person.txt", merge=False)
+        p = rounds()
+        head = merges()[0]
+        check("round-base-moved", git(BARE, "log", "-1", "--format=%P", head).split() == [old, base]
+              and [g["head"] for g in rows("gate")] == [head] and next_parents() == [base, head],
+              p.stdout + p.stderr)
+
+    with case("round-base-conflict"):
+        filled("round-base-conflict")
+        base = change("next", "origin/next", "part0.txt", "other\n", merge=False)
+        p = rounds()
+        check("round-base-conflict", p.returncode == 0 and not merges() and not rows("gate") and human_label()
+              and "does not merge cleanly" in posts()[-1] and git(BARE, "rev-parse", "next") == base,
+              p.stdout + p.stderr)
+
+    with case("round-fixed"):
+        old = filled("round-fixed")
+        p = rounds(TEST_GATE_FAIL_FILE="work.txt=acme baseline")  # the fake agent changes work.txt
+        new = merges()[0] if merges() else ""
+        check("round-fixed", p.returncode == 0 and len(rows("gate")) == 2 and len(rows("claude")) == 1
+              and new not in ("", old) and git(BARE, "rev-parse", "next^2") == new
+              and agent_tools() == [(False, True)] and not human_label(), p.stdout + p.stderr)
+        check("round-fix-prompt", "build round one" in option(rows("claude")[0]["argv"], "-p"))
+
+    with case("round-red"):
+        filled("round-red", issues=[of(2)])
+        base = git(BARE, "rev-parse", "next")
+        p = rounds(limits={"size": 1}, TEST_GATE_FAIL="1")
+        check("round-red", p.returncode == 0 and len(rows("gate")) == 3 and len(rows("claude")) == 2
+              and not merges() and git(BARE, "rev-parse", "next") == base and human_label()
+              and "was not merged" in posts()[-1] and "gate line 49" in posts()[-1]
+              and tries()["_rounds"]["one"]["tries"] == 0, p.stdout + p.stderr)
+        data = json.loads((OUT / "fixture.json").read_text())
+        data["prs"] = [{**json.loads((OUT / "created.json").read_text()), "number": 1, "state": "OPEN",
+                        "mergeable": "MERGEABLE", "isDraft": False, "isCrossRepository": False,
+                        "labels": [{"name": "agent:needs-human"}]}]
+        (OUT / "fixture.json").write_text(json.dumps(data))
+        p = rounds()
+        check("round-held", p.returncode == 0 and len(rows("gate")) == 3 and len(rows("claude")) == 2
+              and "waits for a person" in p.stdout, p.stdout + p.stderr)
+        data["prs"][0]["labels"] = []
+        (OUT / "fixture.json").write_text(json.dumps(data))
+        p = rounds()
+        check("round-released", len(rows("gate")) == 4 and len(merges()) == 1
+              and len(calls("pr", "create")) == 1, p.stdout + p.stderr)
+
+    with case("round-merge-refused"):
+        filled("round-merge-refused")
+        for _ in range(3):
+            p = rounds(TEST_MERGE_FAIL="403")
+        check("round-merge-refused", len(rows("gate")) == 1 and len(merges()) == 3 and human_label()
+              and has_round(), p.stdout + p.stderr)
+
+    with case("round-trusted-path"):
+        setup("round-trusted-path", issues=[])
+        change("round/one", "origin/next", ".github/workflows/ci.yml")
+        p = rounds()
+        check("round-trusted-path", len(rows("gate")) == 1 and not merges() and human_label()
+              and "a person must merge" in posts()[-1], p.stdout + p.stderr)
+
+    with case("round-name-again"):  # a landed branch that was kept moves up to the base
+        setup("round-name-again", issues=[of(1)])
+        git(BARE, "update-ref", "refs/heads/round/one", "next")
+        base = change("next", "origin/next", "person.txt", merge=False)
+        p = rounds()
+        check("round-name-again", rows("claude")[0]["start"] == base and len(merges()) == 1,
+              p.stdout + p.stderr)
+
+    with case("round-keeps-branch-of-open-pr"):
+        filled("round-keeps-branch-of-open-pr", issues=[of(1, labels=("agent:needs-human",))],
+               prs=[{"number": 9, "headRefName": "agent/issue-1", "baseRefName": "round/one",
+                     "state": "OPEN", "mergeable": "MERGEABLE", "isDraft": False,
+                     "isCrossRepository": False}])
+        p = rounds()
+        check("round-keeps-branch-of-open-pr", len(merges()) == 1 and has_round(), p.stdout + p.stderr)
 
     # ---------------------------------------------------- issue comments
     BOT = "acme-worker[bot]"
