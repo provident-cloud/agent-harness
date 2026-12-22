@@ -140,7 +140,8 @@ try:
         "  limits:\n    daily_usd_per_repo: 5\n")
 
     scenario("signed", commit("a1", "alice", "alice"), GOOD)
-    scenario("upper", commit("a2", "Alice", "Alice"), GOOD)
+    rounds = "worker: {kind: standard, check: scripts/check, gate: scripts/gate, rounds: required}\n"
+    scenario("upper", commit("a2", "Alice", "Alice"), GOOD + rounds)
     scenario("webui", commit("a3", "bob", "web-flow"), GOOD)
     scenario("unsigned", commit("b1", "alice", "alice", verified=False), GOOD)
     scenario("outsider", commit("b2", "mallory", "mallory"), GOOD)
@@ -173,6 +174,9 @@ try:
     check("policy-defaults-to-cap", k.get("policy", {}).get("max_tries_per_issue") == 3, str(k))
     code, k, _ = verify("upper")
     check("approver-any-case", code == 0 and k.get("ok") is True, str(k))
+    check("round-policy", k.get("policy", {}).get("worker") == {
+        "kind": "standard", "base_branch": "", "check": "scripts/check",
+        "gate": "scripts/gate", "rounds": "required"}, str(k))
     code, k, _ = verify("webui")
     check("web-ui-commit-passes", code == 0 and k.get("ok") is True, str(k))
 

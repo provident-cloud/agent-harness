@@ -779,6 +779,9 @@ class OrgWatchSettings:
     # private key is in the macOS keychain, never in config/. 0 means not set.
     app_id: int = 0
     app_installation_id: int = 0
+    worker_round_size: int = 8
+    worker_round_lines: int = 5000
+    worker_round_hours: float = 4
 
     def is_approver(self, login: str) -> bool:
         return login.lower() in {a.lower() for a in self.approvers}
@@ -887,13 +890,17 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
     if not isinstance(worker, dict):
         raise _ow_fail("worker", "must be a mapping")
     unknown = sorted(set(worker) - {"script", "interval", "timeout", "shared_build_cache",
-                                    "resolve_conflicts", "auto_merge"})
+                                    "resolve_conflicts", "auto_merge", "round_size",
+                                    "round_lines", "round_hours"})
     if unknown:
         raise _ow_fail("worker", f"has unknown key(s): {', '.join(unknown)}")
     auto_merge = _ow_strs(worker, "auto_merge", (), "worker.auto_merge")
     bad = [r for r in auto_merge if not _GH_REPO.match(r)]
     if bad:
         raise _ow_fail("worker.auto_merge", f"entries must be owner/name: {', '.join(bad)}")
+    hours = worker.get("round_hours", OrgWatchSettings.worker_round_hours)
+    if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 <= hours < float("inf"):
+        raise _ow_fail("worker.round_hours", "must be a finite number >= 0")
 
     limits = section.get("limits") or {}
     if not isinstance(limits, dict):
@@ -959,6 +966,11 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
         worker_resolve_conflicts=_ow_bool(worker, "resolve_conflicts", False,
                                          "worker.resolve_conflicts"),
         worker_auto_merge=auto_merge,
+        worker_round_size=_ow_int(worker, "round_size", OrgWatchSettings.worker_round_size, 0,
+                                  "worker.round_size"),
+        worker_round_lines=_ow_int(worker, "round_lines", OrgWatchSettings.worker_round_lines, 0,
+                                   "worker.round_lines"),
+        worker_round_hours=hours,
         post_register=_ow_strs(section, "post_register", ()),
         limits=lim,
         app_id=app_ids["id"],
@@ -991,15 +1003,21 @@ class EnablementPolicy:
     gate: str = ""
     # Only what the repo states: absent follows the harness cap, even a raised one.
     max_parallel_workers: int | None = None
+    check: str = ""
+    rounds: str = ""
 
     def to_dict(self) -> dict[str, Any]:
+        worker = {"kind": self.worker_kind, "base_branch": self.base_branch, "gate": self.gate}
+        if self.check:
+            worker["check"] = self.check
+        if self.rounds:
+            worker["rounds"] = self.rounds
         return {"issue_authors": list(self.issue_authors), "label": self.label,
                 "max_tries_per_issue": self.max_tries_per_issue, "daily_usd": self.daily_usd,
                 "daily_runs": self.daily_runs,
                 **({} if self.max_parallel_workers is None
                    else {"max_parallel_workers": self.max_parallel_workers}),
-                "worker": {"kind": self.worker_kind, "base_branch": self.base_branch,
-                           "gate": self.gate}}
+                "worker": worker}
 
 
 _ENABLEMENT_KEYS = {"version", "enabled", "issue_authors", "label", "limits", "worker"}
@@ -1028,10 +1046,18 @@ def worker_of(policy: dict) -> dict:
     worker = policy.get("worker", {"kind": "script"})
     if not isinstance(worker, dict) or worker.get("kind") not in ("standard", "script"):
         raise HarnessError("worker must be a mapping with kind standard or script")
-    out = {"kind": worker["kind"], "base_branch": worker.get("base_branch", ""),
-           "gate": worker.get("gate", "")}
-    if not all(isinstance(out[k], str) for k in ("base_branch", "gate")):
-        raise HarnessError("worker.base_branch and worker.gate must be strings")
+    out = {"kind": worker["kind"]}
+    for key in ("base_branch", "gate", "check", "rounds"):
+        out[key] = worker.get(key, "")
+        if not isinstance(out[key], str):
+            raise HarnessError(f"worker.{key} must be a string")
+    if "check" in worker and out["kind"] != "standard":
+        raise HarnessError("worker.check requires kind standard")
+    if "rounds" in worker:
+        if out["rounds"] != "required":
+            raise HarnessError("worker.rounds must be 'required'")
+        if out["kind"] != "standard" or not out["check"] or not out["gate"]:
+            raise HarnessError("worker.rounds requires kind standard with worker.check and worker.gate")
     return out
 
 
@@ -1084,24 +1110,26 @@ def parse_enablement(data: Any, settings: OrgWatchSettings) -> EnablementPolicy:
     except HarnessError as exc:
         raise fail(str(exc)) from exc
     if "worker" in data:
-        unknown = set(data["worker"]) - {"kind", "base_branch", "gate"}
+        unknown = set(data["worker"]) - worker.keys()
         if unknown:
             raise fail(f"worker has unknown key(s): {', '.join(sorted(map(str, unknown)))}")
         if worker["kind"] == "script" and {"base_branch", "gate"} & data["worker"].keys():
             raise fail("worker.base_branch and worker.gate require kind standard")
-    base, gate = worker["base_branch"], worker["gate"]
+    base = worker["base_branch"]
     if base and (len(base) > 100 or base.startswith(("-", "/")) or base.endswith(("/", "."))
                  or base in ("@", "HEAD") or ".." in base or "@{" in base
                  or re.search(r"[\s\x00-\x1f\x7f:~^?*\[\\]", base)
                  or any(not p or p.startswith(".") or p.endswith(".lock")
                         for p in base.split("/"))):
         raise fail("worker.base_branch must be a valid git branch name, at most 100 characters")
-    if gate and (len(gate) > 200 or gate.startswith(("-", "/")) or ".." in gate
-                 or re.search(r"[\s\x00]", gate)):
-        raise fail("worker.gate must be a relative path without '..' or whitespace, "
-                   "not starting with '-', at most 200 characters")
+    for key in ("gate", "check"):
+        path = worker[key]
+        if len(path) > 200 or path.startswith(("-", "/")) or ".." in path or re.search(r"[\s\x00]", path):
+            raise fail(f"worker.{key} must be a relative path without '..' or whitespace, "
+                       "not starting with '-', at most 200 characters")
     return EnablementPolicy(issue_authors=tuple(authors), label=label, **out,
-                            worker_kind=worker["kind"], base_branch=base, gate=gate)
+                            worker_kind=worker["kind"], base_branch=base, gate=worker["gate"],
+                            check=worker["check"], rounds=worker["rounds"])
 
 
 # --------------------------------------------------------------------------
