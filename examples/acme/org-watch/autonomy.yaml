@@ -22,6 +22,10 @@ worker:
   kind: standard          # Use the harness worker. No worker block means script.
   # base_branch: next     # Start here and target PRs here. Default: trusted branch.
   # gate: scripts/gate.sh # Must pass before push. Default: no gate.
+  # check: scripts/check.sh # Fast compile check. The agent runs it, not the gate.
+  # rounds: required      # Merge PRs into round/<name>; run the gate once per round.
+  #                       # Needs check, gate, and auto_merge on in the harness.
+  #                       # Each issue then needs a `Build round: <name>` line.
 
 limits:
   max_tries_per_issue: 2
