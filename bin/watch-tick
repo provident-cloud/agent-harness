@@ -68,8 +68,13 @@ UNPROTECTED BRANCHES. A repo trusted under allow_unprotected_branches has no
 branch rule to stop a direct push. So the default branch head is fetched
 before and after the run; every new commit on it must belong to a pull request
 (GitHub's commits/{sha}/pulls). One that does not is a direct push: trust is
-revoked at once. A check that cannot run also revokes -- nothing proved the
-branch clean.
+revoked at once, with no retry. After the run, a remote call that fails is
+tried again: 4 failed calls end the check, with waits of 5, 15 and 45 s, and no
+retry starts later than 10 minutes into the check. A check that still cannot run
+revokes -- nothing proved the branch clean. So does a SIGTERM after a failed
+call. Each failed call is a warning, and the run row counts them in
+`push_check_failures`. Before the run there is no retry: a failure there only
+skips the tick.
 
 KNOWN GAP. Scrubbing the env does not isolate a worker running as the same
 macOS user: git and gh can still reach that user's keychain logins. Run
@@ -90,6 +95,7 @@ import tempfile
 import threading
 import time
 from collections import defaultdict, deque
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -204,6 +210,14 @@ HOOK_NAMES = ("applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit
               "pre-rebase", "post-checkout", "post-merge", "pre-push", "post-rewrite",
               "pre-auto-gc", "post-index-change", "reference-transaction")
 PROTECTED_BRANCHES = ("main", "master", "next")
+
+# The direct-push check after a run: the waits between its tries, shared by all
+# its remote calls, and the age after which no retry starts. Code, not settings.
+# The check holds no slot, budget lock or App token, and launchd sets no time
+# limit. But the repo stays trusted while it waits, so the limits are short.
+PUSH_CHECK_WAITS = (5, 15, 45)
+PUSH_CHECK_WINDOW_SECS = 600
+PUSH_CHECK_ERRORS = (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired)
 
 # Refresh the hour-long installation token this long before it would expire.
 TOKEN_REFRESH_SECS = 40 * 60
@@ -567,19 +581,65 @@ def branch_head(repo: Path, branch: str) -> str:
         repo, "fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{branch}:{ref}"))
     if p.returncode != 0:
         raise RuntimeError(f"git fetch {branch}: {(p.stderr or '').strip()[-200:]}")
-    return git(repo, "rev-parse", ref).stdout.strip()
+    head = git(repo, "rev-parse", ref)
+    if head.returncode != 0:
+        raise RuntimeError(f"git rev-parse {ref}: {head.stderr.strip()[-200:]}")
+    return head.stdout.strip()
 
 
-def direct_pushes(repo: Path, rec: dict[str, Any], before: str, after: str) -> list[str]:
-    """New commits on the default branch that no pull request carries."""
-    shas = git(repo, "rev-list", f"{before}..{after}").stdout.split()
-    out = []
-    for sha in shas:
-        p = subprocess.run(["gh", "api", f"repos/{rec['owner']}/{rec['name']}/commits/{sha}/pulls"],
-                           capture_output=True, text=True, timeout=60)
-        if p.returncode != 0:
-            raise RuntimeError(f"gh api commits/{sha[:8]}/pulls: {(p.stderr or '').strip()[-200:]}")
-        if not json.loads(p.stdout or "[]"):
+class PushCheckRetry:
+    """Calls one remote step of the direct-push check, again if it fails. One
+    allowance (PUSH_CHECK_WAITS) for the whole check, not one per step. A step
+    that answers is never called again; the last error is raised."""
+
+    def __init__(self, name: str) -> None:
+        self.name, self.failures, self.last = name, 0, ""
+        self.began = time.monotonic()
+
+    def __call__(self, step: Callable[[], Any]) -> Any:
+        while True:
+            try:
+                return step()
+            except PUSH_CHECK_ERRORS as exc:
+                self.failures += 1
+                self.last = str(exc)
+                what = f"watch-tick {self.name}: direct-push check, failure {self.failures}: {exc}"
+                if self.failures > len(PUSH_CHECK_WAITS):
+                    h.warn(f"{what}; no retries left")
+                    raise
+                wait = PUSH_CHECK_WAITS[self.failures - 1]
+                if time.monotonic() - self.began + wait > PUSH_CHECK_WINDOW_SECS:
+                    h.warn(f"{what}; no time left to retry")
+                    raise
+                h.warn(f"{what}; trying again in {wait} s")
+                time.sleep(wait)
+
+
+def has_pull(rec: dict[str, Any], sha: str) -> bool:
+    p = subprocess.run(["gh", "api", f"repos/{rec['owner']}/{rec['name']}/commits/{sha}/pulls"],
+                       capture_output=True, text=True, timeout=60)
+    if p.returncode != 0:
+        raise RuntimeError(f"gh api commits/{sha[:8]}/pulls: {(p.stderr or '').strip()[-200:]}")
+    return bool(json.loads(p.stdout or "[]"))
+
+
+def direct_pushes(repo: Path, rec: dict[str, Any], before: str, after: str,
+                  retry: PushCheckRetry) -> list[str]:
+    """New commits on the default branch that no pull request carries. After the
+    first one, a failed query ends the search: that one is enough to revoke."""
+    revs = git(repo, "rev-list", f"{before}..{after}")
+    if revs.returncode != 0:
+        raise RuntimeError(f"git rev-list: {revs.stderr.strip()[-200:]}")
+    out: list[str] = []
+    for sha in revs.stdout.split():
+        try:
+            carried = has_pull(rec, sha) if out else retry(lambda: has_pull(rec, sha))
+        except PUSH_CHECK_ERRORS as exc:
+            if not out:
+                raise
+            h.warn(f"watch-tick {rec['name']}: later commits not checked ({exc})")
+            break
+        if not carried:
             out.append(sha)
     return out
 
@@ -856,20 +916,31 @@ def main(argv: list[str]) -> int:
                 cred.close()
     slot.close()
     pushed: list[str] = []
+    retry = PushCheckRetry(name)
     if unprotected:
         try:
-            after = branch_head(repo, rec["branch"])
+            after = retry(lambda: branch_head(repo, rec["branch"]))
             if after != before:
-                pushed = direct_pushes(repo, rec, before, after)
+                pushed = direct_pushes(repo, rec, before, after, retry)
                 if pushed:
                     revoke(name, f"direct push to {rec['branch']} during an unattended run: "
                                  + ", ".join(sha[:8] for sha in pushed))
-        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+            if retry.failures and not pushed:
+                h.warn(f"watch-tick {name}: direct-push check passed, but only after "
+                       f"{retry.failures} failed call(s)")
+        except PUSH_CHECK_ERRORS as exc:
             revoke(name, f"could not confirm no direct push to {rec['branch']}: {exc}")
             pushed = ["unknown"]
+        except (SystemExit, KeyboardInterrupt):
+            # Stopped between a failed call and its retry: nothing will check again.
+            if retry.failures and not pushed:
+                revoke(name, f"could not confirm no direct push to {rec['branch']}: stopped "
+                             f"before a retry; last error: {retry.last}")
+            raise
     record(repo=name, outcome="ran", run_id=run_id, exit=code, duration_s=duration, cost_usd=cost,
            worker=worker["kind"],
            timed_out=timed_out, direct_push=pushed or None,
+           push_check_failures=retry.failures or None,
            identity=cred.name if cred else "machine-user",
            token_refresh_errors=(cred.refresh_errors if cred else None) or None,
            tokens_unrevoked=unrevoked or None, **wait_fields)

@@ -590,8 +590,12 @@ Checkouts and worktrees stay for review.
 - **Unprotected branches.** Without a branch rule, a worker could push to the
   default branch. With `allow_unprotected_branches: true`, every run on such a
   repo is checked: a new commit on the default branch that no pull request
-  carries revokes trust. This **detects** a direct push. It does **not
-  prevent** one.
+  carries revokes trust at once. This **detects** a direct push. It does **not
+  prevent** one. If a remote call of the check fails, watch-tick warns and tries
+  again after 5, 15 and 45 seconds. The whole check has these three retries, and
+  none starts later than 10 minutes into the check. If the check still cannot
+  run, trust is revoked. The run row counts the failed calls in
+  `push_check_failures`.
 - **The push guard is a hook.** Private repos on the Free plan have no branch
   rules, and the App token can write to any branch of its repo. The pre-push
   hook refuses the long-lived branches, but `git push --no-verify` skips it.

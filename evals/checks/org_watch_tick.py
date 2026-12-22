@@ -12,7 +12,8 @@
 4. slots     no free slot: exit 75, journaled deferred.
 5. timeout   the whole process group is killed.
 6. pushes    on an unprotected branch, a new commit with no pull request
-             revokes trust; one carried by a PR does not; a failed check revokes.
+             revokes trust; one carried by a PR does not; a failed check is
+             tried again a bounded number of times, then revokes.
 7. drift     a poll or enablement file on disk that differs from the trusted
              commit (edited, new, ignored) refuses; a commit on another branch
              that leaves them alone does not; no trusted commit refuses.
@@ -59,7 +60,10 @@ if [ -n "$TEST_HOLD" ]; then
   while [ -d "$OUT" ] && [ ! -e "$OUT/release" ]; do sleep 0.1; done
 fi
 if [ -n "$TEST_PUSH_MAIN" ]; then
-  echo x >> pushed.txt && git add pushed.txt && git commit -qm direct && git push -q origin HEAD:main
+  for i in $(seq "$TEST_PUSH_MAIN"); do
+    echo x >> pushed.txt && git add pushed.txt && git commit -qm direct
+  done
+  git push -q origin HEAD:main
 fi
 if [ -n "$TEST_TERM" ]; then
   printf '{"cost_usd": 0.75}' > "$HARNESS_COST_FILE"
@@ -80,7 +84,14 @@ case "$1 $2" in
   "pr merge") echo merged; exit 0 ;;
 esac
 if [ "$1" = api ]; then
-  [ -n "$FAKE_PULLS_FAIL" ] && { echo "gh: error (HTTP 500)" >&2; exit 1; }
+  case "$2" in */pulls)
+    echo pulls >> "$OUT/pulls-calls"
+    n=$(wc -l < "$OUT/pulls-calls")
+    # Fail the first FAKE_PULLS_FAIL calls, or every call after FAKE_PULLS_OK.
+    if [ "$n" -le "${FAKE_PULLS_FAIL:-0}" ] || [ "$n" -gt "${FAKE_PULLS_OK:-999}" ]; then
+      echo "gh: error (HTTP 500)" >&2; exit 1
+    fi ;;
+  esac
   echo "${FAKE_PULLS:-[]}"; exit 0
 fi
 exit 0
@@ -436,46 +447,92 @@ if "fetch" in sys.argv and (out / "ran").exists():
         else:
             sys.exit("fetch ran without the lock")
     attempts = out / "post-fetches"
-    first = not attempts.exists()
     with attempts.open("a") as log:
         print("fetch", file=log)
-    if first:
+    if len(attempts.read_text().splitlines()) <= int(os.environ["TEST_FETCH_FAILS"]):
         sys.exit(os.environ["TEST_FETCH_ERROR"])
 os.execv(os.environ["TEST_REAL_GIT"], ["git", *sys.argv[1:]])
 ''')
     git_shim.chmod(0o755)
-    for label, error, attempts, trusted in (
-        ("fetch-lock-retry-no-revoke", "cannot lock ref", 2, True),
-        ("fetch-lock-other-error-fails", "remote unavailable", 1, False),
-    ):
+    # Long sleeps in the tick are recorded, not slept. TEST_SLEEP_JUMP moves its
+    # clock by that much too; TEST_SLEEP_TERM sends it SIGTERM instead.
+    clock = TMP / "clock"
+    clock.mkdir()
+    (clock / "sitecustomize.py").write_text('''
+import os, signal, time
+real_sleep, real_clock, skew = time.sleep, time.monotonic, [0.0]
+def sleep(secs):
+    if secs < 1:
+        return real_sleep(secs)
+    with open(os.path.join(os.environ["OUT"], "sleeps"), "a") as log:
+        print(int(secs), file=log)
+    skew[0] += float(os.environ.get("TEST_SLEEP_JUMP", 0))
+    if os.environ.get("TEST_SLEEP_TERM"):
+        os.kill(os.getpid(), signal.SIGTERM)
+time.sleep, time.monotonic = sleep, lambda: real_clock() + skew[0]
+''')
+
+    def pushes(**env_extra: str) -> tuple[int, str, dict, dict, list[int], int, int]:
+        """One tick: exit, stderr, repo state, last row, waits, fetches, gh queries."""
+        state(key2={"fingerprint": "f", "unprotected": True, "commit": TRUSTED})
         reset()
-        code, err = tick(TEST_COST="0.1", TEST_FETCH_ERROR=error, TEST_REAL_GIT=shutil.which("git"))
-        repo_state = json.loads(STATE.read_text())["repos"]["ID-app"]
-        r = [x for x in rows() if x.get("outcome") != "started"]
-        fetches = OUT / "post-fetches"
-        expected_state = "trusted" if trusted else "pending-approval"
-        check(label, code == 0 and repo_state["state"] == expected_state
-              and fetches.exists() and len(fetches.read_text().splitlines()) == attempts
-              and len(r) == 1 and r[0]["outcome"] == "ran" and r[0]["cost_usd"] == 0.1
-              and r[0]["direct_push"] == (None if trusted else ["unknown"]), f"{r} {err[-300:]}")
-    git_shim.unlink()
-    state(key2={"fingerprint": "f", "unprotected": True, "commit": TRUSTED})
-    reset()
-    tick(TEST_COST="0.1", TEST_PUSH_MAIN="1", FAKE_PULLS='[{"number": 7}]')
-    check("push-via-pr-keeps-trust",
-          json.loads(STATE.read_text())["repos"]["ID-app"]["state"] == "trusted", str(rows()[-1:]))
-    reset()
-    code, err = tick(TEST_COST="0.1", TEST_PUSH_MAIN="1", FAKE_PULLS="[]")
-    s = json.loads(STATE.read_text())["repos"]["ID-app"]
+        code, err = tick(TEST_COST="0.1", PYTHONPATH=str(clock), TEST_REAL_GIT=REAL_GIT,
+                         **{"TEST_FETCH_FAILS": "0", "TEST_FETCH_ERROR": "remote unavailable",
+                            **env_extra})
+        lines = {f: (OUT / f).read_text().split() if (OUT / f).exists() else []
+                 for f in ("sleeps", "post-fetches", "pulls-calls")}
+        return (code, err, json.loads(STATE.read_text())["repos"]["ID-app"], rows()[-1],
+                [int(x) for x in lines["sleeps"]], len(lines["post-fetches"]), len(lines["pulls-calls"]))
+
+    REAL_GIT = shutil.which("git") or "git"
+    code, err, s, r, waits, fetches, _ = pushes(TEST_FETCH_FAILS="1", TEST_FETCH_ERROR="cannot lock ref")
+    check("fetch-lock-retry-no-revoke", code == 0 and s["state"] == "trusted" and fetches == 2
+          and waits == [2] and r["outcome"] == "ran" and r["cost_usd"] == 0.1
+          and r["direct_push"] is None and r.get("push_check_failures") is None, f"{r} {err[-300:]}")
+    code, err, s, r, waits, fetches, _ = pushes(TEST_FETCH_FAILS="2")
+    check("push-check-transient-fetch-keeps-trust", code == 0 and s["state"] == "trusted"
+          and fetches == 3 and waits == [5, 15] and r["outcome"] == "ran"
+          and r["direct_push"] is None and r.get("push_check_failures") == 2
+          and err.count("remote unavailable") == 2 and "passed, but only after 2" in err,
+          f"{s['state']} {fetches} {waits} {r} {err[-300:]}")
+    code, err, s, r, waits, fetches, _ = pushes(TEST_FETCH_FAILS="99")
+    check("push-check-permanent-fetch-revokes", code == 0 and s["state"] == "pending-approval"
+          and "could not confirm" in s["revoked"]["why"] and "remote unavailable" in s["revoked"]["why"]
+          and fetches == 4 and waits == [5, 15, 45] and r["direct_push"] == ["unknown"]
+          and r.get("push_check_failures") == 4, f"{s} {fetches} {waits} {r} {err[-300:]}")
+    code, err, s, r, waits, fetches, _ = pushes(TEST_FETCH_FAILS="99", TEST_SLEEP_JUMP="590")
+    check("push-check-time-window-revokes", s["state"] == "pending-approval" and fetches == 2
+          and waits == [5] and "no time left" in err, f"{s} {fetches} {waits} {err[-300:]}")
+    code, err, s, r, waits, fetches, _ = pushes(TEST_FETCH_FAILS="99", TEST_SLEEP_TERM="1")
+    check("push-check-sigterm-in-wait-revokes", code == 143 and s["state"] == "pending-approval"
+          and "stopped before a retry" in s["revoked"]["why"] and fetches == 1,
+          f"{code} {s} {fetches} {err[-300:]}")
+    code, err, s, r, waits, fetches, _ = pushes(TEST_FETCH_FAILS="1", TEST_PUSH_MAIN="1")
+    check("push-check-direct-push-after-transient-revokes", s["state"] == "pending-approval"
+          and "direct push to main" in s["revoked"]["why"] and fetches == 2 and waits == [5]
+          and len(r["direct_push"][0]) == 40, f"{s} {fetches} {waits} {r} {err[-300:]}")
+    code, err, s, r, waits, fetches, calls = pushes(TEST_PUSH_MAIN="1", FAKE_PULLS='[{"number": 7}]')
+    check("push-via-pr-keeps-trust", s["state"] == "trusted" and calls == 1 and waits == [], str(r))
+    code, err, s, r, waits, fetches, calls = pushes(TEST_PUSH_MAIN="1")
     check("direct-push-revokes", s["state"] == "pending-approval"
-          and "direct push to main" in s["revoked"]["why"] and rows()[-1].get("direct_push"),
-          f"{s.get('state')} {err[-300:]}")
-    state(key2={"fingerprint": "f", "unprotected": True, "commit": TRUSTED})
-    reset()
-    tick(TEST_COST="0.1", TEST_PUSH_MAIN="1", FAKE_PULLS_FAIL="1")
-    s = json.loads(STATE.read_text())["repos"]["ID-app"]
+          and "direct push to main" in s["revoked"]["why"] and r.get("direct_push")
+          and (fetches, calls, waits) == (1, 1, []), f"{s} {fetches} {calls} {waits} {err[-300:]}")
+    code, err, s, r, waits, fetches, calls = pushes(TEST_PUSH_MAIN="2", FAKE_PULLS_OK="1")
+    check("direct-push-then-error-revokes-at-once", s["state"] == "pending-approval"
+          and "direct push to main" in s["revoked"]["why"] and len(r["direct_push"]) == 1
+          and (calls, waits) == (2, []), f"{s} {calls} {waits} {r} {err[-300:]}")
+    code, err, s, r, waits, fetches, calls = pushes(
+        TEST_PUSH_MAIN="1", FAKE_PULLS_FAIL="1", FAKE_PULLS='[{"number": 7}]')
+    check("push-check-transient-query-keeps-trust", s["state"] == "trusted"
+          and (fetches, calls, waits) == (1, 2, [5]) and r.get("push_check_failures") == 1,
+          f"{s} {fetches} {calls} {waits} {r} {err[-300:]}")
+    code, err, s, r, waits, fetches, calls = pushes(
+        TEST_FETCH_FAILS="2", TEST_PUSH_MAIN="1", FAKE_PULLS_FAIL="99")
     check("unverifiable-push-revokes", s["state"] == "pending-approval"
-          and "could not confirm" in s["revoked"]["why"], str(s.get("revoked")))
+          and "could not confirm" in s["revoked"]["why"] and "HTTP 500" in s["revoked"]["why"]
+          and (fetches, calls, waits) == (3, 2, [5, 15, 45]),
+          f"{s} {fetches} {calls} {waits} {err[-300:]}")
+    git_shim.unlink()
 
     # ------------------------------------------------------------ 7. drift
     def git(*a: str) -> None:
