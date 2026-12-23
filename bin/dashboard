@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -43,6 +44,8 @@ PORT = 4180
 REFRESH_SECS = 10
 SETUP_SECS = 60
 USAGE_PAUSE_SECS = 30 * 60   # bin/agent-worker's USAGE_PAUSE
+MAX_FILE = 4 * 1024 * 1024
+CLOCK_SLACK_SECS = 60
 PAGE = Path(__file__).resolve().parent.parent / "dashboard"
 FILES = {"/": ("index.html", "text/html"), "/setup": ("index.html", "text/html"),
          "/app.css": ("app.css", "text/css"), "/app.js": ("app.js", "text/javascript")}
@@ -65,13 +68,27 @@ def local_zone() -> tuple[str, tzinfo]:
     return str(now.tzname()), now.tzinfo or timezone.utc
 
 
-def read_json(path: Path) -> dict:
-    """{} when the file is absent or is just being replaced."""
+def read_json(path: Path) -> dict | None:
+    """{} when the file is absent, None when it cannot be read. An unattended agent can
+    replace these files: never wait for a pipe, and read no endless one."""
     try:
-        data = json.loads(path.read_text())
-    except (OSError, ValueError, RecursionError):
+        with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None
+            data = json.loads(fh.read(MAX_FILE))
+    except FileNotFoundError:
         return {}
-    return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def obj(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def numbers(value: object) -> list[int]:
+    return [n for n in value if type(n) is int and n > 0] if isinstance(value, list) else []
 
 
 def commit(root: Path) -> str | None:
@@ -127,21 +144,34 @@ class Factory:
                 self.config_warned = True
             return "unknown", h.OrgWatchSettings(), False
 
-    def repos(self, settings: h.OrgWatchSettings) -> list[dict]:
-        """The trusted repos that org watch runs, by name."""
-        found = []
-        for rec in (read_json(self.org / "state.json").get("repos") or {}).values():
-            if not isinstance(rec, dict) or rec.get("state") != "trusted" or not isinstance(rec.get("name"), str):
+    def repos(self, settings: h.OrgWatchSettings) -> tuple[list[dict], list[dict]]:
+        """(trusted repos by name, attention for the repos and records that do not run)."""
+        found, held = [], []
+        state = read_json(self.org / "state.json")
+        records = {} if state is None else state.get("repos", {})
+        broken = state is None or not isinstance(records, dict)
+        for rec in ({} if broken else records).values():
+            if not isinstance(rec, dict) or not isinstance(rec.get("name"), str):
+                broken = True
                 continue
-            policy = (rec.get("key1") or {}).get("policy") or {}
+            why = ("suspended" if rec.get("suspended") else "revoked" if rec.get("revoked")
+                   else None if rec.get("state") == "trusted" else str(rec.get("state")))
+            if why:
+                held.append(dict(kind="repo_held", repo=rec["name"], state=why, command="bin/org-watch status"))
+            if rec.get("state") != "trusted":
+                continue
+            policy = obj(obj(rec.get("key1")).get("policy"))
             try:
                 worker = h.worker_of(policy)
                 lanes = h.worker_lanes(settings, policy) if worker["kind"] == "standard" else 1
             except (h.HarnessError, AttributeError):
                 worker, lanes = {"kind": "script", "rounds": ""}, 1
             found.append(dict(name=rec["name"], lanes=lanes, rounds=bool(worker.get("rounds")),
+                              held=bool(why), standard=worker["kind"] == "standard",
                               git=Path(str(rec.get("path") or "/nonexistent")) / ".git"))
-        return sorted(found, key=lambda r: r["name"])
+        if broken:
+            held.insert(0, dict(kind="state_error", command="bin/org-watch status"))
+        return sorted(found, key=lambda r: r["name"]), held
 
     def runs(self, sessions: list, now: float) -> list[dict]:
         """One row for each live worker run that works on something, oldest first."""
@@ -164,21 +194,21 @@ class Factory:
             r["title"] = self.titles.get((r["repo"], r["issue"]))
         return sorted(rows.values(), key=lambda r: (r["started"], r["repo"], r["lane"]))
 
-    def needs_person(self, repos: list[dict]) -> list[dict]:
-        """What the workers parked, from their own local files. GitHub has the labels; a
-        label that a person removed is seen at the repo's next tick."""
-        items = []
-        for repo in repos:
+    def needs_person(self, repos: list[dict]) -> tuple[list[dict], list[str]]:
+        """(items, repos where it is not known). The worker writes both keys from GitHub's
+        labels at each tick. `_parked` is no source: it keeps closed issues."""
+        items, unknown = [], []
+        for repo in (r for r in repos if r["standard"]):
             tries = read_json(repo["git"] / "agent-tries.json")
-            for n in tries.get("_parked") or []:
-                if str(n).isdigit():
-                    last = self.journal.last_issue.get((repo["name"], int(n))) or {}
-                    items.append(dict(repo=repo["name"], issue=int(n), pr=last.get("pr"), reason=last.get("reason")))
-            held = tries.get("_held")
-            for pr in (held.values() if isinstance(held, dict) else ()):
-                if type(pr) is int:
-                    items.append(dict(repo=repo["name"], issue=None, pr=pr, reason="person_must_merge"))
-        return items
+            if tries is None or not isinstance(tries.get("_needs_human"), list):
+                unknown.append(repo["name"])
+            tries = tries or {}
+            for n in numbers(tries.get("_needs_human")):
+                last = self.journal.last_issue.get((repo["name"], n)) or {}
+                items.append(dict(repo=repo["name"], issue=n, pr=last.get("pr"), reason=last.get("reason")))
+            for pr in numbers(list(obj(tries.get("_held")).values())):
+                items.append(dict(repo=repo["name"], issue=None, pr=pr, reason="person_must_merge"))
+        return items, unknown
 
     def build(self, now: datetime) -> dict:
         self.journal.poll()
@@ -189,17 +219,23 @@ class Factory:
         agents = self.runs(sessions, epoch)
         live = Counter({(a.repo, a.lane) for a in sessions if a.lane is not None})
         used = Counter(repo for repo, _ in live)
-        repos = self.repos(settings) if settings.enabled else []
+        repos, held = self.repos(settings) if settings.enabled else ([], [])
         stopped = (self.org / "STOP").exists()
 
         attention, lanes = [], []
-        if items := self.needs_person(repos):
+        items, unknown_people = self.needs_person(repos)
+        if items:
             attention.append(dict(kind="needs_person", items=items))
+        attention += held
+        if unknown_people:
+            attention.append(dict(kind="people_unknown", repos=unknown_people))
         stale, paused, due = [], [], []
         for repo in repos:
             name, state = repo["name"], "ok"
             tick = self.journal.last_tick.get(name)
             tick = tick / 1e6 if tick else None
+            if tick and tick > epoch + CLOCK_SLACK_SECS:
+                tick = None  # written with a wrong clock: it proves nothing
             try:
                 until = (repo["git"] / "agent-usage-pause").stat().st_mtime + USAGE_PAUSE_SECS
             except OSError:
@@ -209,6 +245,8 @@ class Factory:
             elif until > epoch:
                 state = "paused"
                 paused.append(dict(kind="usage_pause", repo=name, until=self.iso(until)))
+            elif repo["held"]:
+                state = "held"
             elif not used[name] and (tick is None or epoch - tick > 3 * settings.worker_interval):
                 state = "stale"
                 stale.append(dict(kind="stale_watch", repo=name, last_tick_at=self.iso(tick) if tick else None,
@@ -239,9 +277,11 @@ class Factory:
             refresh_s=REFRESH_SECS, stale=False, attention=attention,
             now=dict(agents=agents, polling=len(live) - len(agents),
                      others={k: others[k] for k in ("delegated", "interactive", "other")},
-                     run_limit_s=settings.worker_timeout,
-                     run_slots=dict(used=len(live), total=settings.limits.max_concurrent_ticks),
-                     gate_slots=dict(used=gates, total=settings.limits.max_concurrent_gates), lanes=lanes,
+                     # The defaults would look like this machine's settings: null when unknown.
+                     run_limit_s=settings.worker_timeout if readable else None,
+                     run_slots=dict(used=len(live), total=settings.limits.max_concurrent_ticks if readable else None),
+                     gate_slots=dict(used=gates, total=settings.limits.max_concurrent_gates if readable else None),
+                     lanes=lanes,
                      last_run={**last, "at": self.iso(last["at"] / 1e6)} if last else None,
                      next_tick_at=self.iso(min(due)) if due else None),
             **history, setup=self.setup[1])

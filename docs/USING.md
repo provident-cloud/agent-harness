@@ -336,8 +336,8 @@ bin/dashboard --json         # the same data, for a script
 - **Merged** is merged by the worker. **Dollars** are what the CLI reports; on a subscription
   the bill can differ. `?` marks a day with a run of unknown cost.
 - **Not recorded** means that the run journal does not have the number. It is not 0.
-- **Needs a person** comes from the workers' own local files. When you remove a label on
-  GitHub, the list follows at the repo's next tick.
+- **Needs a person** is the open issues with the `needs-human` label, as the worker saw them at
+  the repo's last tick.
 - `http://127.0.0.1:4180/metrics` gives the numbers as Prometheus text, for a collector on
   this machine. The labels hold repo names, so think before you send them anywhere.
 

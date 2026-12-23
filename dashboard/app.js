@@ -268,6 +268,18 @@ const ATTENTION = {
     return ["t-yel", isNum(a.runs) ? `${plural(a.runs, "run")} without a cost` : "Runs without a cost",
       "The CLI reported no dollars for them, so the real spend can be higher."];
   },
+  repo_held(a) {
+    const why = { suspended: "Its approval does not hold now.", revoked: "Its trust was taken away.",
+      "pending-approval": "A person must approve it.", failed: "Its clone failed." };
+    return [a.state === "pending-approval" ? "t-ink" : "t-red", `${a.repo ?? "?"}: ${String(a.state ?? "held").replace("-", " ")}`,
+      [own(why, a.state) ?? "It needs a person.", " No run starts there.", a.command && [h("br"), h("code", null, a.command)]]];
+  },
+  people_unknown(a) {
+    return ["t-ink", "Open questions not known", `The workers have not yet recorded what needs a person in ${list(a.repos).join(", ") || "some repos"}.`];
+  },
+  state_error(a) {
+    return ["t-red", "The repo list cannot be read", ["Some watched repos are missing here.", a.command && [h("br"), h("code", null, a.command)]]];
+  },
   config_error(a) {
     return ["t-red", "The settings cannot be read",
       ["Repos, limits and lanes are not known. This command shows the error.", a.command && [h("br"), h("code", null, a.command)]]];
@@ -284,6 +296,9 @@ function attention(c) {
   if (!Array.isArray(c.snap.attention)) return h("p", { class: "calm" }, "What needs attention is not recorded.");
   // Old data cannot say that a watch is late or a pause goes on, so those two go when it is stale.
   const items = list(c.snap.attention).filter((a) => !(c.stale && ["stale_watch", "usage_pause"].includes(a.kind)));
+  if (!items.length && !list(c.snap.now?.lanes).length) {
+    return h("p", { class: "calm" }, "No repo is watched on this machine. The setup page shows how to start.");
+  }
   if (!items.length) {
     return c.stale ? null : h("p", { class: "calm" }, mark("done"), "Nothing needs a person. All watches tick on time.");
   }
@@ -604,9 +619,12 @@ function spendSection(c) {
         eachChart),
       h("div", null, h("h3", null, "Tokens, 7 days"), tokenPanel(spend.tokens_7d))),
     c.repos > 1 && repos.length > 0 && h("div", { class: "mt2" }, h("h3", null, "Cost per repo, 7 days"),
-      h("div", { class: "by num" }, repos.map((r) => h("span", null, h("span", null, r.repo ?? "?"), h("span", null, dollars(r.cost_usd)))))),
+      h("div", { class: "by num" }, repos.map((r) => h("span", null, h("span", null, r.repo ?? "?"), h("span", null, repoCost(r)))))),
     h("p", { class: "mut sm mt2" }, "Dollars are what the CLI reports. The bill can differ."));
 }
+
+/* A repo with a run of unknown cost spent more than the known dollars, also when those are 0. */
+const repoCost = (r) => (!(r.unknown_cost_runs > 0) ? dollars(r.cost_usd) : r.cost_usd > 0 ? `${dollars(r.cost_usd)} + ?` : "?");
 
 function tokenPanel(t) {
   const classes = [["cache_read", "Cache read", "c1"], ["cache_write", "Cache write", "c2"], ["input", "Input", "c25"], ["output", "Output", "c3"]];

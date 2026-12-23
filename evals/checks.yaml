@@ -246,3 +246,10 @@ checks:
       The dashboard answers a page of another site, accepts a write, changes a
       local file, shows old data as live, or counts an idle poll as an agent.
     timeout: 120
+
+  - id: dashboard-page
+    run: command -v node >/dev/null || exit 77; node "$HARNESS_ROOT/evals/checks/dashboard_page.mjs"
+    trap: >
+      The dashboard page shows an unknown number as 0, old data as live, a
+      problem as calm, or nothing at all.
+    timeout: 60

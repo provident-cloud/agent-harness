@@ -394,11 +394,13 @@
   "repos": [
    {
     "repo": "orders-api",
-    "cost_usd": 8.5
+    "cost_usd": 8.5,
+    "unknown_cost_runs": 0
    },
    {
     "repo": "web-store",
-    "cost_usd": 3.5
+    "cost_usd": 3.5,
+    "unknown_cost_runs": 1
    }
   ],
   "tokens_7d": {

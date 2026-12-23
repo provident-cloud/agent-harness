@@ -85,7 +85,7 @@ def ps_table() -> dict[int, tuple[int, float, str]]:
     """pid -> (ppid, start epoch, command) for every process."""
     out = subprocess.run(
         ["ps", "-axo", "pid=,ppid=,lstart=,command="],
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, check=False, timeout=20,
     ).stdout
     table: dict[int, tuple[int, float, str]] = {}
     for line in out.splitlines():
@@ -109,10 +109,13 @@ def _proc_cwds(pids: list[int]) -> dict[int, str]:
             pass
     rest = [p for p in pids if p not in cwds]
     if rest and shutil.which("lsof"):
-        out = subprocess.run(
-            ["lsof", "-a", "-d", "cwd", "-Fpn", "-p", ",".join(map(str, rest))],
-            capture_output=True, text=True, check=False,
-        ).stdout
+        try:
+            out = subprocess.run(
+                ["lsof", "-a", "-d", "cwd", "-Fpn", "-p", ",".join(map(str, rest))],
+                capture_output=True, text=True, check=False, timeout=20,
+            ).stdout
+        except subprocess.TimeoutExpired:  # a dead network mount; the next snapshot tries again
+            return cwds
         pid = 0
         for line in out.splitlines():
             if line.startswith("p"):
@@ -491,8 +494,10 @@ class Collector:
             if rec["phase"] not in PHASES:
                 return
             since = float(rec["since"])
+            if not 0 <= since < 1e11:  # also NaN: a time that no caller can show
+                return
             issue, pr = (int(rec[k]) if rec.get(k) is not None else None for k in ("issue", "pr"))
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
             return
         a.phase, a.phase_since, a.issue, a.pr = rec["phase"], since, issue, pr
         ended = rec.get("phases")

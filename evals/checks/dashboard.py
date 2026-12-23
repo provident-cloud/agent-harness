@@ -72,8 +72,9 @@ def make_root(tmp: Path) -> Path:
                          "key1": {"ok": True, "policy": {"worker": worker}}}
     repos["9"] = {"name": "not-approved", "state": "pending-approval", "path": str(tmp)}
     (org / "state.json").write_text(json.dumps({"version": 1, "repos": repos}))
-    (tmp / "orders-api/.git/agent-tries.json").write_text(json.dumps({"_parked": ["22", "x"], "22": 3}))
-    (tmp / "web-store/.git/agent-tries.json").write_text(json.dumps({"_held": {"north": 77}}))
+    (tmp / "orders-api/.git/agent-tries.json").write_text(json.dumps(
+        {"_parked": ["22", "99"], "_needs_human": [22, "x", True, -1], "22": 3}))
+    (tmp / "web-store/.git/agent-tries.json").write_text(json.dumps({"_needs_human": [], "_held": {"north": 77}}))
     return root
 
 
@@ -136,11 +137,14 @@ def numbers(d, factory, root: Path, tmp: Path) -> None:
     expect((now["last_run"] or {}).get("pr") == 40, "the last run", now["last_run"])
 
     kinds = [a["kind"] for a in snap["attention"]]
-    expect(kinds == ["needs_person", "stale_watch", "unknown_cost", "budget_off"], "attention, in order", kinds)
+    expect(kinds == ["needs_person", "repo_held", "people_unknown", "stale_watch", "unknown_cost", "budget_off"],
+           "attention, in order", kinds)
+    expect(snap["attention"][1]["state"] == "pending-approval" and snap["attention"][2]["repos"] == ["docs-site"],
+           "a repo that waits for approval, and one with no record of who waits", snap["attention"][1:3])
     items = snap["attention"][0]["items"]
     expect(items == [dict(repo="orders-api", issue=22, pr=None, reason="gate_failed"),
                      dict(repo="web-store", issue=None, pr=77, reason="person_must_merge")],
-           "what needs a person, with the reason", items)
+           "what needs a person, with the reason, and no closed issue", items)
 
     # The page and the server agree on the shape.
     sample = json.loads((FIXTURES / "snapshot.json").read_text())
@@ -175,12 +179,12 @@ def numbers(d, factory, root: Path, tmp: Path) -> None:
     for bad in ("org_watch: [", "org_watch: {enabled: 7}\n"):
         config.write_text(bad)
         snap = factory.build(NOW)
+        expect(snap["now"]["run_slots"]["total"] is None and snap["now"]["run_limit_s"] is None,
+               "default limits are not shown as this machine's")
         expect(snap["attention"][0]["kind"] == "config_error" and snap["spend"]["total_usd_7d"] == 12.0,
                f"a broken config is loud, and the history stays ({bad.strip()})", snap["attention"][:1])
     config.write_text(CONFIG.format(ws=tmp, budget="false"))
-    for name, text in (("state.json", '{"repos": {"0": 7, "1": {"state": "trusted", "name": []}}}'), ("state.json", "[")):
-        (root / "var/org-watch" / name).write_text(text)
-        expect(factory.build(NOW)["now"]["lanes"] == [], f"a broken {name} breaks nothing ({text[:12]})")
+    broken_state(d, factory, root, tmp)
 
     empty = tmp / "empty"
     empty.mkdir()
@@ -190,6 +194,68 @@ def numbers(d, factory, root: Path, tmp: Path) -> None:
     expect(snap["now"]["agents"] == [] and snap["last_row_at"] is None and not any(empty.iterdir()),
            "a new clone with no config works, and nothing is created")
     os.environ["HARNESS_ROOT"] = str(root)
+
+
+def broken_state(d, factory, root: Path, tmp: Path) -> None:
+    """Local files that an unattended agent can also write."""
+    path = root / "var/org-watch/state.json"
+    good = path.read_text()
+
+    def kinds() -> list:
+        return [a["kind"] for a in factory.build(NOW)["attention"]]
+    for text in ("[", "[]", '{"repos": [1]}', '{"repos": {"0": 7}}', '{"repos": {"0": {"name": [], "state": "trusted"}}}'):
+        path.write_text(text)
+        expect("state_error" in kinds(), f"a broken state.json is loud ({text})", kinds())
+    path.unlink()
+    expect("state_error" not in kinds(), "no state.json yet is no error", kinds())
+    for change, want in (({"suspended": {"why": "x"}}, "suspended"),
+                         ({"state": "pending-approval", "revoked": {"why": "x"}}, "revoked"),
+                         ({"state": "blocked"}, "blocked")):
+        state = json.loads(good)
+        state["repos"]["0"].update(change)
+        path.write_text(json.dumps(state))
+        snap = factory.build(NOW)
+        held = [a["state"] for a in snap["attention"] if a["kind"] == "repo_held" and a["repo"] == "orders-api"]
+        lane = [x["state"] for x in snap["now"]["lanes"] if x["repo"] == "orders-api"]
+        expect(held == [want] and lane in ([], ["held"]), f"a {want} repo does not look fine", (held, lane))
+    path.write_text(good)
+
+    tries = tmp / "orders-api/.git/agent-tries.json"
+    keep = tries.read_text()
+    for text in ("[", '{"_needs_human": 7}', '{"_needs_human": {"a": 1}}', "[" * 100000):
+        tries.write_text(text)
+        expect("people_unknown" in kinds(), f"bad tries are not known, not empty ({text[:24]})")
+    tries.write_text('{"_needs_human": [], "_held": [5]}')
+    expect(kinds().count("needs_person") == 1, "an odd _held breaks nothing", kinds())
+    tries.unlink()
+    os.mkfifo(tries)
+    done = threading.Thread(target=kinds, daemon=True)
+    done.start()
+    done.join(10)
+    expect(not done.is_alive(), "a pipe in place of a file blocks nothing")
+    tries.unlink()
+    tries.write_text(keep)
+
+    # A tick limit of three intervals, and a row from a wrong clock.
+    runs = root / "var/org-watch/runs.jsonl"
+    rows = runs.read_bytes()
+
+    def lane(ago: float, future: bool = False) -> tuple:
+        out = [json.dumps({"repo": r, "outcome": "ran", "exit": 0, "cost_usd": 0,
+                           "ts": datetime.fromtimestamp(NOW.timestamp() - a, timezone.utc).isoformat()})
+               for r, a in ([("docs-site", -40 * 86400)] if future else []) + [("docs-site", ago), ("web-store", 100)]]
+        new = runs.with_suffix(".new")
+        new.write_text("\n".join(out) + "\n")
+        new.replace(runs)
+        snap = factory.build(NOW)
+        return next(x["state"] for x in snap["now"]["lanes"] if x["repo"] == "docs-site"), snap["now"]["next_tick_at"]
+    expect(lane(890)[0] == "ok" and lane(910)[0] == "stale", "stale after three intervals")
+    expect(lane(200)[1] == "2031-01-15T14:04:11-05:00", "the next tick is the first of all repos", lane(200))
+    expect(lane(910, future=True)[0] == "stale", "a row from a wrong clock does not hide a dead watch")
+    expect(lane(-86400)[0] == "stale", "a last row in the future proves nothing")
+    new = runs.with_suffix(".new")
+    new.write_bytes(rows)
+    new.replace(runs)
 
 
 def staleness(d, root: Path) -> None:
@@ -269,6 +335,7 @@ def door(d, factory) -> None:
             s.sendall(b"GET / HT")
             start = time.monotonic()
             expect(ask()[0] == 200 and time.monotonic() - start < 5, "a silent client blocks nobody")
+        expect(0 < d.Handler.timeout <= 60, "a silent client is dropped in the end")
         factory.last, factory.built = None, time.monotonic() + 1e6
         expect(ask(path="/api/snapshot")[0] == 503, "no data is a 503, so the page shows it")
     finally:

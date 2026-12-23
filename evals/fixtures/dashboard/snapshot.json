@@ -597,19 +597,23 @@
   "repos": [
    {
     "repo": "docs-site",
-    "cost_usd": 13.5
+    "cost_usd": 13.5,
+    "unknown_cost_runs": 0
    },
    {
     "repo": "infra-tools",
-    "cost_usd": 9.0
+    "cost_usd": 9.0,
+    "unknown_cost_runs": 0
    },
    {
     "repo": "orders-api",
-    "cost_usd": 74.0
+    "cost_usd": 74.0,
+    "unknown_cost_runs": 2
    },
    {
     "repo": "web-store",
-    "cost_usd": 61.0
+    "cost_usd": 61.0,
+    "unknown_cost_runs": 0
    }
   ],
   "tokens_7d": {
