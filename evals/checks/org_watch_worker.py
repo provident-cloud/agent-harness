@@ -2556,6 +2556,65 @@ try:
         check("round-released", len(rows("gate")) == 4 and len(merges()) == 1
               and len(calls("pr", "create")) == 1, p.stdout + p.stderr)
 
+    def held(name: str, issues: list, **kw: object) -> str:
+        """round/one is red and its PR waits for a person. Returns its head."""
+        head = filled(name, issues=issues, prs=[{
+            "number": 9, "state": "OPEN", "headRefName": "round/one", "baseRefName": "next",
+            "headRefOid": "", "mergeable": "MERGEABLE", "isDraft": False, "isCrossRepository": False,
+            "labels": [{"name": "agent:needs-human"}]}], **kw)
+        TRIES.write_text(json.dumps({"_landing": "one", "_rounds": {"one": {"tries": 0}}}))
+        return head
+
+    with case("round-held-others-go-on"):
+        head = held("round-held-others-go-on", [of(1), of(2, "two")])
+        p = rounds()
+        check("round-held-others-go-on", p.returncode == 0 and agent_branches() == ["agent/issue-2"]
+              and has_round("two") and git(BARE, "rev-parse", "round/one") == head
+              and not rows("gate") and "_landing" not in tries() and tries()["_held"] == {"one": 9},
+              p.stdout + p.stderr)
+        data = json.loads((OUT / "fixture.json").read_text())
+        data["issues"] = [of(1)]
+        (OUT / "fixture.json").write_text(json.dumps(data))
+        (OUT / "merged.json").unlink()
+        p = rounds()  # A new process: round two lands, round one stays as it is.
+        check("round-held-other-lands", len(rows("gate")) == 1 and len(merges()) == 2
+              and git(BARE, "rev-parse", "round/one") == head and not has_round("two"), p.stdout + p.stderr)
+
+    with case("round-held-keeps-other-landing"):  # only the stopped round loses its claim
+        held("round-held-keeps-other-landing", [])
+        change("round/two", "origin/next", "two.txt")
+        TRIES.write_text(json.dumps({"_landing": "two"}))
+        p = rounds()
+        check("round-held-keeps-other-landing", len(rows("gate")) == 1 and len(merges()) == 1
+              and not has_round("two") and has_round("one"), p.stdout + p.stderr)
+
+    with case("round-held-dependency"):  # #7 is closed, but its work is only in round one
+        held("round-held-dependency", [of(2, "two", "Depends on #7"), of(3, "two")],
+             states={"7": {"state": "CLOSED", "stateReason": "COMPLETED"}})
+        p = rounds()
+        check("round-held-dependency", agent_branches() == ["agent/issue-3"]
+              and any("#7 is only in round/one" in t for t in posts()), p.stdout + p.stderr)
+
+    with case("round-held-alone"):
+        held("round-held-alone", [of(1)])
+        p = rounds()
+        check("round-held-alone", p.returncode == 0 and not rows("claude") and not rows("gate")
+              and "waits for a person" in p.stdout, p.stdout + p.stderr)
+
+    with case("round-merged-by-a-person"):  # its record must not make the next round of that name due
+        filled("round-merged-by-a-person", issues=[of(1), of(2)])
+        git(BARE, "update-ref", "refs/heads/next", "round/one")
+        TRIES.write_text(json.dumps({"_landing": "one", "_rounds": {"one": {"tries": 0}}}))
+        p = rounds()
+        check("round-merged-by-a-person", agent_branches() == ["agent/issue-1"] and not rows("gate")
+              and not tries()["_rounds"] and "_landing" not in tries(), p.stdout + p.stderr)
+
+    with case("round-notify"):
+        filled("round-notify")
+        p = rounds(limits={"size": 1}, TEST_GATE_FAIL="1", HARNESS_NOTIFY='["acme-lead"]')
+        check("round-notify", posts()[-1].startswith("@acme-lead ") and "Other rounds go on" in posts()[-1],
+              p.stdout + p.stderr)
+
     with case("round-merge-refused"):
         filled("round-merge-refused")
         for _ in range(3):

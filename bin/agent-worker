@@ -568,6 +568,7 @@ ROUND_LINE = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*\s*build\s+round\b\s*[*_:]*\s*(.
 ROUND_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 ROUND = "round/"  # The branch of round NAME is round/NAME.
 rounds_on = False  # worker.rounds is "required"; set once in main().
+notify: list[str] = []  # GitHub logins to mention when a round stops; set once in main().
 NO_DEPS = {"", "#", "none", "-"}
 CLOSE_CAP = 10  # Most issues closed in one tick.
 QUEUED_CAP = 10  # Most "queued" comments in one tick.
@@ -630,7 +631,8 @@ def merged_prs(head: str, base: str | None, cache: dict) -> list | None:
 
 
 def dep_state(d: int, base: str, merged: dict, states: dict) -> str:
-    """'done', 'open' or 'closed' (closed, but not as completed). Errors count as open."""
+    """'done', 'open' or 'closed' (closed, but not as completed). Errors count as open.
+    Rounds.dep_states puts 'in round/NAME' in states."""
     if d not in states:
         if merged_prs(f"agent/issue-{d}", base, merged):
             states[d] = "done"
@@ -669,6 +671,8 @@ def wait_reason(unmet: list | None, base: str) -> tuple[list[str], list[str]]:
         if closed:
             parts.append(f"{', '.join(closed)} {'was' if len(closed) == 1 else 'were'} "
                          "closed, but not as completed")
+        parts += [f"#{d} is only {state}, which is not merged yet" for d, state in unmet
+                  if state not in ("open", "closed")]
     return key, parts
 
 
@@ -1917,8 +1921,15 @@ class Rounds:
         self.common, self.resolve = common, resolve
         self.names = {str(i["number"]): parse_round(i.get("body")) for i in order}
         self.states: dict[str, dict] = {}  # dep_state's cache, per round
+        # Round -> its PR that waits for a person. GitHub's label is the only record of this.
+        self.held = {pr["headRefName"].removeprefix(ROUND): pr["number"] for pr in prs
+                     if pr["headRefName"].startswith(ROUND) and pr["baseRefName"] == land
+                     and not pr["isCrossRepository"]
+                     and NEEDS_HUMAN in {label["name"] for label in pr.get("labels", [])}}
         self.fetch()
         self.commits = self.unlanded()
+        # A PR can wait for a person and have no change left to land.
+        self.held = {name: pr for name, pr in self.held.items() if name in self.commits}
         self.active = self.choose()
 
     def fetch(self) -> None:
@@ -1953,6 +1964,16 @@ class Rounds:
                 found[name] = changes
         return found
 
+    def dep_states(self, name: str) -> dict:
+        """dep_state's cache for round `name`. An issue closes when its PR goes into a round, so
+        work that is only in another round is set here: `name` does not have that code yet."""
+        if name not in self.states:
+            self.states[name] = {
+                int(d): f"in {ROUND}{other}" for other, changes in self.commits.items()
+                if other != name for _, subject in changes
+                for d in re.findall(r"\bagent/issue-(\d+)", subject)}
+        return self.states[name]
+
     def live(self, but: str = "") -> list[str]:
         """The issues (not `but`) that a run works on now. From the claim files: another
         lane can have an issue that this tick's list does not."""
@@ -1971,13 +1992,14 @@ class Rounds:
     def startable(self, issue: dict) -> bool:
         n, branch = str(issue["number"]), f"agent/issue-{issue['number']}"
         name = self.names[n]
-        if (not name or NEEDS_HUMAN in {label["name"] for label in issue.get("labels", [])}
+        if (not name or name in self.held
+                or NEEDS_HUMAN in {label["name"] for label in issue.get("labels", [])}
                 or branch in self.pushed or branch in {pr["headRefName"] for pr in self.prs}
                 or (self.tries.get(n, 0) >= self.maximum and n not in self.tries.get("_parked", []))
                 or merged_prs(branch, None, self.merged) != []):
             return False
         deps = parse_depends(issue.get("body"))
-        states = self.states.setdefault(name, {})
+        states = self.dep_states(name)
         return deps is not None and all(
             dep_state(d, ROUND + name, self.merged, states) == "done" for d in deps)
 
@@ -1987,7 +2009,8 @@ class Rounds:
         n = str(issue["number"])
         base = ROUND + (self.names[n] or "")
         pr = next((pr for pr in self.prs if pr["headRefName"] == f"agent/issue-{n}"), None)
-        if NEEDS_HUMAN in {label["name"] for label in issue.get("labels", [])}:
+        if (self.names[n] in self.held
+                or NEEDS_HUMAN in {label["name"] for label in issue.get("labels", [])}):
             return False
         if pr is None:
             branch = f"agent/issue-{n}"
@@ -2005,15 +2028,28 @@ class Rounds:
 
     def choose(self) -> str | None:
         """A round with changes stays active until it lands. Then a round that a run works
-        on, then the round of the oldest issue that can go on."""
+        on, then the round of the oldest issue that can go on. A round that waits for a
+        person is never active: it must not stop the other rounds."""
+        for name, pr in self.held.items():
+            print(f"round {name}: PR #{pr} waits for a person; other rounds go on")
+        if self.tries.get("_held", {}) != self.held:  # For `bin/org-watch status`.
+            self.tries.update(lambda t: t.__setitem__("_held", self.held))
+        if any(name not in self.commits for name in self.tries.get("_rounds", {})):
+            # It landed, perhaps by a person's hand. The name can start again.
+            self.tries.update(lambda t: t.__setitem__("_rounds", {
+                name: r for name, r in t.get("_rounds", {}).items() if name in self.commits}))
         landing = self.tries.get("_landing")
+        if landing in self.held:
+            self.tries.update(lambda t: t.get("_landing") == landing and t.pop("_landing"))
+            landing = None
         if landing and landing not in self.commits:  # It landed.
             self.tries.update(lambda t: t.pop("_landing", None))
         elif landing:
             return landing
-        if self.commits:
-            return min(self.commits, key=lambda name: self.commits[name][0][0])
-        live = [self.names[n] for n in self.live() if self.names.get(n)]
+        free = [name for name in self.commits if name not in self.held]
+        if free:
+            return min(free, key=lambda name: self.commits[name][0][0])
+        live = [name for n in self.live() if (name := self.names.get(n)) and name not in self.held]
         if live:
             return live[0]
         return next((self.names[str(i["number"])] for i in self.order
@@ -2038,7 +2074,8 @@ class Rounds:
         changes = self.commits.get(self.active or "")
         if not changes:
             return ""
-        if self.tries.get("_landing") == self.active:
+        # A round that was red, or that a person released, takes no more work before its gate.
+        if self.tries.get("_landing") == self.active or self.active in self.tries.get("_rounds", {}):
             return "its gate already started"
         size, lines, hours = (limits.get("size", 8), limits.get("lines", 5000), limits.get("hours", 4))
         if size and len(changes) >= size:
@@ -2121,8 +2158,10 @@ class RoundStatus(MergeStatus):
         if not label_for_person(self.n):
             return  # The next tick tries again.
         self._set(0)
-        comment(self.n, f"**Agent worker** — this round was not merged: {outcome}. No new issue "
-                f"starts until it is. Fix the branch `{ROUND}{self.name}` or merge this PR yourself. "
+        mention = " ".join(f"@{login}" for login in notify)
+        comment(self.n, (f"{mention} " if mention else "")
+                + f"**Agent worker** — this round was not merged: {outcome}. Its issues, and issues "
+                "that depend on them, wait. Other rounds go on. Fix the branch `{ROUND}{self.name}` or merge this PR yourself. "
                 f"Or remove `{NEEDS_HUMAN}` from this PR to let the worker try again."
                 + (f"\n\n{self.problem}" if self.problem else ""))
 
@@ -2182,7 +2221,7 @@ def finish_round(job: Job, rounds: Rounds, due: str, gate: str, check: str,
         return 0
     number, held = round_pr(rounds, due)
     if held:
-        print(f"round {name}: PR #{number} waits for a person; no issue starts")
+        print(f"round {name}: PR #{number} waits for a person")
         return 0
     job.kind = "gate"
     status = job.status = RoundStatus(name, tries, number)
@@ -2254,7 +2293,8 @@ def finish_round(job: Job, rounds: Rounds, due: str, gate: str, check: str,
     status.succeeded = True
     job.outcome = f"merged into {land}"
     def landed(t: dict) -> None:
-        t.pop("_landing", None)
+        if t.get("_landing") == name:
+            t.pop("_landing")
         t.get("_rounds", {}).pop(name, None)
     tries.update(landed)
     # GitHub closes the PRs into a deleted branch. One that waits for a person needs it.
@@ -2277,7 +2317,7 @@ def policy_script(policy: dict, key: str) -> str:
 
 
 def main() -> int:
-    global finalizing, run_status_file, rounds_on
+    global finalizing, run_status_file, rounds_on, notify
     signal.signal(signal.SIGTERM, _on_term)
     # Out of the environment, so no child process inherits it.
     if path := os.environ.pop("HARNESS_RUN_STATUS_FILE", ""):
@@ -2300,6 +2340,7 @@ def main() -> int:
             auto = None
         rounds_on = policy.get("worker", {}).get("rounds") == "required"
         limits = json.loads(os.environ.get("HARNESS_ROUND_LIMITS") or "{}")
+        notify = json.loads(os.environ.get("HARNESS_NOTIFY") or "[]")
         full_gate, land = gate, base
         if rounds_on:
             if base.startswith(ROUND):
@@ -2346,7 +2387,8 @@ def main() -> int:
         dep_states: dict[int, str] = {}
         resolve = os.environ.get("HARNESS_WORKER_RESOLVE_CONFLICTS") == "1"
         prs = gh("pr", "list", "--state", "open", "--limit", "1000",
-                 "--json", PR_FIELDS if resolve or auto else "headRefName")
+                 "--json", (PR_FIELDS + ",labels" if rounds_on else PR_FIELDS)
+                 if resolve or auto else "headRefName")
         busy = {pr["headRefName"] for pr in prs}
         if house and any(f"agent/issue-{n}" not in busy for n in tries.get("_conflicts", {})):
             tries.update(lambda t: t.__setitem__("_conflicts", {
@@ -2368,6 +2410,7 @@ def main() -> int:
                 return 0
             base = ROUND + rounds.active
             order = rounds.issues(rounds.active)
+            dep_states = rounds.dep_states(rounds.active)
         # Work that is already paid for goes first; other issues may wait for it.
         merge = find_merge(prs, order, base, tries, common) if auto else None
         conflict = (find_conflict(prs, order, base, tries, maximum, common)

@@ -442,6 +442,7 @@ If the line is missing or the name is bad, the worker comments once and the
 issue waits.
 
 1. One round is active in each repo: the round of the oldest issue that can start.
+   A round whose PR has `agent:needs-human` is not active, and the next one goes on.
    A round with merged PRs stays active until it is in the base branch. If the
    branch does not exist, the worker makes it from the base branch.
 2. Agents start from the round branch, and their PRs target it.
@@ -484,7 +485,12 @@ restart does not lose them. The worker looks at them on each tick.
 **Red round.** If the gate fails, one fix agent gets the log and the history of
 the round. Then the gate runs again. After 3 red gates, the worker adds
 `agent:needs-human` to the round PR and comments there. The base branch does not
-get the round, and no new issue starts in the repo. Remove the label to let the
+get the round. The round stays as it is, and the other rounds go on from the base
+branch. The issues of the stopped round wait. An issue in another round that
+depends on work in it waits too, also when that issue is closed.
+`bin/org-watch status` shows the round. To make GitHub tell a person, set
+`org_watch.worker.notify: [login]`: the comment then mentions each login.
+Remove the label to let the
 worker try again, or merge the PR yourself. The same stop occurs when the base
 branch does not merge cleanly into the round, and when three pushes or merges of
 the round are refused.
