@@ -242,6 +242,7 @@ try:
           and rid == r.get("run_id") and len(rid) == 32 and UUID(rid).version == 4, str(rows()))
     check("env-scrubbed", env and "ghp_secret" not in env and "sk-x" not in env
           and "MY_SECRET" not in env, env[:300])
+    check("env-script-has-cost-file", "\nHARNESS_COST_FILE=/" in env)
     check("env-script-no-run-status", "HARNESS_RUN_STATUS_FILE" not in env)
     check("script-no-round-limits", ran() and "HARNESS_ROUND_LIMITS=" not in env)
     check("env-has-policy", "HARNESS_UNATTENDED=1" in env and '"label": "agent-ready"' in env)
@@ -300,6 +301,21 @@ try:
     code, err = tick(TEST_COST="0.1")
     check("no-cost-spends-the-day", not ran() and "reported no cost" in rows()[-1]["reason"],
           str(rows()[-1]))
+    # Not a finite number >= 0: unknown, never a cost that slips past the caps.
+    bad_costs = {"nan": "NaN", "infinity": "Infinity", "negative": "-1", "true": "true",
+                 "false": "false", "string": '"0.5"', "huge-int": "1" + "0" * 400}
+    for label, value in bad_costs.items():
+        reset()
+        code, err = tick(TEST_COST=value)
+        r = rows()[-1]
+        check(f"bad-cost-{label}-is-unknown", ran() and code == 0 and r["outcome"] == "ran"
+              and r["cost_usd"] is None and "wrote no valid cost" in err, f"exit {code} {r} {err[-300:]}")
+        (OUT / "ran").unlink(missing_ok=True)
+        tick(TEST_COST="0.1")
+        check(f"bad-cost-{label}-spends-the-day", not ran()
+              and "reported no cost" in rows()[-1].get("reason", ""), str(rows()[-1]))
+    reset()
+    tick()
     config(budget=False)  # same journal: one unknown cost, then dollars and runs over the caps
     for spent in ("50", "50", "50", "50", "0.1"):
         (OUT / "ran").unlink(missing_ok=True)
@@ -321,6 +337,31 @@ try:
     def seed(outcome, repo="app", ts=day, **fields):
         with RUNS.open("a") as fh:
             fh.write(json.dumps(dict(outcome=outcome, repo=repo, ts=ts, **fields)) + "\n")
+
+    # A bad cost already in the journal: unknown spend, for its repo and for the global cap.
+    for label, value in bad_costs.items():
+        for repo, needle in (("app", "reported no cost"), ("other", "global daily budget spent")):
+            reset()
+            seed("ran", repo=repo, cost_usd=json.loads(value), exit=0)
+            tick(TEST_COST="0.1")
+            check(f"stored-cost-{label}-{repo}-blocks", not ran()
+                  and needle in rows()[-1].get("reason", ""), str(rows()[-1:])[:500])
+    # Bad old costs stay out of the estimate for a run in flight: the mean of 4 and 6 is 5.
+    reset()
+    for cost in (float("nan"), -100, True, "1", 4, 6):
+        seed("ran", ts=old, cost_usd=cost)
+    seed("started", run_id="pending")
+    tick(TEST_COST="0.1")
+    check("stored-bad-cost-not-in-estimate", not ran()
+          and "daily budget spent ($5.00/$5.00)" in rows()[-1].get("reason", ""), str(rows()[-1:]))
+    # Good rows still work: an old unknown, idle runs (0 and 0.0), an int and a float.
+    reset()
+    seed("ran", ts=old, cost_usd=None)
+    for cost in (0, 0.0, 0, 0.0, 1, 0.5):
+        seed("ran", cost_usd=cost, exit=0)
+    tick(TEST_COST="0.1")
+    check("stored-good-costs-still-run", ran() and rows()[-1]["outcome"] == "ran", str(rows()[-1:]))
+    reset()
 
     # Hold a real tick in its poll while the next tick takes the other slot.
     config(slots=2)

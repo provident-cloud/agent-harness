@@ -60,7 +60,8 @@ The run itself:
   * HARNESS_UNATTENDED=1, HARNESS_POLICY (the repo's policy as JSON),
     HARNESS_BASE_BRANCH (the configured base or trusted branch), and
     HARNESS_COST_FILE: the script MUST write {"cost_usd": N} there every run,
-    0 included. No file means the cost is unknown, and unknown is spent;
+    0 included. No file, or a value that is not a finite number >= 0, means the
+    cost is unknown, and unknown is spent;
   * HARNESS_WORKER_DEADLINE: Unix epoch seconds when the group gets TERM.
     KILL follows if the group does not stop;
   * HARNESS_ROUND_LIMITS: JSON with size, lines, hours and active for a standard
@@ -97,6 +98,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import re
 import shutil
@@ -438,6 +440,18 @@ def run_status_path(run_id: str) -> Path | None:
     return d / f"{run_id}.json"
 
 
+def known_cost(value: Any) -> float | None:
+    """The cost as a float, or None (unknown) if it is not a finite number >= 0.
+    `NaN >= cap` is false, so one NaN in a sum would switch the dollar caps off."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        cost = float(value)
+    except OverflowError:  # an integer too large for a float
+        return None
+    return cost if math.isfinite(cost) and cost >= 0 else None
+
+
 def idle(row: dict[str, Any]) -> bool:
     """A run that found nothing to do: clean exit, zero cost, not killed, no direct push.
     Any doubt (a missing field, a non-zero exit) counts the run as work."""
@@ -461,6 +475,8 @@ def budget_rows(day: str) -> tuple[list[dict], dict[str, deque]]:
             row = json.loads(line)
             if not isinstance(row, dict):
                 raise ValueError("expected a journal object")
+            # A bad stored cost is unknown spend. Do this first: idle() and `recent` use it.
+            row["cost_usd"] = known_cost(row.get("cost_usd"))
             outcome = row.get("outcome")
             if outcome == "ran" and not idle(row):
                 recent[row["repo"]].append(row.get("cost_usd"))
@@ -723,10 +739,12 @@ def run_cost(path: Path, name: str) -> float | None:
         # A worker can replace the file with a pipe. Never wait for a writer.
         with open(path, opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as fh:
             if stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                return float(json.load(fh)["cost_usd"])
+                cost = known_cost(json.load(fh)["cost_usd"])
+                if cost is not None:
+                    return cost
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    h.warn(f"watch-tick {name}: the poll script wrote no cost to HARNESS_COST_FILE; "
+    h.warn(f"watch-tick {name}: the poll script wrote no valid cost to HARNESS_COST_FILE; "
            "unknown spend counts as the day's budget, unless limits.daily_budget is false")
     return None
 

@@ -121,7 +121,8 @@ writes a line to `var/org-watch/runs.jsonl`.
 1. No STOP file (`bin/org-watch off`), and org watch is on.
 2. The repo is trusted, not suspended, and key 1 still holds.
 3. The daily caps are not spent: runs per repo, dollars per repo, dollars for
-   all repos together. A run that reports no cost spends the day. An idle run
+   all repos together. A run that reports no cost spends the day. So does a cost
+   that is not a finite number of 0 or more. An idle run
    (exit 0, cost 0) does not count against the runs cap. If the standard worker
    fails before its agent starts (for example, `gh` cannot connect), it reports
    cost 0. That run still counts against the runs cap. From the agent's launch
