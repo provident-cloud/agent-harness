@@ -262,7 +262,9 @@ class Checklist:
                     7 * 86400, "Search index", "bin/local index"),
             checked("Proxy LaunchAgent installed", proxy, lambda: present(
                 self.home / "Library/LaunchAgents/local.agent-harness.litellm.plist",
-                "Proxy LaunchAgent installed", proxy)),
+                "Proxy LaunchAgent installed", proxy)) if sys.platform == "darwin" else
+            row("optional", "The proxy does not start by itself", "The start job uses launchd, on macOS only.",
+                "./setup.sh --restart"),
             row("unknown", "Health check", "Run it to test the models.", "bin/local health"),
         ]
 

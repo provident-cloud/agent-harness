@@ -86,7 +86,7 @@ What the numbers mean:
   `all_attempts` cover every job: `agent_error`, `infra_error` and `killed`.
 - `quality.reasons`: most first, then by name. A `merged` or `pr_open` attempt is `opened` here.
 - `spend`: the `cost_usd` of all `ran` rows. A null, negative, non-finite or non-number cost is
-  `unknown_cost_runs`, and is never added as 0. `cost_per_merged` is null with no merged PR.
+  `unknown_cost_runs`, also per repo, and is never shown as 0. `cost_per_merged` is null with no merged PR.
 - `spend.tokens_7d`: the sum over rows with `work`. `unknown_runs` counts attempts and deferred
   rows with null tokens. Null when no row in the 7 days has `work`.
 - `blocked`: `skipped` and `deferred` ticks of the last 24 hours by code, most first, then by name:
@@ -104,11 +104,20 @@ Values that change down as well as up are gauges. A null value has no line.
 `blocked`, `polls`, `recorded_from`, `last_row_at` and `bad_lines`. The rest comes from the live
 collector and the settings. Times are ISO 8601 with an offset.
 
-- `attention`: in order of importance. `kind` is `needs_person`, `stale_watch`, `usage_pause`,
-  `unknown_cost` or `budget_off`.
-- `now.agents`: runs that work on something. Polls are only in `now.polling`. `title` can be null.
-- `stale`: true when the server cannot read new data. The page also decides this itself when its
-  own requests fail.
+- `attention`: in order of importance. `kind` is `config_error`, `stopped`, `needs_person`,
+  `state_error`, `repo_held`, `people_unknown`, `stale_watch`, `usage_pause`, `unknown_cost` or
+  `budget_off`. `unknown_cost` is for the 7 days. Something that is not known gets an item: with no
+  item the page says that all is well.
+- `needs_person` comes from two keys of a repo's `agent-tries.json`, which the worker writes at each
+  tick: `_needs_human` (numbers of the open issues with the label) and `_held` (round -> PR). Without
+  the first key the repo is in `people_unknown`.
+- `run_limit_s` and the slot totals are null when the settings cannot be read.
+- `now.agents`: worker runs that work on something. Polls are only in `now.polling`. `title` can be
+  null. `phases` holds the seconds so far, with the phase that runs now.
+- `now.others`: agent sessions on this machine that no worker started.
+- `stale`: true when the server cannot read new data. Then all the rest, also `generated_at`, is the
+  last good data. The page also decides this itself when its own requests fail.
+- On a day with `recorded` `no`, `worked` and `opened` are null in `hours` and `repos` too.
 
 ## 4. `lib/factory_setup.py`
 

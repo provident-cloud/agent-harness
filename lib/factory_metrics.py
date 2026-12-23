@@ -94,6 +94,11 @@ class Journal:
         self.offset = self.size = self.bad_lines = 0
         self.hours = defaultdict(Hour)
         self.merges = {}
+        # The last line wins, not the latest time: one row from a wrong clock must
+        # not hide all rows after it.
+        self.last_tick = {}    # repo -> time of its newest row
+        self.last_issue = {}   # (repo, issue) -> its newest attempt
+        self.last_run = None   # the newest attempt of all
         self.recorded = self.last = self.old_last = self.floor = None
         self.compacted_at = self.zone = None
 
@@ -149,6 +154,10 @@ class Journal:
         work = obj(row.get("work")) if outcome == "ran" else {}
         repo = row.get("repo")
         repo = repo if isinstance(repo, str) and repo else None
+        if repo:
+            self.last_tick[repo] = ts
+        if repo and work.get("result") in ATTEMPTS:
+            self._attempt(repo, ts, work)
         pr = obj(row.get("merged")).get("pr")
         merged = repo and type(pr) is int and pr > 0 and outcome == "ran"
         if merged:
@@ -171,6 +180,8 @@ class Journal:
         cost = number(row.get("cost_usd"))
         if repo:
             add(ts, ("cost", repo), cost or 0)
+            if cost is None:
+                add(ts, ("unknown_cost", repo))
         if cost is None:
             add(ts, "unknown_cost")
         elif cost:
@@ -223,6 +234,15 @@ class Journal:
             for k, n in zip(PHASES, durations):
                 add(ts, ("seconds", k), n)
             add(ts, ("wait", durations[1]))
+
+    def _attempt(self, repo, ts, work):
+        issue, pr = (n if type(n) is int and n > 0 else None for n in (work.get("issue"), work.get("pr")))
+        reason = work.get("reason")
+        reason = reason if isinstance(reason, str) and reason in REASONS | {"merged"} else None
+        run = dict(repo=repo, issue=issue, pr=pr, result=work["result"], reason=reason, at=ts)
+        self.last_run = run
+        if issue:
+            self.last_issue[repo, issue] = run
 
     def history(self, now: datetime, tz: tzinfo) -> dict:
         end = stamp(now)
@@ -395,7 +415,8 @@ def summarize(dates, days, hours, recent):
                         unrecorded=week["unrecorded"], reasons=ranked(group(week, "reason"))),
         "spend": dict(days=spend_days, total_usd_7d=round(week["cost"], 4),
                       unknown_cost_runs_7d=week["unknown_cost"], tokens_7d=tokens if week["work"] else None,
-                      repos=[dict(repo=k, cost_usd=round(costs[k], 4)) for k in sorted(costs)]),
+                      repos=[dict(repo=k, cost_usd=round(costs[k], 4),
+                                  unknown_cost_runs=week["unknown_cost", k]) for k in sorted(costs)]),
         "blocked": ranked(group(recent, "blocked")),
         "polls": dict(count=recent["poll"], errors=recent["exit_error"]),
     }
