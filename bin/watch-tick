@@ -60,7 +60,8 @@ The run itself:
   * HARNESS_UNATTENDED=1, HARNESS_POLICY (the repo's policy as JSON),
     HARNESS_BASE_BRANCH (the configured base or trusted branch), and
     HARNESS_COST_FILE: the script MUST write {"cost_usd": N} there every run,
-    0 included. No file means the cost is unknown, and unknown is spent;
+    0 included. No file, or a value that is not a finite number >= 0, means the
+    cost is unknown, and unknown is spent;
   * HARNESS_WORKER_DEADLINE: Unix epoch seconds when the group gets TERM.
     KILL follows if the group does not stop;
   * HARNESS_ROUND_LIMITS: JSON with size, lines, hours and active for a standard
@@ -461,6 +462,8 @@ def budget_rows(day: str) -> tuple[list[dict], dict[str, deque]]:
             row = json.loads(line)
             if not isinstance(row, dict):
                 raise ValueError("expected a journal object")
+            # A bad stored cost is unknown spend. Do this first: idle() and `recent` use it.
+            row["cost_usd"] = h.finite_number(row.get("cost_usd"))
             outcome = row.get("outcome")
             if outcome == "ran" and not idle(row):
                 recent[row["repo"]].append(row.get("cost_usd"))
@@ -495,7 +498,10 @@ def budget_problem(name: str, policy: dict[str, Any], settings: h.OrgWatchSettin
     if any(r.get("cost_usd") is None for r in mine):
         return "a run today reported no cost: unknown spend counts as the day's budget"
     runs_cap = min(int(policy.get("daily_runs", 0)), settings.limits.daily_runs_per_repo)
-    usd_cap = min(float(policy.get("daily_usd", 0)), settings.limits.daily_usd_per_repo)
+    policy_usd = h.finite_number(policy.get("daily_usd", 0))
+    if policy_usd is None:  # a policy that was stored before the parser refused NaN
+        return "the stored daily_usd is not a finite number >= 0: the cap is unknown, so it is spent"
+    usd_cap = min(policy_usd, settings.limits.daily_usd_per_repo)
     if worked >= runs_cap:
         return f"daily runs spent ({worked}/{runs_cap})"
     spent = sum(float(r["cost_usd"]) for r in mine)
@@ -723,10 +729,12 @@ def run_cost(path: Path, name: str) -> float | None:
         # A worker can replace the file with a pipe. Never wait for a writer.
         with open(path, opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as fh:
             if stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                return float(json.load(fh)["cost_usd"])
-    except (OSError, ValueError, KeyError, TypeError):
+                cost = h.finite_number(json.load(fh)["cost_usd"])
+                if cost is not None:
+                    return cost
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):  # the last: deep nesting
         pass
-    h.warn(f"watch-tick {name}: the poll script wrote no cost to HARNESS_COST_FILE; "
+    h.warn(f"watch-tick {name}: the poll script wrote no valid cost to HARNESS_COST_FILE; "
            "unknown spend counts as the day's budget, unless limits.daily_budget is false")
     return None
 
@@ -739,12 +747,14 @@ def worker_fields(path: Path) -> dict[str, Any]:
                 data = json.load(fh)
                 wait, merged = data.get("gate_wait_s"), data.get("merged")
                 fields: dict[str, Any] = {}
-                if isinstance(wait, (int, float)) and not isinstance(wait, bool):
+                if h.finite_number(wait) is not None:
                     fields["gate_wait_s"] = wait
                 if isinstance(merged, dict):
-                    fields["merged"] = {k: merged.get(k) for k in ("pr", "sha", "head", "base")}
+                    # Simple values only: json.dumps can fail on deep nesting and lose the row.
+                    fields["merged"] = {k: v if isinstance(v := merged.get(k), (int, str)) else None
+                                        for k in ("pr", "sha", "head", "base")}
                 return fields
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, RecursionError):
         pass
     return {}
 

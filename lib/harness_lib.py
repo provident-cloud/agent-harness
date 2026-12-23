@@ -14,6 +14,7 @@ declare ``pyyaml`` themselves; see ``bin/local`` for the canonical shebang.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -799,6 +800,19 @@ _ORG_WATCH_KEYS = {"enabled", "owners", "repos", "approvers", "credential", "rem
                    "post_register", "limits", "app"}
 
 
+def finite_number(value: Any) -> float | None:
+    """The value as a float, or None if it is not a finite number >= 0 (a bool is not one).
+    Every cost and cap goes through this: a comparison with NaN is false, so one NaN in
+    a sum or in a cap would switch the dollar caps off."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:  # an integer too large for a float
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
 def _ow_fail(key: str, msg: str) -> HarnessError:
     return HarnessError(f"config/harness.yaml: org_watch.{key} {msg}")
 
@@ -819,9 +833,10 @@ def _ow_int(section: dict, key: str, default: int, minimum: int, where: str | No
 
 def _ow_usd(section: dict, key: str, default: float, where: str) -> float:
     v = section.get(key, default)
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
-        raise _ow_fail(where, f"must be a number >= 0, not {v!r}")
-    return float(v)
+    number = finite_number(v)
+    if number is None:
+        raise _ow_fail(where, f"must be a finite number >= 0, not {v!r}")
+    return number
 
 
 def _ow_strs(section: dict, key: str, default: tuple[str, ...],
@@ -906,7 +921,7 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
     if bad := [n for n in notify if not re.fullmatch(r"[A-Za-z0-9](?:-?[A-Za-z0-9])*", n)]:
         raise _ow_fail("worker.notify", f"entries must be GitHub logins: {', '.join(bad)}")
     hours = worker.get("round_hours", OrgWatchSettings.worker_round_hours)
-    if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 <= hours < float("inf"):
+    if finite_number(hours) is None:
         raise _ow_fail("worker.round_hours", "must be a finite number >= 0")
 
     limits = section.get("limits") or {}
@@ -1107,8 +1122,8 @@ def parse_enablement(data: Any, settings: OrgWatchSettings) -> EnablementPolicy:
     for key, (cap_attr, integer) in _ENABLEMENT_LIMITS.items():
         cap = getattr(settings.limits, cap_attr)
         v = limits.get(key, cap)
-        if isinstance(v, bool) or not isinstance(v, int if integer else (int, float)) or v < 0:
-            raise fail(f"limits.{key} must be a {'whole ' if integer else ''}number >= 0, "
+        if finite_number(v) is None or (integer and not isinstance(v, int)):
+            raise fail(f"limits.{key} must be a {'whole' if integer else 'finite'} number >= 0, "
                        f"not {v!r}")
         if v > cap:
             raise fail(f"limits.{key} is {v}, above the harness cap of {cap}: a repo can "

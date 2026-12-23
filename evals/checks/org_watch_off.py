@@ -122,6 +122,20 @@ try:
           and data.get("today", {}).get("app", {}).get("usd") == 1.25
           and "RUNNING" in p.stderr and "unprotected" in p.stderr, p.stderr[-500:])
 
+    journal = (ORG / "runs.jsonl").read_text()
+    for label, bad in {"nan": "NaN", "infinity": "Infinity", "negative": "-1", "true": "true",
+                       "string": '"abc"', "list": "[1]", "huge-int": "1" + "0" * 400}.items():
+        (ORG / "runs.jsonl").write_text(journal + '{"ts": "%sT02:00:00+00:00", "repo": "app", '
+                                        '"outcome": "ran", "cost_usd": %s}\n' % (day, bad))
+        p = ow("status", "--json")
+        today = json.loads(p.stdout or "{}").get("today", {}).get("app", {})
+        check(f"status-bad-cost-{label}-unknown", p.returncode == 0 and "$1.25 +unknown" in p.stderr
+              and today == {"runs": 2, "usd": 1.25, "unknown": True}, f"{today} {p.stderr[-300:]}")
+    (ORG / "runs.jsonl").write_text(journal + "5\n")
+    p = ow("status", "--json")
+    check("status-non-object-line", p.returncode == 0 and "unreadable lines" in p.stderr, p.stderr[-300:])
+    (ORG / "runs.jsonl").write_text(journal)
+
     # ------------------------------------------------------------ 1. off
     t0 = time.time()
     p = ow("off", "--why", "test stop")

@@ -1176,17 +1176,20 @@ def today_runs() -> dict[str, dict[str, Any]]:
     for line in path.read_text().splitlines():
         try:
             row = json.loads(line)
-        except ValueError:
+            if not isinstance(row, dict):
+                raise ValueError("expected a journal object")
+        except (ValueError, RecursionError):
             out.setdefault("?", {"runs": 0, "usd": 0.0})["corrupt"] = True
             continue
         if not str(row.get("ts", "")).startswith(day) or row.get("outcome") != "ran":
             continue
         t = out.setdefault(str(row.get("repo")), {"runs": 0, "usd": 0.0, "unknown": False})
         t["runs"] += 1
-        if row.get("cost_usd") is None:
+        cost = h.finite_number(row.get("cost_usd"))
+        if cost is None:  # not reported, or not a cost: the budget reads it the same way
             t["unknown"] = True
         else:
-            t["usd"] += float(row["cost_usd"])
+            t["usd"] += cost
     return out
 
 

@@ -61,7 +61,8 @@ def phase_seen(tool):
     if os.environ.get("TEST_RUN_STATUS"):
         seen = json.loads(Path(os.environ["TEST_RUN_STATUS"]).read_text())
         with (Path(os.environ["OUT"]) / "phases.jsonl").open("a") as f:
-            f.write(json.dumps({"tool": tool, **seen, "leak": "HARNESS_RUN_STATUS_FILE" in os.environ}) + "\n")
+            f.write(json.dumps({"tool": tool, **seen, "leak": "HARNESS_RUN_STATUS_FILE" in os.environ,
+                                "cost_leak": "HARNESS_COST_FILE" in os.environ}) + "\n")
 a = sys.argv[1:]
 phase_seen("gh " + " ".join(a[:2]))
 out = Path(os.environ["OUT"])
@@ -298,7 +299,8 @@ def phase_seen(tool):
     if os.environ.get("TEST_RUN_STATUS"):
         seen = json.loads(Path(os.environ["TEST_RUN_STATUS"]).read_text())
         with (Path(os.environ["OUT"]) / "phases.jsonl").open("a") as f:
-            f.write(json.dumps({"tool": tool, **seen, "leak": "HARNESS_RUN_STATUS_FILE" in os.environ}) + "\n")
+            f.write(json.dumps({"tool": tool, **seen, "leak": "HARNESS_RUN_STATUS_FILE" in os.environ,
+                                "cost_leak": "HARNESS_COST_FILE" in os.environ}) + "\n")
 phase_seen("claude")
 def git(*a):
     return subprocess.run(["git", *a], check=True, capture_output=True,
@@ -398,7 +400,8 @@ def phase_seen(tool):
     if os.environ.get("TEST_RUN_STATUS"):
         seen = json.loads(Path(os.environ["TEST_RUN_STATUS"]).read_text())
         with (Path(os.environ["OUT"]) / "phases.jsonl").open("a") as f:
-            f.write(json.dumps({"tool": tool, **seen, "leak": "HARNESS_RUN_STATUS_FILE" in os.environ}) + "\n")
+            f.write(json.dumps({"tool": tool, **seen, "leak": "HARNESS_RUN_STATUS_FILE" in os.environ,
+                                "cost_leak": "HARNESS_COST_FILE" in os.environ}) + "\n")
 phase_seen("gate")
 def git(*args):
     return subprocess.run(["git", *args], capture_output=True, text=True, timeout=120)
@@ -897,6 +900,10 @@ try:
               and phases("claude") == [("agent", 1, None)] and phases("gate") == [("gate", 1, None)]
               and phases("gh pr create") == [("push", 1, None)], f"{rows('phases')} {p.stderr}")
         check("run-status-not-inherited", not any(r["leak"] for r in rows("phases")), str(rows("phases")))
+        for tool in ("claude", "gate"):
+            leaks = [r["cost_leak"] for r in rows("phases") if r["tool"] == tool]
+            check(f"cost-file-not-in-{tool}-env", leaks == [False], str(leaks))
+        check("cost-file-worker-still-reports", cost() == 0.25, str(cost()))
         last = json.loads(path.read_text())
         check("run-status-only-facts", set(last) == {"v", "phase", "since", "issue", "pr"}
               and last["phase"] == "finish" and abs(time.time() - last["since"]) < 60
@@ -1062,6 +1069,15 @@ try:
                                cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
             check(f"base-{name}-refused", p.returncode == 1 and "HARNESS_BASE_BRANCH" in p.stderr
                   and cost() == 0 and not TRIES.exists() and clean(), p.stderr)
+
+    with case("cost-file-missing"):
+        setup("cost-file-missing")
+        env = tick_env()
+        del env["HARNESS_COST_FILE"]
+        p = subprocess.run(["uv", "run", "--quiet", "--script", str(TARGET / "bin/agent-worker")],
+                           cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
+        check("cost-file-missing-refused", p.returncode == 1 and "HARNESS_COST_FILE" in p.stderr
+              and not rows("claude") and not TRIES.exists() and clean(), p.stderr)
 
     # No agent started, so the cost is a known 0: a network fault must not spend the day.
     for kind in ("issue", "pr"):
