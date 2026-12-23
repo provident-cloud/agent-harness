@@ -827,7 +827,19 @@ import json, os, sys, time
 from pathlib import Path
 if "HARNESS_RUN_STATUS_FILE" in os.environ:
     status = Path(os.environ["HARNESS_RUN_STATUS_FILE"])
-    status.write_text("{}")
+    made = os.environ.get("TEST_STATUS", "file")  # what stands at the path when the run ends
+    if made == "file":
+        status.write_text(os.environ.get("TEST_STATUS_TEXT", "{}").replace("NOW", str(time.time())))
+    elif made == "symlink":
+        real = Path(os.environ["OUT"], "real-status")
+        real.write_text(os.environ["TEST_STATUS_TEXT"])
+        status.symlink_to(real)
+    elif made == "fifo":
+        os.mkfifo(status)
+    elif made == "large":
+        status.write_text(os.environ["TEST_STATUS_TEXT"] + " " * 1_000_000)
+    elif made == "nested":
+        status.write_text("[" * 100_000)
     status.with_suffix(".tmp").write_text("{}")
 markers = Path(os.environ["HARNESS_ROOT"], "var/org-watch/running")
 marker = {}
@@ -844,6 +856,12 @@ Path(os.environ["OUT"], "standard.json").write_text(json.dumps({
     "round_limits": json.loads(os.environ.get("HARNESS_ROUND_LIMITS", "null")),
     "policy": json.loads(os.environ["HARNESS_POLICY"])}))
 Path(os.environ["HARNESS_COST_FILE"]).write_text('{"cost_usd": 0.25, "gate_wait_s": 2.5}')
+if os.environ.get("TEST_END") == "hang":
+    time.sleep(120)
+if os.environ.get("TEST_END") == "term":
+    import signal
+    os.kill(os.getppid(), signal.SIGTERM)
+    time.sleep(120)
 ''')
     worker_path.chmod(0o755)
     standard()
@@ -864,6 +882,68 @@ Path(os.environ["HARNESS_COST_FILE"]).write_text('{"cost_usd": 0.25, "gate_wait_
           and result.get("marker", {}).get("run_id") == run_id, f"{run_id} {result}")
     check("run-status-cleaned", [f.name for f in status_dir.iterdir()] == ["recent.json"],
           str(list(status_dir.iterdir())))
+    # What the run did: `work` on the row.
+    did = {"v": 1, "job": "issue", "result": "pr_open", "reason": "opened", "issue": 21, "pr": 32,
+           "agents": 1, "models": ["acme-large-1"], "first_gate": "pass", "gate_kind": "gate",
+           "tokens": {"input": 1, "output": 2, "cache_read": 3, "cache_write": 4},
+           "phases": {"setup": 5, "agent": 600}}
+
+    def status_text(phase: str = "finish", **over: object) -> str:
+        return json.dumps({"v": 1, "phase": phase, "since": "SINCE", "work": {**did, **over}}).replace(
+            '"SINCE"', "NOW")
+
+    def tick_did(**env_extra: str) -> tuple[int, str, dict]:
+        standard()
+        code, err = tick(**{"TEST_STATUS_TEXT": status_text(), **env_extra})
+        return code, err, rows()[-1]
+
+    KEYS = {"repo", "outcome", "run_id", "exit", "duration_s", "cost_usd", "worker", "timed_out",
+            "direct_push", "push_check_failures", "identity", "token_refresh_errors", "tokens_unrevoked",
+            "gate_wait_s", "ts"}
+    code, err, r = tick_did()
+    check("work-on-row", code == 0 and r.get("work") == did and set(r) == KEYS | {"work"}
+          and r["outcome"] == "ran" and r["cost_usd"] == 0.25 and "record" not in err, f"{r} {err[-300:]}")
+    usage = json.loads((ROOT / "var/usage.jsonl").read_text().splitlines()[-1])
+    report = subprocess.run([str(TARGET / "bin/usage-report"), "--json"], capture_output=True, text=True,
+                            env={**os.environ, "HARNESS_ROOT": str(ROOT), "HOME": str(TMP / "no-agents")},
+                            timeout=120)
+    check("work-usage-report", usage.get("work") == did and report.returncode == 0, report.stderr[-300:])
+    for made in ("none", "symlink", "fifo", "large", "nested", "file"):
+        text = {"file": status_text(result="won")}.get(made, status_text())
+        code, err, r = tick_did(TEST_STATUS=made, TEST_STATUS_TEXT=text)
+        check(f"work-{made}-row-written", code == 0 and set(r) == KEYS and r["outcome"] == "ran"
+              and r["cost_usd"] == 0.25 and err.count("no record of what this run did") == 1,
+              f"exit {code} {r} {err[-300:]}")
+        check(f"work-{made}-status-removed", not list(status_dir.glob("[0-9a-f]*.json")))
+    code, err, r = tick_did(TEST_STATUS_TEXT=status_text(issue="21", pr=float("nan")))
+    check("work-bad-field-left-out", r.get("work") == {k: v for k, v in did.items() if k not in ("issue", "pr")}
+          and err.count("the record of this run is not complete") == 1, f"{r} {err[-300:]}")
+    code, err, r = tick_did(TEST_STATUS_TEXT=status_text("gate", result=None, reason=None))
+    check("work-worker-died", (r["work"]["result"], r["work"]["reason"]) == ("infra_error", "unknown_exit")
+          and "ended without a result" in err, f"{r} {err[-300:]}")
+    running = status_text("gate", result=None, reason=None)
+    code, err, r = tick_did(TEST_STATUS_TEXT=running, TEST_END="hang", HARNESS_WATCH_TICK_TIMEOUT="2")
+    check("work-timeout-keeps-phases", r["timed_out"] is True and r["work"]["phases"].pop("gate", 0) >= 1
+          and r["work"] == {**did, "result": "killed", "reason": "timeout"}, f"{r} {err[-300:]}")
+    code, err, r = tick_did(TEST_STATUS_TEXT=running, TEST_END="term")
+    check("work-stopped-keeps-phases", code == 143 and r.get("terminated") is True and r["cost_usd"] == 0.25
+          and r["work"]["phases"].pop("gate", -1) >= 0
+          and r["work"] == {**did, "result": "killed", "reason": "stopped"}, f"exit {code} {r} {err[-300:]}")
+    code, err, r = tick_did(TEST_STATUS="fifo", TEST_END="term")
+    check("work-stopped-bad-file-row-written", code == 143 and r.get("terminated") is True
+          and "work" not in r and r["cost_usd"] == 0.25, f"exit {code} {r} {err[-300:]}")
+    # The budget does not read it: a wild record changes nothing, and hides nothing.
+    standard()
+    seed("ran", cost_usd=1, exit=0, work={**did, "cost_usd": 99, "result": "no_work"})
+    code, err = tick()
+    allowed = rows()[-1]["outcome"] == "ran"
+    standard()
+    seed("ran", cost_usd=5, exit=0, work={**did, "cost_usd": 0, "result": "no_work"})
+    code, err = tick()
+    check("work-not-in-budget", allowed and "daily budget spent ($5.00/$5.00)" in rows()[-1].get("reason", ""),
+          str(rows()[-1:]))
+    standard()
+    code, err = tick(".claude/dev-loop/poll", HARNESS_ROUND_LIMITS="{}")
     check("standard-base-defaults-to-trusted", result.get("base") == "main", str(result))
     check("standard-no-round-limits", result and result["round_limits"] is None, str(result))
     check("lane-zero-by-default", result.get("lane") == "0" and "lane" not in rows()[-1],
@@ -938,7 +1018,8 @@ Path(os.environ["HARNESS_COST_FILE"]).write_text('{"cost_usd": 0.25, "gate_wait_
     state(); reset()
     code, err = tick(TEST_COST="0.1")
     check("legacy-policy-still-runs-poll", code == 0 and ran()
-          and rows()[-1].get("worker") == "script", err[-300:])
+          and rows()[-1].get("worker") == "script" and "work" not in rows()[-1]
+          and "record" not in err, err[-300:])
 
     # Check the actual App hook with a configured base and an issue branch.
     import importlib.machinery
