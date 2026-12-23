@@ -2308,7 +2308,7 @@ try:
         p = merging(TEST_GATE_FAIL="1")
         first = len(rows("gate"))
         check("merge-base-broken", p.returncode == 0 and not merges() and first == 2
-              and tries()["_broken_base"] == base and len(pr_comments()) == 1
+              and tries()["_broken_base"] == {"next": base} and len(pr_comments()) == 1
               and "auto-merge stopped" in pr_comments()[0] and never_added("agent:needs-human")
               and clean(), p.stdout + p.stderr)
         p = merging("is_error")  # the next tick does other work, and says nothing again
@@ -2504,7 +2504,7 @@ try:
             fcntl.flock(held, fcntl.LOCK_EX)
             p = rounds(limits={"size": 1})
         check("round-waits-for-live", p.returncode == 0 and "waits for #1" in p.stdout and not rows("gate")
-              and not rows("claude") and tries()["_landing"] == "one", p.stdout + p.stderr)
+              and not rows("claude") and tries()["_landing"] == ["one"], p.stdout + p.stderr)
         p = rounds()  # still due, with the trigger off
         check("round-lands-after-live", len(rows("gate")) == 1 and len(merges()) == 1, p.stdout + p.stderr)
 
@@ -2593,7 +2593,7 @@ try:
              states={"7": {"state": "CLOSED", "stateReason": "COMPLETED"}})
         p = rounds()
         check("round-held-dependency", agent_branches() == ["agent/issue-3"]
-              and any("#7 is only in round/one" in t for t in posts()), p.stdout + p.stderr)
+              and any("#7 is only in `round/one`" in t for t in posts()), p.stdout + p.stderr)
 
     with case("round-held-alone"):
         held("round-held-alone", [of(1)])
@@ -2608,6 +2608,101 @@ try:
         p = rounds()
         check("round-merged-by-a-person", agent_branches() == ["agent/issue-1"] and not rows("gate")
               and not tries()["_rounds"] and "_landing" not in tries(), p.stdout + p.stderr)
+
+    def claimed(n: int):
+        """The claim of issue n, held as if another lane works on it."""
+        path = TRIES.parent / "agent-claims" / f"issue-{n}.lock"
+        path.parent.mkdir(exist_ok=True)
+        fh = path.open("a")
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        return fh
+
+    with case("rounds-limit"):  # one is full of running work: two starts only when there is a place
+        filled("rounds-limit", issues=[of(1), of(2, "two")])
+        with claimed(1):
+            p = rounds()
+            check("rounds-limit-1", not rows("claude") and not has_round("two"), p.stdout + p.stderr)
+            p = rounds(limits={"active": 2})
+            check("rounds-limit-2", agent_branches() == ["agent/issue-2"] and has_round("two")
+                  and option(calls("pr", "create")[0], "--base") == "round/two", p.stdout + p.stderr)
+
+    with case("rounds-no-place"):  # two rounds have changes, so a third must wait
+        filled("rounds-no-place", issues=[of(1), of(2, "two"), of(3, "three")])
+        change("round/two", "origin/next", "two.txt")
+        with claimed(1), claimed(2):
+            p = rounds(limits={"active": 2})
+            check("rounds-no-place", not rows("claude") and not has_round("three"), p.stdout + p.stderr)
+            p = rounds(limits={"active": 3})
+            check("rounds-third-place", agent_branches() == ["agent/issue-3"], p.stdout + p.stderr)
+
+    with case("rounds-gate-stops-only-its-round"):  # another lane gates round one
+        filled("rounds-gate-stops-only-its-round", issues=[of(1), of(2, "two")])
+        TRIES.write_text(json.dumps({"_landing": "one"}))  # as an older version wrote it
+        with (TRIES.parent / "agent-merge-one.lock").open("a") as held_lock:
+            fcntl.flock(held_lock, fcntl.LOCK_EX)
+            p = rounds(limits={"active": 3})
+        check("rounds-gate-stops-only-its-round", agent_branches() == ["agent/issue-2"]
+              and not rows("gate") and len(merges()) == 1, p.stdout + p.stderr)
+
+    with case("rounds-gate-with-live-other"):  # work in round two does not hold back round one
+        head = filled("rounds-gate-with-live-other", issues=[of(2, "two")])
+        with claimed(2):
+            p = rounds(limits={"active": 3})
+        check("rounds-gate-with-live-other", merges() == [head] and len(rows("gate")) == 1,
+              p.stdout + p.stderr)
+
+    with case("rounds-land-in-turn"):  # the second round is gated with the first one merged in
+        head = filled("rounds-land-in-turn")
+        two = change("round/two", "origin/next", "two.txt")
+        p = rounds(limits={"active": 3})
+        first = git(BARE, "rev-parse", "next")
+        (OUT / "merged.json").unlink()
+        (OUT / "created.json").unlink()
+        q = rounds(limits={"active": 3})
+        landed = {head, two} & set(merges())
+        check("rounds-land-in-turn", len(rows("gate")) == 2 and len(merges()) == 2 and len(landed) == 1
+              and git(BARE, "log", "-1", "--format=%P", merges()[1]).split()[1] == first
+              and rows("gate")[1]["head"] == merges()[1] and next_parents() == [first, merges()[1]]
+              and "_landing" not in tries(), p.stdout + p.stderr + q.stdout + q.stderr)
+
+    with case("rounds-base-moves-in-gate"):  # another round landed during the gate: no merge
+        filled("rounds-base-moves-in-gate")
+        with (TRIES.parent / "agent-merge.lock").open("a") as held_lock:  # it merges now
+            fcntl.flock(held_lock, fcntl.LOCK_EX)
+            env = tick_env("commit", **{
+                "HARNESS_POLICY": json.dumps({**POLICY, "worker": {
+                    "kind": "standard", "gate": "scripts/gate.sh", "check": "scripts/check.sh",
+                    "rounds": "required"}}),
+                "HARNESS_ROUND_LIMITS": '{"size": 0, "lines": 0, "hours": 0, "active": 3}',
+                "HARNESS_AUTO_MERGE": AUTO, "AGENT_WORKER_MERGE_WAIT": "0"})
+            (OUT / "token").write_text("acme-app-token")
+            run_now = subprocess.Popen(["uv", "run", "--quiet", "--script", str(TARGET / "bin/agent-worker")], cwd=REPO, env=env, text=True,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            end = time.monotonic() + 60
+            while not rows("gate") and time.monotonic() < end:
+                time.sleep(0.1)
+            change("next", "origin/next", "other.txt", merge=False)
+        text = run_now.communicate(timeout=60)[0]
+        check("rounds-base-moves-in-gate", not merges() and "next moved" in text
+              and tries()["_landing"] == ["one"] and not human_label(), text)
+        p = rounds()
+        check("rounds-gates-again", len(rows("gate")) == 2 and len(merges()) == 1, p.stdout + p.stderr)
+
+    with case("rounds-old-start"):  # #7 is in next, but round two started before that
+        setup("rounds-old-start", issues=[of(2, "two", "Depends on #7"), of(3, "two")],
+              states={"7": {"state": "CLOSED", "stateReason": "COMPLETED"}})
+        side = change("round/two", "origin/next", "two.txt").strip()
+        change("next", "origin/next", "seven.txt")
+        # The test's own merge into round two must not carry #7's name.
+        tree = git(BARE, "rev-parse", f"{side}^{{tree}}")
+        p1, p2 = git(BARE, "log", "-1", "--format=%P", side).split()
+        plain = subprocess.run(["git", "commit-tree", tree, "-p", p1, "-p", p2, "-m",
+                                "Merge pull request #8 from acme/agent/issue-8"], cwd=BARE, env=GENV,
+                               check=True, capture_output=True, text=True).stdout.strip()
+        git(BARE, "update-ref", "refs/heads/round/two", plain)
+        p = rounds(limits={"active": 3})
+        check("rounds-old-start", agent_branches() == ["agent/issue-3"]
+              and any("which must land first" in t for t in posts()), p.stdout + p.stderr)
 
     with case("round-notify"):
         filled("round-notify")
