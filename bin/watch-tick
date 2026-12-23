@@ -1003,6 +1003,7 @@ def main(argv: list[str]) -> int:
                        duration_s=round(time.monotonic() - started, 1),
                        cost_usd=run_cost(cost_file, name),
                        identity=cred.name if cred else "machine-user",
+                       **worker_fields(cost_file),  # `merged`: a stop can come after the merge
                        **read_work(run_status, name, time.monotonic() - started, "stopped"))
                 raise
             finally:

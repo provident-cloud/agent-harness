@@ -858,7 +858,8 @@ Path(os.environ["OUT"], "standard.json").write_text(json.dumps({
     "lane": os.environ.get("HARNESS_WORKER_LANE"),
     "round_limits": json.loads(os.environ.get("HARNESS_ROUND_LIMITS", "null")),
     "policy": json.loads(os.environ["HARNESS_POLICY"])}))
-Path(os.environ["HARNESS_COST_FILE"]).write_text('{"cost_usd": 0.25, "gate_wait_s": 2.5}')
+Path(os.environ["HARNESS_COST_FILE"]).write_text(
+    os.environ.get("TEST_COST_TEXT", '{"cost_usd": 0.25, "gate_wait_s": 2.5}'))
 if os.environ.get("TEST_END") == "hang":
     time.sleep(120)
 if os.environ.get("TEST_END") == "term":
@@ -932,6 +933,11 @@ if os.environ.get("TEST_END") == "term":
     check("work-stopped-keeps-phases", code == 143 and r.get("terminated") is True and r["cost_usd"] == 0.25
           and r["work"]["phases"].pop("gate", -1) >= 0
           and r["work"] == {**did, "result": "killed", "reason": "stopped"}, f"exit {code} {r} {err[-300:]}")
+    merged = {"pr": 7, "sha": "a", "head": "b", "base": "c"}
+    code, err, r = tick_did(TEST_STATUS_TEXT=running, TEST_END="term",
+                            TEST_COST_TEXT=json.dumps({"cost_usd": 0.25, "merged": merged}))
+    check("work-stopped-after-merge-keeps-it", code == 143 and r.get("terminated") is True
+          and r.get("merged") == merged and r["cost_usd"] == 0.25, f"exit {code} {r} {err[-300:]}")
     code, err, r = tick_did(TEST_STATUS="fifo", TEST_END="term")
     check("work-stopped-bad-file-row-written", code == 143 and r.get("terminated") is True
           and "work" not in r and r["cost_usd"] == 0.25, f"exit {code} {r} {err[-300:]}")

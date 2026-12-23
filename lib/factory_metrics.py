@@ -9,17 +9,15 @@ from collections import Counter, defaultdict
 from datetime import datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
 
+import run_record
+
 UTC = timezone.utc
 HOUR = 3_600_000_000  # integer microseconds keep the two window edges exact
 DAY = HOUR * 24
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 ATTEMPTS = ("merged", "pr_open", "gate_red", "base_red", "needs_person",
             "agent_error", "infra_error", "killed", "no_slot")
-REASONS = set("""opened recovered conflicts_resolved merge_waits person_must_merge
-gate_failed gate_timeout base_failed no_change gate_edited gate_changed_tree
-merge_unfinished merge_rejected round_conflict history_changed time_too_short
-agent_failed agent_timeout unreadable_result setup push_failed pr_failed
-merge_call_failed github_refused error timeout stopped no_gate_slot""".split())
+REASONS = {why for result in ATTEMPTS if result != "merged" for why in run_record.RESULTS[result]}
 TOKENS = ("input", "output", "cache_read", "cache_write")
 PHASES = ("agent", "gate_wait", "gate")
 
