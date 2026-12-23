@@ -842,7 +842,8 @@ Path(os.environ["HARNESS_COST_FILE"]).write_text('{"cost_usd": 0.25, "gate_wait_
     result = json.loads((OUT / "standard.json").read_text()) if (OUT / "standard.json").exists() else {}
     check("standard-missing-poll-runs", code == 0 and not ran() and result.get("base") == "release",
           f"{result} {err[-300:]}")
-    check("standard-round-limits", result.get("round_limits") == {"size": 2, "lines": 0, "hours": 0.5})
+    check("standard-round-limits", result.get("round_limits") == {"size": 2, "lines": 0, "hours": 0.5,
+                                                                   "active": 1})
     (REPO / ".agent").mkdir(exist_ok=True)
     enable = REPO / ".agent" / "autonomy.yaml"
     enable.write_text("enabled: true\n")

@@ -89,6 +89,11 @@ for key in ("round_size", "round_lines", "round_hours"):
         refused(f"{key}-rejects-{value!r}", {"worker": {key: value}}, f"worker.{key}")
 refused("resolve-conflicts-config-bool", {**ON, "worker": {"resolve_conflicts": "yes"}},
         "org_watch.worker.resolve_conflicts must be true or false")
+for bad in (0, True, 1.5, "3"):
+    refused(f"max-active-rounds-{bad!r}", {**ON, "worker": {"max_active_rounds": bad}},
+            "org_watch.worker.max_active_rounds must be an integer >= 1")
+check("max-active-rounds", off.worker_max_active_rounds == 1
+      and h.parse_org_watch({**ON, "worker": {"max_active_rounds": 3}}).worker_max_active_rounds == 3)
 refused("notify-not-login", {**ON, "worker": {"notify": ["@acme lead"]}},
         "org_watch.worker.notify entries must be GitHub logins")
 check("notify", h.parse_org_watch({**ON, "worker": {"notify": ["acme-lead"]}}).worker_notify == ("acme-lead",)

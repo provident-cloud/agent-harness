@@ -63,8 +63,9 @@ The run itself:
     0 included. No file means the cost is unknown, and unknown is spent;
   * HARNESS_WORKER_DEADLINE: Unix epoch seconds when the group gets TERM.
     KILL follows if the group does not stop;
-  * HARNESS_ROUND_LIMITS: JSON with size, lines and hours for a standard
-    worker that requires rounds. Zero turns off that trigger;
+  * HARNESS_ROUND_LIMITS: JSON with size, lines, hours and active for a standard
+    worker that requires rounds. Zero turns off that trigger; active is the
+    most rounds that can be active together;
   * HARNESS_NOTIFY (standard worker, only with worker.notify): a JSON list of
     GitHub logins that a stopped build round mentions;
   * HARNESS_RUN_STATUS_FILE (standard worker only): var/org-watch/run-status/
@@ -898,7 +899,8 @@ def main(argv: list[str]) -> int:
             if standard and worker["rounds"] == "required":
                 env["HARNESS_ROUND_LIMITS"] = json.dumps({
                     "size": settings.worker_round_size, "lines": settings.worker_round_lines,
-                    "hours": settings.worker_round_hours})
+                    "hours": settings.worker_round_hours,
+                    "active": settings.worker_max_active_rounds})
             env.pop("HARNESS_NOTIFY", None)
             if standard and settings.worker_notify:
                 env["HARNESS_NOTIFY"] = json.dumps(settings.worker_notify)

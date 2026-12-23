@@ -782,6 +782,7 @@ class OrgWatchSettings:
     worker_round_size: int = 8
     worker_round_lines: int = 5000
     worker_round_hours: float = 4
+    worker_max_active_rounds: int = 1  # Rounds of one repo that can take work together.
     # GitHub logins that a stopped build round mentions, so that GitHub tells them.
     worker_notify: tuple[str, ...] = ()
 
@@ -893,7 +894,8 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
         raise _ow_fail("worker", "must be a mapping")
     unknown = sorted(set(worker) - {"script", "interval", "timeout", "shared_build_cache",
                                     "resolve_conflicts", "auto_merge", "round_size",
-                                    "round_lines", "round_hours", "notify"})
+                                    "round_lines", "round_hours", "notify",
+                                    "max_active_rounds"})
     if unknown:
         raise _ow_fail("worker", f"has unknown key(s): {', '.join(unknown)}")
     auto_merge = _ow_strs(worker, "auto_merge", (), "worker.auto_merge")
@@ -976,6 +978,9 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
         worker_round_lines=_ow_int(worker, "round_lines", OrgWatchSettings.worker_round_lines, 0,
                                    "worker.round_lines"),
         worker_round_hours=hours,
+        worker_max_active_rounds=_ow_int(worker, "max_active_rounds",
+                                         OrgWatchSettings.worker_max_active_rounds, 1,
+                                         "worker.max_active_rounds"),
         worker_notify=notify,
         post_register=_ow_strs(section, "post_register", ()),
         limits=lim,

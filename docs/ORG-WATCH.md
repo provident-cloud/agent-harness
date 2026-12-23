@@ -240,8 +240,8 @@ list dash are allowed (`- **Depends on:** #12, #15`). An empty line, `Depends on
 `owner/repo#N`, a URL or words, stops the issue (fail closed).
 
 With build rounds, an issue can depend on an issue in the same round, or on work
-that is in the base branch. Do not make it depend on an issue in a later round:
-only one round is active at a time.
+that is in the base branch. It can also depend on an issue in another round, but
+then it waits until that round is in the base branch.
 
 A waiting issue uses no try and gets no label. The worker goes on to the next
 oldest issue. It comments once on the waiting issue with the reason. It
@@ -441,18 +441,21 @@ Each issue names its round on one line: `Build round: rate-limits`. A name has
 If the line is missing or the name is bad, the worker comments once and the
 issue waits.
 
-1. One round is active in each repo: the round of the oldest issue that can start.
-   A round whose PR has `agent:needs-human` is not active, and the next one goes on.
+1. `org_watch.worker.max_active_rounds` rounds can be active in each repo (default
+   1): those with merged PRs, then those of the oldest issues that can start.
+   Each active round takes work and has its own gate. A round whose PR has `agent:needs-human` is not active, and the next one goes on.
    A round with merged PRs stays active until it is in the base branch. If the
    branch does not exist, the worker makes it from the base branch.
 2. Agents start from the round branch, and their PRs target it.
 3. Before a PR merges into the round, the harness runs `check`, not the gate.
    Code that does not compile would stop all the other agents.
 4. When the PR merges into the round, the worker closes the issue.
-5. When the round is due, no new issue starts. Agents that run finish and merge
+5. When the round is due, no new issue starts in it. Agents that run finish and merge
    first, so a round can be a little larger than `round_size`.
 6. The worker merges the base branch into the round and runs the gate. If the
-   base moves during the gate, it does this step again.
+   base moves during the gate, for example because another round landed, it does
+   this step again. So rounds land one at a time, each tested with the ones before
+   it. More active rounds mean more gate runs and more conflicts between rounds.
 7. The round goes to the base branch in its own PR, `round/<name>` to the base.
    When the gate is green, the worker merges it and deletes the round branch. It
    keeps the branch while an open PR targets it. If
