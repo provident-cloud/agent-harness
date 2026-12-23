@@ -74,6 +74,10 @@ def make_root(tmp: Path) -> Path:
     (org / "state.json").write_text(json.dumps({"version": 1, "repos": repos}))
     (tmp / "orders-api/.git/agent-tries.json").write_text(json.dumps(
         {"_parked": ["22", "99"], "_needs_human": [22, "x", True, -1], "22": 3}))
+    (tmp / "orders-api/.git/agent-finished.json").write_text(json.dumps({
+        "v": 1, "asked": {}, "closed": {"8": "2031-01-14T12:00:00Z", "9": None},
+        "merged": {"30": [20, "2031-01-14T15:00:00Z"], "33": [25, "2031-01-15T15:30:00Z"],
+                   "0": [1, "2031-01-15T15:30:00Z"], "x": 5, "34": [26, "soon"], "35": [27, "2031-01-15T15:30:00"]}}))
     (tmp / "web-store/.git/agent-tries.json").write_text(json.dumps({"_needs_human": [], "_held": {"north": 77}}))
     return root
 
@@ -113,7 +117,12 @@ def numbers(d, factory, root: Path, tmp: Path) -> None:
     snap = factory.build(NOW)
     expect(tree(tmp) == before, "building the data changes no file")
     want = json.loads((FIXTURES / "expected.json").read_text())
-    got = {k: snap.get(k) for k in want}
+    # On top of the journal: PR 33, which a person merged today. PR 30 is in both.
+    expect(snap["flow"]["finished_7d"]["person"] == 1 and snap["flow"]["finished_7d"]["closed"] == 1
+           and snap["flow"]["finished_7d"]["unknown_repos"] == ["docs-site", "web-store"],
+           "a merge by a person counts once, and bad entries do not", snap["flow"]["finished_7d"])
+    expect(snap["flow"]["days"][-1]["merged"] == want["flow"]["days"][-1]["merged"] + 1, "and it is in the flow")
+    got = {k: factory.journal.history(NOW, factory.zone).get(k) for k in want}
     expect(got == want, "history is the fixture's exact numbers", [k for k in want if got[k] != want[k]])
 
     now = snap["now"]
@@ -220,6 +229,13 @@ def broken_state(d, factory, root: Path, tmp: Path) -> None:
         expect(held == [want] and lane in ([], ["held"]), f"a {want} repo does not look fine", (held, lane))
     path.write_text(good)
 
+    done = tmp / "orders-api/.git/agent-finished.json"
+    keep = done.read_text()
+    for text in ("[", "{}", '{"merged": [], "closed": {}}', '{"merged": {}, "closed": 5}'):
+        done.write_text(text)
+        expect("orders-api" in factory.build(NOW)["flow"]["finished_7d"]["unknown_repos"],
+               f"a bad finished list is not known, not 0 ({text})")
+    done.write_text(keep)
     tries = tmp / "orders-api/.git/agent-tries.json"
     keep = tries.read_text()
     for text in ("[", '{"_needs_human": 7}', '{"_needs_human": {"a": 1}}', "[" * 100000):

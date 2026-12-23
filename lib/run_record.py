@@ -74,6 +74,7 @@ FIELDS: dict[str, Callable[[Any], bool]] = {
                          and all(isinstance(m, str) and MODEL.fullmatch(m) for m in v)),
     "first_gate": _word(("pass", "fail")),
     "gate_kind": _word(("gate", "check")),
+    "asked": lambda v: isinstance(v, bool),
     "tokens": lambda v: v is None or (isinstance(v, dict) and set(v) == set(TOKENS)
                                       and all(is_int(n, 0, MAX_TOKENS) for n in v.values())),
     "phases": lambda v: (isinstance(v, dict) and set(v) <= set(PHASES)

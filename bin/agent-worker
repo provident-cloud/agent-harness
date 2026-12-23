@@ -454,6 +454,60 @@ def note_needs_human(issues: list, closed: set[str], tries: Tries) -> None:
               f"({type(exc).__name__})", file=sys.stderr)
 
 
+FINISHED_LOOKUPS = 3  # Most issues that note_finished asks GitHub about in one tick.
+FINISHED_ASK_AGAIN = 3600  # Seconds between two questions about one issue that is still open.
+
+
+def note_finished(common: Path, prs: list | None, listed: set[str], tries: Tries) -> None:
+    """Keep agent-finished.json for the dashboard: each merged worker PR, whoever merged it,
+    and each issue that a worker tried and that was closed without one.
+
+    Display only: no decision may read it, and a failure never fails the tick. prs is the
+    list that close_merged got (None: gh failed). It asks GitHub only about an issue that left
+    the list of open issues with no merged PR. Hold the housekeeping lock."""
+    if prs is None:
+        return
+    path = common / "agent-finished.json"
+    try:
+        try:
+            old = json.loads(path.read_text())
+        except (FileNotFoundError, ValueError):
+            old = {}
+        merged, closed, asked = (dict(old[k]) if isinstance(old, dict) and isinstance(old.get(k), dict)
+                                 else {} for k in ("merged", "closed", "asked"))
+        for pr in prs:
+            if pr.get("mergedAt"):
+                merged[str(pr["number"])] = [int(pr["headRefName"].rpartition("-")[2]), pr["mergedAt"]]
+        for n in [n for n in closed if n in listed]:
+            del closed[n]  # A person opened it again.
+        done, now, lookups = {str(issue) for issue, _ in merged.values()}, time.time(), 0
+        closed = {n: at for n, at in closed.items() if n not in done}
+        gone = [n for n in tries.data if n.isdigit() and n not in listed and n not in done and n not in closed]
+        asked = {n: at for n, at in asked.items() if n in gone}
+        for n in gone:
+            if lookups >= FINISHED_LOOKUPS or now - asked.get(n, 0) < FINISHED_ASK_AGAIN:
+                continue
+            lookups += 1
+            issue = gh("issue", "view", n, "--json", "state,closedAt")
+            if issue["state"] != "CLOSED":  # A person took the label off.
+                asked[n] = int(now)
+                continue
+            found = [pr for pr in gh("pr", "list", "--state", "merged", "--head", f"agent/issue-{n}",
+                                     "--limit", "10", "--json", "number,mergedAt,isCrossRepository")
+                     if not pr["isCrossRepository"]]
+            if found:  # Older than the list of the last merged PRs.
+                merged[str(found[0]["number"])] = [int(n), found[0]["mergedAt"]]
+            else:
+                closed[n] = issue["closedAt"]
+        new = {"v": 1, "merged": merged, "closed": closed, "asked": asked}
+        if new != old:
+            tmp = path.with_name(f".agent-finished.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(new))
+            os.replace(tmp, path)
+    except Exception as exc:
+        print(f"agent-worker: could not store the finished issues ({type(exc).__name__})", file=sys.stderr)
+
+
 def try_lock(path: Path):
     """An open, exclusively locked file, or None when another process holds it."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -761,20 +815,23 @@ def announce_queued(later: list, ahead: int, base: str, maximum: int, tries: Tri
         tries.update(change)
 
 
-def close_merged(issues: list, base: str, merged: dict) -> set[str]:
-    """Close listed issues whose worker PR merged into base. Never fails the tick."""
+def close_merged(issues: list, base: str, merged: dict) -> tuple[set[str], list | None]:
+    """Close listed issues whose worker PR merged into base. Never fails the tick.
+    Returns them, and the last merged worker PRs (None if gh failed)."""
     try:
         prs = gh("pr", "list", "--state", "merged", *(() if rounds_on else ("--base", base)),
                  "--limit", "100",
-                 "--json", "number,headRefName,baseRefName,isCrossRepository")
+                 "--json", "number,headRefName,baseRefName,isCrossRepository,mergedAt")
     except Exception:
         print("agent-worker: could not list merged PRs; no issue closed", file=sys.stderr)
-        return set()
+        return set(), None
     done: dict[str, tuple[int, str]] = {}
+    ours = []
     for pr in prs:
         m = re.fullmatch(r"agent/issue-(\d+)", str(pr.get("headRefName", "")))
         if m and not pr.get("isCrossRepository") and into(pr.get("baseRefName", base), base):
             ref = pr.get("baseRefName", base)
+            ours.append(pr)
             done.setdefault(m[1], (pr["number"], ref))
             merged.setdefault((m[0], ref), []).append(pr)  # Positives only: the list is capped.
     closed, attempts = set(), 0
@@ -796,7 +853,7 @@ def close_merged(issues: list, base: str, merged: dict) -> set[str]:
         stale = tuple(name for name in (RUNNING, NEEDS_HUMAN) if name in names)
         if stale and ensure_labels():
             labels(n, remove=stale)
-    return closed
+    return closed, ours
 
 
 class Did:
@@ -821,6 +878,7 @@ class Did:
         self.before: dict[str, int] | None = None  # the tokens before the agent that runs now
         self.first_gate: str | None = None
         self.gate_kind: str | None = None
+        self.asked = False  # this run put the needs-human label on its issue or PR
         self.result: tuple[str, str] | None = None
         self.on_error: tuple[str, str] | None = None  # the pair if the next step raises
         self.seconds: dict[str, float] = {}
@@ -896,7 +954,7 @@ class Did:
         result, reason = self.result if self.closed and self.result else (None, None)
         return {"v": 1, "job": self.job, "result": result, "reason": reason, "issue": self.issue,
                 "pr": self.pr, "agents": self.agents, "models": sorted(self.models),
-                "first_gate": self.first_gate, "gate_kind": self.gate_kind, "tokens": self.tokens,
+                "first_gate": self.first_gate, "gate_kind": self.gate_kind, "asked": self.asked, "tokens": self.tokens,
                 "phases": {k: round(v, 1) for k, v in self.seconds.items()}}
 
 
@@ -1101,6 +1159,7 @@ class Status:
             time.sleep(time_left(0.25))
         # A failed label write is not a person's removal granting another try.
         if human and changed:
+            did.asked = True
             park(self.n, self.tries)
         if term_at is not None:
             outcome = "worker terminated"
@@ -1821,6 +1880,7 @@ class MergeStatus(Status):
             return
         ensure_labels()
         if labels(self.n, (NEEDS_HUMAN,), force=True):
+            did.asked = True
             self._set(0)  # Without the label, the next tick tries again.
         else:
             forget_merge(self.n, self.tries)
@@ -2443,6 +2503,7 @@ class RoundStatus(MergeStatus):
         self.open_pr(f"A person must act: {outcome}.")
         if not label_pr(self.n, NEEDS_HUMAN):
             return  # The next tick tries again.
+        did.asked = True
         self._set(0)
         mention = " ".join(f"@{login}" for login in notify)
         comment(self.n, (f"{mention} " if mention else "")
@@ -2597,7 +2658,7 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
     did.on_error = ("pr_open", "merge_waits")
     number = status.pr
     if for_a_person(str(number), number, target, head, tries, auto):
-        label_pr(str(number), NEEDS_HUMAN)
+        did.asked = label_pr(str(number), NEEDS_HUMAN)
         status.succeeded = True
         job.outcome = "the gate passed; a person must merge it"
         did.end("pr_open", "person_must_merge")
@@ -2702,11 +2763,13 @@ def main() -> int:
         merged: dict = {}  # (head, base or None) -> merged PRs, for this tick only
         every = issues
         issues = [i for i in issues if str(i["number"]) not in deferred]
-        closed = close_merged(issues, base, merged) if house else set()
+        closed, landed = close_merged(issues, base, merged) if house else (set(), None)
         if house:
             note_needs_human(every, closed, tries)
         issues = [i for i in issues if str(i["number"]) not in closed]
         listed = {str(i["number"]) for i in issues} | deferred
+        if house:
+            note_finished(common, landed, listed, tries)
         for record in ("_waiting", "_queued", "_merge"):
             if house and any(n not in listed for n in tries.get(record, {})):
                 tries.update(lambda t, record=record: t.__setitem__(

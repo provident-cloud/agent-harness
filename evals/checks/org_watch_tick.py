@@ -888,7 +888,7 @@ if os.environ.get("TEST_END") == "term":
           str(list(status_dir.iterdir())))
     # What the run did: `work` on the row.
     did = {"v": 1, "job": "issue", "result": "pr_open", "reason": "opened", "issue": 21, "pr": 32,
-           "agents": 1, "models": ["acme-large-1"], "first_gate": "pass", "gate_kind": "gate",
+           "agents": 1, "models": ["acme-large-1"], "first_gate": "pass", "gate_kind": "gate", "asked": False,
            "tokens": {"input": 1, "output": 2, "cache_read": 3, "cache_write": 4},
            "phases": {"setup": 5, "agent": 600}}
 

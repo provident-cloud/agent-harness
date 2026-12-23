@@ -20,7 +20,7 @@ The budget never reads it. It holds numbers and fixed words only.
 
 ```json
 {"v": 1, "job": "issue", "result": "pr_open", "reason": "opened", "issue": 21, "pr": 32,
- "agents": 2, "models": ["example-model"], "first_gate": "fail", "gate_kind": "gate",
+ "agents": 2, "models": ["example-model"], "first_gate": "fail", "gate_kind": "gate", "asked": false,
  "tokens": {"input": 200, "output": 2000, "cache_read": 70000, "cache_write": 3000},
  "phases": {"setup": 5, "agent": 900, "gate_wait": 60, "gate": 300, "push": 4}}
 ```
@@ -33,6 +33,8 @@ The budget never reads it. It holds numbers and fixed words only.
 - `phases`: seconds in each phase of `agent_sessions.PHASES`. A phase that did not run is absent.
 - `first_gate`: `pass`, `fail` or null (no gate ran). Only the first gate or check of the run.
 - `gate_kind`: `gate`, `check` or null.
+- `asked`: true when this run put the needs-human label on its issue or PR. A run that was
+  KILLed cannot do it; a later tick adds that label, and no row says so.
 - `no_gate_time`: no time was left to run the gate, so it did not run.
 - `unknown_exit`: the worker gave no result. It died, or its code has a way out that sets none.
 - `killed`: watch-tick ended the run. It wins over the worker's own result, also when the PR was
@@ -67,7 +69,8 @@ Python 3.11+, standard library only.
 class Journal:
     def __init__(self, path: Path): ...
     def poll(self) -> None: ...
-    def history(self, now: datetime, tz: tzinfo) -> dict: ...   # expected.json
+    def history(self, now: datetime, tz: tzinfo, finished: dict | None = None) -> dict: ...
+        # expected.json, with no `finished`
 
 def prometheus(snapshot: dict) -> str: ...
 ```
@@ -83,7 +86,13 @@ What the numbers mean:
 - `flow.worked`: attempts with `job` `issue`. `opened`: those with `merged` or `pr_open`.
 - `flow.merged`: different (`repo`, `merged.pr`) pairs, without rows whose `job` is `round`. Those
   count in `rounds_landed`. A pair belongs to the time of its first row. An old row has no `job`
-  and counts as `merged`.
+  and counts as `merged`. The merged PRs in `finished` that are in no row count too, at their merge
+  time: a person merged them, or another machine did.
+- `flow.finished_7d`: `worker` and `person` split those merges; `closed` counts issues that a worker
+  tried and that were closed with no merged worker PR. `unknown_repos` have no list. Null without
+  `finished`. These are counts and no success rate: open issues are not in them.
+- `quality.first_gate.repaired`: attempts whose first gate failed and that ended `merged` or `pr_open`.
+- `quality.stops`: attempts of any job with `asked`, by reason, most first.
 - `recorded` of a day: `no` when it has unrecorded rows and no attempt, `partial` with both, else
   `yes`. On a `no` day, `worked`, `opened` and the phase means are null. `merged` and cost are real.
 - `bottlenecks`: over attempts, of any job, with more than 0 s of agent or gate. Means divide by
@@ -117,6 +126,10 @@ collector and the settings. Times are ISO 8601 with an offset.
 - `needs_person` comes from two keys of a repo's `agent-tries.json`, which the worker writes at each
   tick: `_needs_human` (numbers of the open issues with the label) and `_held` (round -> PR). Without
   the first key the repo is in `people_unknown`.
+- `finished` comes from `agent-finished.json` next to it, which the worker's housekeeping keeps:
+  `{"v": 1, "merged": {"<pr>": [<issue>, "<merged at>"]}, "closed": {"<issue>": "<closed at>"},
+  "asked": {"<issue>": <epoch>}}`. `asked` is when GitHub last said that a delisted issue is open.
+  It covers the worker's branches (`agent/issue-N`). No decision reads it.
 - `run_limit_s` and the slot totals are null when the settings cannot be read.
 - `now.agents`: worker runs that work on something. Polls are only in `now.polling`. `title` can be
   null. `phases` holds the seconds so far, with the phase that runs now.

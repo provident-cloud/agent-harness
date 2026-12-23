@@ -97,6 +97,25 @@ def commit(root: Path) -> str | None:
     return p.stdout.strip() or None
 
 
+def finished(git: Path) -> dict | None:
+    """The merged worker PRs and the closed issues that the worker keeps, for history().
+    None when there is no list to read."""
+    data = read_json(git / "agent-finished.json")
+    if not data or not all(isinstance(data.get(k), dict) for k in ("merged", "closed")):
+        return None
+
+    def when(value: object) -> datetime | None:
+        try:
+            at = datetime.fromisoformat(value)  # type: ignore[arg-type]
+            return at if at.tzinfo and 2000 < at.year < 9000 else None
+        except (TypeError, ValueError):
+            return None
+    merged = {int(pr): when(v[1]) for pr, v in data["merged"].items()
+              if re.fullmatch(r"[1-9][0-9]{0,9}", pr) and isinstance(v, list) and len(v) == 2}
+    return dict(merged={pr: at for pr, at in merged.items() if at},
+                closed=[at for at in map(when, data["closed"].values()) if at])
+
+
 class Factory:
     """Builds the snapshot of evals/fixtures/dashboard/CONTRACT.md, section 3."""
 
@@ -212,7 +231,6 @@ class Factory:
 
     def build(self, now: datetime) -> dict:
         self.journal.poll()
-        history = self.journal.history(now, self.zone)
         team, settings, readable = self.settings()
         epoch = now.timestamp()
         sessions = self.sessions.snapshot()
@@ -220,6 +238,7 @@ class Factory:
         live = Counter({(a.repo, a.lane) for a in sessions if a.lane is not None})
         used = Counter(repo for repo, _ in live)
         repos, held = self.repos(settings) if settings.enabled else ([], [])
+        history = self.journal.history(now, self.zone, {r["name"]: finished(r["git"]) for r in repos if r["standard"]})
         stopped = (self.org / "STOP").exists()
 
         attention, lanes = [], []

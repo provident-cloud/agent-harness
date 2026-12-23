@@ -449,8 +449,17 @@ function flowSection(c) {
       h("tbody", null, repos.map((r) => h("tr", null, h("th", { scope: "row" }, r.repo ?? "?"),
         [r.worked, r.opened, r.merged].map((v) => h("td", { class: "r num" }, isNum(v) ? count(v) : "?")),
         h("td", { class: "in" }, sparkline(c, r, days, most)))))),
-    h("p", { class: "mut sm mt2" }, "Merged is merged by the worker. A merge by a person is not in these numbers.",
+    h("p", { class: "mut sm mt2" }, finishedText(flow.finished_7d),
       rounds > 0 && ` ${plural(rounds, "build round")} landed in ${plural(days.length, "day")}.`));
+}
+
+/* Who merged, and what ended without a merge. */
+function finishedText(f) {
+  if (!isNum(f?.worker) || !isNum(f.person)) return "Merged is merged by the worker. A merge by a person is not in these numbers.";
+  const unknown = list(f.unknown_repos);
+  return [`Last 7 days: ${count(f.worker)} PRs merged by the worker, ${count(f.person)} by a person.`,
+    isNum(f.closed) && f.closed > 0 && ` ${plural(f.closed, "issue")} closed with no merged PR.`,
+    unknown.length > 0 && ` Merges by a person are not known yet in ${unknown.join(", ")}.`].filter(Boolean).join("");
 }
 
 function sparkline(c, repo, days, most) {
@@ -545,7 +554,12 @@ function qualitySection(c) {
       h("span", null, `${count(q.errors)} of ${count(q.all_attempts)}`)],
     isNum(gate?.passed) && gate.ran > 0 && [h("span", null, "First gate passed"),
       h("span", null, `${count(gate.passed)} of ${count(gate.ran)}, ${Math.round((100 * gate.passed) / gate.ran)}%`)],
-    lost && [h("span", null, "Runs with no recorded result"), h("span", null, count(q.unrecorded))]);
+    isNum(gate?.repaired) && gate.ran > gate.passed && [h("span", null, "First gate failed, and the same run fixed it"),
+      h("span", null, `${count(gate.repaired)} of ${count(gate.ran - gate.passed)}`)],
+    lost && [h("span", null, "Runs with no recorded result"), h("span", null, count(q.unrecorded))],
+    list(q.stops).length > 0 && [h("b", null, "Runs that asked for a person"),
+      h("b", null, count(sum(list(q.stops).map((r) => r.count)))),
+      list(q.stops).map((r) => [h("span", null, words(r.code)), h("span", null, count(r.count))])]);
   if (q.attempts === 0) {
     return section("Quality", aside, lost
       ? notRecorded("Results are not recorded", "The run journal does not say how these runs ended.")

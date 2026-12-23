@@ -92,6 +92,14 @@ expect(has(page, "a?", "b$0.00"), "an unknown cost is not $0.00", page.text);
 page = await show([snap((s) => { s.now.run_slots.total = s.now.gate_slots.total = s.now.run_limit_s = null; })]);
 expect(!page.text.includes("of null") && !page.text.includes("limitT"), "unknown limits are left out", page.text);
 
+expect(has(await show([snap()]), "by a person", "2 issues closed with no merged PR", "the same run fixed it", "7 of 12",
+  "Runs that asked for a person"), "finished issues, repaired gates and stops");
+page = await show([snap((s) => { s.flow.finished_7d = null; s.quality.stops = []; delete s.quality.first_gate.repaired; })]);
+expect(has(page, "A merge by a person is not in these numbers") && !has(page, "Runs that asked") && !has(page, "same run fixed"),
+  "without that data the page says so");
+page = await show([snap((s) => { s.flow.finished_7d.unknown_repos = ["x-repo"]; })]);
+expect(has(page, "not known yet in x-repo"), "a repo with no list is named");
+
 const evil = "<img src=x onerror=alert(1)>";
 page = await show([snap((s) => { s.now.agents[0].title = evil; s.team = evil; s.flow.repos[0].repo = evil; })]);
 expect(has(page, evil) && page.all("img").length === 0, "hostile text stays text");

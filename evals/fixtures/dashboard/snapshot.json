@@ -425,7 +425,13 @@
      3
     ]
    }
-  ]
+  ],
+  "finished_7d": {
+   "worker": 30,
+   "person": 6,
+   "closed": 2,
+   "unknown_repos": []
+  }
  },
  "bottlenecks": {
   "days": [
@@ -505,7 +511,8 @@
   "errors": 5,
   "first_gate": {
    "passed": 38,
-   "ran": 50
+   "ran": 50,
+   "repaired": 7
   },
   "usage_limited": 3,
   "unrecorded": 0,
@@ -536,6 +543,16 @@
    },
    {
     "code": "no_gate_slot",
+    "count": 1
+   }
+  ],
+  "stops": [
+   {
+    "code": "gate_failed",
+    "count": 3
+   },
+   {
+    "code": "agent_timeout",
     "count": 1
    }
   ]
