@@ -120,6 +120,13 @@ checks:
       outage revokes trust that only needed re-checking.
     timeout: 600
 
+  - id: run-record
+    run: python3 -I "$HARNESS_ROOT/evals/checks/run_record.py"
+    trap: >
+      A file that the agent can write puts text, a wrong word or a wrong number
+      into the run journal, blocks the tick, or loses the run's row.
+    timeout: 120
+
   - id: org-watch-tick
     run: python3 -I "$HARNESS_ROOT/evals/checks/org_watch_tick.py"
     trap: >

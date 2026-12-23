@@ -33,6 +33,12 @@ The budget never reads it. It holds numbers and fixed words only.
 - `phases`: seconds in each phase of `agent_sessions.PHASES`. A phase that did not run is absent.
 - `first_gate`: `pass`, `fail` or null (no gate ran). Only the first gate or check of the run.
 - `gate_kind`: `gate`, `check` or null.
+- `no_gate_time`: no time was left to run the gate, so it did not run.
+- `unknown_exit`: the worker gave no result. It died, or its code has a way out that sets none.
+- `killed`: watch-tick ended the run. It wins over the worker's own result, also when the PR was
+  already merged: `merged` on the row says so.
+- A field that is absent was not valid. Read it as null, never as 0. A row whose record has a bad
+  `result` or `reason` has no `work`.
 
 | `result` | Attempt | `reason` |
 |---|---|---|
@@ -42,7 +48,7 @@ The budget never reads it. It holds numbers and fixed words only.
 | `base_red` | yes | `base_failed` |
 | `needs_person` | yes | `no_change`, `gate_edited`, `gate_changed_tree`, `merge_unfinished`, `merge_rejected`, `round_conflict`, `history_changed`, `time_too_short` |
 | `agent_error` | yes | `agent_failed`, `agent_timeout`, `unreadable_result` |
-| `infra_error` | yes | `setup`, `push_failed`, `pr_failed`, `merge_call_failed`, `github_refused`, `error` |
+| `infra_error` | yes | `setup`, `push_failed`, `pr_failed`, `merge_call_failed`, `github_refused`, `no_gate_time`, `unknown_exit`, `error` |
 | `killed` | yes | `timeout`, `stopped` |
 | `no_slot` | yes | `no_gate_slot` |
 | `deferred` | no | `usage_limit`, `base_moved`, `pr_changed`, `merge_busy`, `person_took_it` |
