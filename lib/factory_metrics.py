@@ -94,6 +94,9 @@ class Journal:
         self.offset = self.size = self.bad_lines = 0
         self.hours = defaultdict(Hour)
         self.merges = {}
+        self.last_tick = {}    # repo -> time of its newest row
+        self.last_issue = {}   # (repo, issue) -> its newest attempt
+        self.last_run = None   # the newest attempt of all
         self.recorded = self.last = self.old_last = self.floor = None
         self.compacted_at = self.zone = None
 
@@ -149,6 +152,10 @@ class Journal:
         work = obj(row.get("work")) if outcome == "ran" else {}
         repo = row.get("repo")
         repo = repo if isinstance(repo, str) and repo else None
+        if repo and ts > self.last_tick.get(repo, 0):
+            self.last_tick[repo] = ts
+        if repo and work.get("result") in ATTEMPTS:
+            self._attempt(repo, ts, work)
         pr = obj(row.get("merged")).get("pr")
         merged = repo and type(pr) is int and pr > 0 and outcome == "ran"
         if merged:
@@ -223,6 +230,17 @@ class Journal:
             for k, n in zip(PHASES, durations):
                 add(ts, ("seconds", k), n)
             add(ts, ("wait", durations[1]))
+
+    def _attempt(self, repo, ts, work):
+        issue, pr = (n if type(n) is int and n > 0 else None for n in (work.get("issue"), work.get("pr")))
+        reason = work.get("reason")
+        reason = reason if isinstance(reason, str) and reason in REASONS | {"merged"} else None
+        run = dict(repo=repo, issue=issue, pr=pr, result=work["result"], reason=reason, at=ts)
+        if self.last_run is None or ts >= self.last_run["at"]:
+            self.last_run = run
+        old = self.last_issue.get((repo, issue))
+        if issue and (old is None or ts >= old["at"]):
+            self.last_issue[repo, issue] = run
 
     def history(self, now: datetime, tz: tzinfo) -> dict:
         end = stamp(now)

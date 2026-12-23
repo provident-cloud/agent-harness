@@ -1,0 +1,346 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyyaml"]
+# ///
+"""A local page that shows the agent factory: what runs, what it did, what it cost.
+
+    bin/dashboard               serve http://127.0.0.1:4180 until Ctrl-C
+    bin/dashboard --port 4190   on another port
+    bin/dashboard --json        print the same data once, for a script
+
+  /            the dashboard         /setup     what is set up on this machine
+  /metrics     Prometheus text       /api/snapshot   the data of the page
+
+It only looks. It answers GET only, changes no file, takes no lock and stops nothing.
+It listens on this machine only, and there is no option to change that: the page
+shows repo names and issue titles, and has no login.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from collections import Counter
+from datetime import datetime, timezone, tzinfo
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import agent_sessions  # noqa: E402
+import factory_metrics  # noqa: E402
+import factory_setup  # noqa: E402
+import harness_lib as h  # noqa: E402
+
+HOST = "127.0.0.1"
+PORT = 4180
+REFRESH_SECS = 10
+SETUP_SECS = 60
+USAGE_PAUSE_SECS = 30 * 60   # bin/agent-worker's USAGE_PAUSE
+PAGE = Path(__file__).resolve().parent.parent / "dashboard"
+FILES = {"/": ("index.html", "text/html"), "/setup": ("index.html", "text/html"),
+         "/app.css": ("app.css", "text/css"), "/app.js": ("app.js", "text/javascript")}
+POLICY = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+          "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+# The worker's own prompts name the issue like this.
+TITLE = re.compile(r"GitHub issue #(\d+) \((.+?)\)(?:\. Read|, open as|;)")
+
+
+def local_zone() -> tuple[str, tzinfo]:
+    for name in (os.environ.get("TZ", ""), os.path.realpath("/etc/localtime").partition("zoneinfo/")[2]):
+        try:
+            if name:
+                return name, ZoneInfo(name)
+        except (OSError, ValueError):  # ZoneInfoNotFoundError is a KeyError
+            continue
+        except KeyError:
+            continue
+    now = datetime.now().astimezone()
+    return str(now.tzname()), now.tzinfo or timezone.utc
+
+
+def read_json(path: Path) -> dict:
+    """{} when the file is absent or is just being replaced."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def commit(root: Path) -> str | None:
+    p = subprocess.run(["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+                       capture_output=True, text=True, timeout=10, check=False)
+    return p.stdout.strip() or None
+
+
+class Factory:
+    """Builds the snapshot of evals/fixtures/dashboard/CONTRACT.md, section 3."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.org = root / "var" / "org-watch"
+        self.journal = factory_metrics.Journal(self.org / "runs.jsonl")
+        self.sessions = agent_sessions.Collector(root)
+        self.zone_name, self.zone = local_zone()
+        self.commit = commit(root)
+        self.titles: dict[tuple[str, int], str] = {}
+        self.setup: tuple[float, dict] = (float("-inf"), {})
+        self.lock = threading.Lock()
+        self.last: dict | None = None
+        self.built = float("-inf")
+        self.problem = ""
+        self.config_warned = False
+
+    def snapshot(self) -> dict | None:
+        """The data now, or the last good data with `stale`. Its generated_at stays the
+        time of that data. None: there was never any."""
+        with self.lock:  # Many open pages cause one read.
+            if time.monotonic() - self.built >= REFRESH_SECS / 2:
+                try:
+                    self.last, problem = self.build(datetime.now(timezone.utc)), ""
+                except Exception as exc:  # noqa: BLE001 -- the page must say that it is stale
+                    problem = f"{type(exc).__name__}: {exc}"
+                    self.last = {**self.last, "stale": True} if self.last else None
+                if problem != self.problem and problem:
+                    h.warn(f"dashboard: no new data ({problem})")
+                self.problem, self.built = problem, time.monotonic()
+            return self.last
+
+    def iso(self, seconds: float) -> str:
+        return datetime.fromtimestamp(seconds, self.zone).isoformat(timespec="seconds")
+
+    def settings(self) -> tuple[str, h.OrgWatchSettings, bool]:
+        """(team, settings, readable). A broken config must not hide the running agents."""
+        try:
+            cfg = h.load_config(required=False)
+            return str(cfg.team), h.org_watch_settings(cfg), True
+        except Exception as exc:  # noqa: BLE001 -- YAML errors have many types
+            if not self.config_warned:
+                h.warn(f"dashboard: cannot read config/harness.yaml ({type(exc).__name__})")
+                self.config_warned = True
+            return "unknown", h.OrgWatchSettings(), False
+
+    def repos(self, settings: h.OrgWatchSettings) -> list[dict]:
+        """The trusted repos that org watch runs, by name."""
+        found = []
+        for rec in (read_json(self.org / "state.json").get("repos") or {}).values():
+            if not isinstance(rec, dict) or rec.get("state") != "trusted" or not isinstance(rec.get("name"), str):
+                continue
+            policy = (rec.get("key1") or {}).get("policy") or {}
+            try:
+                worker = h.worker_of(policy)
+                lanes = h.worker_lanes(settings, policy) if worker["kind"] == "standard" else 1
+            except (h.HarnessError, AttributeError):
+                worker, lanes = {"kind": "script", "rounds": ""}, 1
+            found.append(dict(name=rec["name"], lanes=lanes, rounds=bool(worker.get("rounds")),
+                              git=Path(str(rec.get("path") or "/nonexistent")) / ".git"))
+        return sorted(found, key=lambda r: r["name"])
+
+    def runs(self, sessions: list, now: float) -> list[dict]:
+        """One row for each live worker run that works on something, oldest first."""
+        rows: dict[tuple, dict] = {}
+        for a in sessions:
+            if a.lane is None or a.phase in ("select", "") and a.kind == "-":
+                continue  # no worker run, or it only looks for work
+            title = TITLE.search(a.task or "")
+            if title and int(title[1]) == a.issue:
+                self.titles[a.repo, a.issue] = title[2]
+            phase = a.phase or "agent"
+            since = a.phase_since or a.started
+            phases = {k: round(v, 1) for k, v in a.phases.items()}
+            phases[phase] = round(phases.get(phase, 0) + max(0.0, now - since), 1)
+            rows[a.repo, a.lane] = dict(
+                repo=a.repo, issue=a.issue, pr=a.pr, title=None, lane=a.lane, phase=phase,
+                phase_since=self.iso(since), started=self.iso(a.run_started or a.started), phases=phases)
+        self.titles = {k: v for k, v in self.titles.items() if any((r["repo"], r["issue"]) == k for r in rows.values())}
+        for r in rows.values():
+            r["title"] = self.titles.get((r["repo"], r["issue"]))
+        return sorted(rows.values(), key=lambda r: (r["started"], r["repo"], r["lane"]))
+
+    def needs_person(self, repos: list[dict]) -> list[dict]:
+        """What the workers parked, from their own local files. GitHub has the labels; a
+        label that a person removed is seen at the repo's next tick."""
+        items = []
+        for repo in repos:
+            tries = read_json(repo["git"] / "agent-tries.json")
+            for n in tries.get("_parked") or []:
+                if str(n).isdigit():
+                    last = self.journal.last_issue.get((repo["name"], int(n))) or {}
+                    items.append(dict(repo=repo["name"], issue=int(n), pr=last.get("pr"), reason=last.get("reason")))
+            held = tries.get("_held")
+            for pr in (held.values() if isinstance(held, dict) else ()):
+                if type(pr) is int:
+                    items.append(dict(repo=repo["name"], issue=None, pr=pr, reason="person_must_merge"))
+        return items
+
+    def build(self, now: datetime) -> dict:
+        self.journal.poll()
+        history = self.journal.history(now, self.zone)
+        team, settings, readable = self.settings()
+        epoch = now.timestamp()
+        sessions = self.sessions.snapshot()
+        agents = self.runs(sessions, epoch)
+        live = Counter({(a.repo, a.lane) for a in sessions if a.lane is not None})
+        used = Counter(repo for repo, _ in live)
+        repos = self.repos(settings) if settings.enabled else []
+        stopped = (self.org / "STOP").exists()
+
+        attention, lanes = [], []
+        if items := self.needs_person(repos):
+            attention.append(dict(kind="needs_person", items=items))
+        stale, paused, due = [], [], []
+        for repo in repos:
+            name, state = repo["name"], "ok"
+            tick = self.journal.last_tick.get(name)
+            tick = tick / 1e6 if tick else None
+            try:
+                until = (repo["git"] / "agent-usage-pause").stat().st_mtime + USAGE_PAUSE_SECS
+            except OSError:
+                until = 0
+            if stopped:
+                state = "off"
+            elif until > epoch:
+                state = "paused"
+                paused.append(dict(kind="usage_pause", repo=name, until=self.iso(until)))
+            elif not used[name] and (tick is None or epoch - tick > 3 * settings.worker_interval):
+                state = "stale"
+                stale.append(dict(kind="stale_watch", repo=name, last_tick_at=self.iso(tick) if tick else None,
+                                  interval_s=settings.worker_interval, command="bin/org-watch status"))
+            elif tick and tick + settings.worker_interval > epoch:
+                due.append(tick + settings.worker_interval)
+            lanes.append(dict(repo=name, used=used[name], total=repo["lanes"], state=state))
+        attention += stale + paused
+        if stopped and settings.enabled:
+            attention.insert(0, dict(kind="stopped", command="bin/org-watch on"))
+        if not readable:
+            attention.insert(0, dict(kind="config_error", command="bin/org-watch status"))
+        if unknown := history["spend"]["unknown_cost_runs_7d"]:
+            attention.append(dict(kind="unknown_cost", runs=unknown))
+        if settings.enabled and not settings.limits.daily_budget:
+            attention.append(dict(kind="budget_off"))
+
+        # In a repo with build rounds an issue run does the short check, which takes no gate slot.
+        rounds = {r["name"] for r in repos if r["rounds"]}
+        gates = sum(a["phase"] == "gate" and not (a["repo"] in rounds and a["issue"]) for a in agents)
+        last = self.journal.last_run
+        others = Counter("delegated" if a.started_by == "delegate" else "interactive" if not a.headless else "other"
+                         for a in sessions if a.lane is None)
+        if time.monotonic() - self.setup[0] > SETUP_SECS:
+            self.setup = time.monotonic(), factory_setup.setup(self.root, now)
+        return dict(
+            v=1, generated_at=self.iso(epoch), timezone=self.zone_name, team=team, commit=self.commit,
+            refresh_s=REFRESH_SECS, stale=False, attention=attention,
+            now=dict(agents=agents, polling=len(live) - len(agents),
+                     others={k: others[k] for k in ("delegated", "interactive", "other")},
+                     run_limit_s=settings.worker_timeout,
+                     run_slots=dict(used=len(live), total=settings.limits.max_concurrent_ticks),
+                     gate_slots=dict(used=gates, total=settings.limits.max_concurrent_gates), lanes=lanes,
+                     last_run={**last, "at": self.iso(last["at"] / 1e6)} if last else None,
+                     next_tick_at=self.iso(min(due)) if due else None),
+            **history, setup=self.setup[1])
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version, sys_version = "agent-factory", ""
+    timeout = 20
+    factory: Factory
+    hosts: frozenset[str]
+
+    def reply(self, code: int, body: bytes, kind: str = "text/plain", **headers: str) -> None:
+        self.send_response(code)
+        for name, value in {
+                "Content-Type": f"{kind}; charset=utf-8", "Content-Length": str(len(body)),
+                "Cache-Control": "no-store", "Content-Security-Policy": POLICY,
+                "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+                "Cross-Origin-Resource-Policy": "same-origin", **headers}.items():
+            self.send_header(name, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        # Another site can point its own name at 127.0.0.1 and read the answers (DNS
+        # rebinding). Its requests carry that name here.
+        if self.headers.get_all("Host") not in [[host] for host in self.hosts]:
+            return self.reply(403, b"wrong Host header\n")
+        path = self.path.partition("?")[0]
+        if path in FILES:
+            name, kind = FILES[path]
+            try:
+                return self.reply(200, (PAGE / name).read_bytes(), kind)
+            except OSError:
+                return self.reply(500, b"the page file is missing\n")
+        if path not in ("/api/snapshot", "/metrics"):
+            return self.reply(404, b"not found\n")
+        data = self.factory.snapshot()
+        if data is None:
+            return self.reply(503, b"no data yet; the terminal shows why\n")
+        if path == "/metrics":
+            return self.reply(200, factory_metrics.prometheus(data).encode(), "text/plain; version=0.0.4")
+        return self.reply(200, json.dumps(data, allow_nan=False).encode(), "application/json")
+
+    do_HEAD = do_GET
+
+    def refuse(self) -> None:
+        self.close_connection = True  # the body is not read
+        self.reply(405, b"read-only\n", Allow="GET, HEAD")
+
+    do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = refuse
+
+    def log_message(self, *args: object) -> None:
+        pass  # a request each 10 s would hide the warnings
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):  # a closed tab is normal
+            super().handle_error(request, client_address)
+
+
+def make_server(factory: Factory, port: int) -> Server:
+    handler = type("Bound", (Handler,), {"factory": factory})
+    server = Server((HOST, port), handler)
+    port = server.server_address[1]
+    handler.hosts = frozenset({f"{HOST}:{port}", f"localhost:{port}"})
+    return server
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="dashboard", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--port", type=int, default=PORT, help=f"port on {HOST} (default {PORT})")
+    p.add_argument("--json", action="store_true", help="print the data once and exit")
+    args = p.parse_args(argv)
+    factory = Factory(h.harness_root())
+    if args.json:
+        data = factory.snapshot()
+        if data is None:
+            return 1
+        print(json.dumps(data, indent=1, allow_nan=False))
+        return 0
+    try:
+        server = make_server(factory, args.port)
+    except (OSError, OverflowError) as exc:
+        h.error(f"cannot listen on {HOST}:{args.port} ({exc}); try --port")
+        return 1
+    h.ok(f"dashboard: http://{HOST}:{server.server_address[1]}  (Ctrl-C stops it; the workers keep running)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -377,6 +377,11 @@ class Agent:
     pr: int | None = None        # the PR whose merge conflicts it resolves
     phase: str = ""              # a key of PHASES
     phase_since: float | None = None
+    # Only for a worker run. An agent process starts later than its run.
+    run_id: str = ""
+    lane: int | None = None
+    run_started: float | None = None
+    phases: dict[str, float] = field(default_factory=dict)  # seconds in each phase that ended
 
 
 @dataclass
@@ -474,9 +479,11 @@ class Collector:
         return {r["pid"]: r for r in seen.values()
                 if r["pid"] in table and table[r["pid"]][1] == r["born"]}
 
-    def _phase(self, a: Agent, run_id: str) -> None:
-        """Fill in the issue and phase that bin/agent-worker wrote. Absent for a
-        repo's own poll script, and for a run that an older tick started."""
+    def _phase(self, a: Agent, run: dict) -> None:
+        """Fill in the run, and the issue and phase that bin/agent-worker wrote. Those are
+        absent for a repo's own poll script, and for a run that an older tick started."""
+        run_id = run["run_id"]
+        a.run_id, a.lane, a.run_started = run_id, run["lane"], run["born"]
         if not re.fullmatch(r"[0-9a-f]{32}", run_id):
             return
         try:
@@ -488,6 +495,9 @@ class Collector:
         except (OSError, ValueError, KeyError, TypeError):
             return
         a.phase, a.phase_since, a.issue, a.pr = rec["phase"], since, issue, pr
+        ended = rec.get("phases")
+        a.phases = {k: float(v) for k, v in (ended.items() if isinstance(ended, dict) else ())
+                    if k in PHASES and type(v) in (int, float) and 0 <= v < 1e7}
 
     def _processes(self, table: dict[int, tuple[int, float, str]]) -> list[tuple[Agent, dict]]:
         """(agent, Claude's session record) for each agent CLI process."""
@@ -528,7 +538,7 @@ class Collector:
                     with_agent.add(pid)
                     a.repo = clean(runs[pid]["repo"])
                     a.started_by = f"watch lane {runs[pid]['lane']}"
-                    self._phase(a, runs[pid]["run_id"])
+                    self._phase(a, runs[pid])
                     break
                 if pid not in table:
                     break
@@ -538,7 +548,7 @@ class Collector:
             if pid not in with_agent:
                 a = Agent(pid, "-", run["born"], f"watch lane {run['lane']}", True,
                           repo=clean(run["repo"]), state=NO_AGENT, step="setup, or the final gate")
-                self._phase(a, run["run_id"])
+                self._phase(a, run)
                 if a.phase:
                     a.state, a.step = PHASES[a.phase]
                     if a.pr:

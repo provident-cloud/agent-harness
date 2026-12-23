@@ -15,7 +15,8 @@ on planning, hard debugging, and cross-repo reasoning.
   compress, search, and draft. Frontier models reason and implement. If a task needs
   judgment, it goes to the frontier model.
 - **It is a template, not a product.** Fork it, run the wizard, keep your team's config
-  private. There is no service, no dashboard, and nothing to sign up for.
+  private. There is nothing to sign up for, and no data leaves your machine. An optional
+  local page (`bin/dashboard`) shows what the workers do.
 
 ## Quickstart
 
@@ -267,7 +268,9 @@ that were never re-computed.
   verifier — not before. (Frontier delegation via the delegate server is a different
   trade and exists today.)
 - **No more than two chat models + one embedding model** resident.
-- **No custom UI/dashboard.** Terminal output from `usage-report` is enough.
+- **No hosted dashboard, and no page that changes settings.** `bin/dashboard` is local and
+  read-only. An agent on the machine can reach a local port, so a page that edits limits or
+  trust would let it raise its own. For a team's Grafana there is `/metrics`.
 - **No mandatory context updates on every PR.** Friction-triggered only.
 - **No leaderboard.** Use [`bin/bench`](docs/BENCH.md) to choose a model for each offload job on your own cases.
 - **No plugin/config framework.** One `config/` dir and one overrides file. If genericity
@@ -351,6 +354,7 @@ proxy state.
 | `bin/sync-workspace` | Clone or pull every repo in `config/repos.yaml` as a sibling of this checkout. `--dry-run`, `--jobs N`, `--json`. |
 | `bin/add-repo` | Register one repo: append it to `config/repos.yaml` and `config/answers.yaml` (comments kept), then clone and index it. Branch and description from GitHub unless given. Refuses a repo org watch tracks. `--dry-run`, `--no-sync`. |
 | `bin/agents` | The live screen of every agent on this machine: repos, their agents (time running, state, last step), and one agent's log. Read-only. See [`docs/USING.md`](docs/USING.md#watching-the-agents-work). |
+| `bin/dashboard` | A local, read-only page: running agents, work done, results, cost, what needs a person, and a setup checklist. `--json` and `/metrics` for tools. See [`docs/USING.md`](docs/USING.md#watching-the-agents-work). |
 | `bin/local` | The aliases from your shell, outside any agent session: `summarize`, `draft`, `ask`, `search`, `index`, `models`, `health`, `delegate-check`. Plus `watch-sessions [-f]`: the live view of every headless `claude -p` / `codex exec` session a watch or `delegate` started (they print nothing until they exit). See [`docs/USING.md`](docs/USING.md#watching-the-agents-work). |
 | `bin/usage-report` | Token totals for all three rungs: per-route and per-tool breakdown plus the fallback invocation count from `var/usage.jsonl`, frontier usage read from your Claude Code transcripts, and delegated spend read from your Codex rollouts. `--days N`, `--since DATE`, `--by-tool`, `--by-repo`, `--no-codex`, `--json`. |
 | `bin/bench` | Score summaries, action items and labels on cases in `config/bench/cases/`. A judge is optional for summaries. Print a routing recommendation for each job. See [`docs/BENCH.md`](docs/BENCH.md). |

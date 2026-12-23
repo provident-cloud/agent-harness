@@ -46,6 +46,11 @@
  ],
  "now": {
   "polling": 1,
+  "others": {
+   "delegated": 1,
+   "interactive": 2,
+   "other": 0
+  },
   "run_limit_s": 3600,
   "run_slots": {
    "used": 4,

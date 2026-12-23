@@ -104,11 +104,14 @@ Values that change down as well as up are gauges. A null value has no line.
 `blocked`, `polls`, `recorded_from`, `last_row_at` and `bad_lines`. The rest comes from the live
 collector and the settings. Times are ISO 8601 with an offset.
 
-- `attention`: in order of importance. `kind` is `needs_person`, `stale_watch`, `usage_pause`,
-  `unknown_cost` or `budget_off`.
-- `now.agents`: runs that work on something. Polls are only in `now.polling`. `title` can be null.
-- `stale`: true when the server cannot read new data. The page also decides this itself when its
-  own requests fail.
+- `attention`: in order of importance. `kind` is `config_error`, `stopped`, `needs_person`,
+  `stale_watch`, `usage_pause`, `unknown_cost` or `budget_off`. `unknown_cost` is for the 7 days.
+- `now.agents`: worker runs that work on something. Polls are only in `now.polling`. `title` can be
+  null. `phases` holds the seconds so far, with the phase that runs now.
+- `now.others`: agent sessions on this machine that no worker started.
+- `stale`: true when the server cannot read new data. Then all the rest, also `generated_at`, is the
+  last good data. The page also decides this itself when its own requests fail.
+- On a day with `recorded` `no`, `worked` and `opened` are null in `hours` and `repos` too.
 
 ## 4. `lib/factory_setup.py`
 

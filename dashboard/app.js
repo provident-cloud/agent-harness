@@ -268,6 +268,13 @@ const ATTENTION = {
     return ["t-yel", isNum(a.runs) ? `${plural(a.runs, "run")} without a cost` : "Runs without a cost",
       "The CLI reported no dollars for them, so the real spend can be higher."];
   },
+  config_error(a) {
+    return ["t-red", "The settings cannot be read",
+      ["Repos, limits and lanes are not known. This command shows the error.", a.command && [h("br"), h("code", null, a.command)]]];
+  },
+  stopped(a) {
+    return ["t-yel", "Workers are stopped", ["A person stopped them. No new run starts.", a.command && [h("br"), h("code", null, a.command)]]];
+  },
   budget_off() {
     return ["t-ink", "No daily budget", "No dollar limit stops the workers."];
   },
@@ -349,6 +356,12 @@ function idlePanel(c) {
       next < 0 ? `The next tick is in about ${wait(-next)}.` : "The next tick is due now."));
 }
 
+/* Agent sessions that no worker started, or "". */
+function others(x) {
+  const parts = ["delegated", "interactive", "other"].filter((k) => isNum(x?.[k]) && x[k] > 0).map((k) => `${count(x[k])} ${k}`);
+  return parts.length ? `Agent sessions outside the workers: ${parts.join(", ")}.` : "";
+}
+
 function nowSection(c) {
   const now = c.snap.now;
   if (!Array.isArray(now?.agents)) return section("Now", null, notRecorded("Not recorded", "The running agents are not known."));
@@ -367,7 +380,8 @@ function nowSection(c) {
           pips(l.used, l.total)]),
         polls && h("span", { class: "mut sm wide num" },
           `Last 24 hours: ${plural(polls.count, "idle poll")}, ${plural(polls.errors, "run")} with an error.`,
-          isNum(now.polling) && now.polling > 0 && ` Polls now: ${count(now.polling)}.`))));
+          isNum(now.polling) && now.polling > 0 && ` Polls now: ${count(now.polling)}.`),
+        others(now.others) && h("span", { class: "mut sm wide num" }, others(now.others)))));
 }
 
 const RECORDED_NOTE = { no: "Not recorded", partial: "Partly recorded" };

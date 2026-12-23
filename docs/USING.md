@@ -321,6 +321,26 @@ LAST is the time in that phase. `no agent` means the run does not say its phase,
 for example a repo's own poll script.
 It is read-only, and it takes no lock, so it can stay open.
 
+**The dashboard** is `bin/dashboard`: a local page with what runs now, the work done, the
+results, the cost and what needs a person. `/setup` lists what is set up on this machine.
+
+```sh
+bin/dashboard                # http://127.0.0.1:4180 until Ctrl-C
+bin/dashboard --port 4190    # another port
+bin/dashboard --json         # the same data, for a script
+```
+
+- It is read-only, takes no lock, and answers only on this machine.
+- **Success rate** counts issue runs that opened or merged a PR. The exit code is no success:
+  a red gate exits 0. Idle polls are counted apart.
+- **Merged** is merged by the worker. **Dollars** are what the CLI reports; on a subscription
+  the bill can differ. `?` marks a day with a run of unknown cost.
+- **Not recorded** means that the run journal does not have the number. It is not 0.
+- **Needs a person** comes from the workers' own local files. When you remove a label on
+  GitHub, the list follows at the repo's next tick.
+- `http://127.0.0.1:4180/metrics` gives the numbers as Prometheus text, for a collector on
+  this machine. The labels hold repo names, so think before you send them anywhere.
+
 **Or as text**, one command at a time:
 
 ```sh

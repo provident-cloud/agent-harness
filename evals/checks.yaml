@@ -239,3 +239,10 @@ checks:
       Dashboard setup checks change local state, reveal a secret, claim live
       health, or lose the rest of the checklist when one file is broken.
     timeout: 120
+
+  - id: dashboard
+    run: uv run --quiet --with pyyaml python -I "$HARNESS_ROOT/evals/checks/dashboard.py"
+    trap: >
+      The dashboard answers a page of another site, accepts a write, changes a
+      local file, shows old data as live, or counts an idle poll as an agent.
+    timeout: 120
