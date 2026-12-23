@@ -1,0 +1,741 @@
+{
+ "v": 1,
+ "generated_at": "2031-01-15T14:02:31-05:00",
+ "timezone": "America/New_York",
+ "team": "acme",
+ "commit": "0123abc",
+ "refresh_s": 10,
+ "stale": false,
+ "attention": [
+  {
+   "kind": "needs_person",
+   "items": [
+    {
+     "repo": "orders-api",
+     "issue": 218,
+     "pr": null,
+     "reason": "gate_failed"
+    },
+    {
+     "repo": "web-store",
+     "issue": 80,
+     "pr": 341,
+     "reason": "person_must_merge"
+    }
+   ]
+  },
+  {
+   "kind": "stale_watch",
+   "repo": "infra-tools",
+   "last_tick_at": "2031-01-15T13:15:00-05:00",
+   "interval_s": 300,
+   "command": "bin/org-watch status"
+  },
+  {
+   "kind": "usage_pause",
+   "repo": "docs-site",
+   "until": "2031-01-15T14:21:00-05:00"
+  },
+  {
+   "kind": "unknown_cost",
+   "runs": 2
+  },
+  {
+   "kind": "budget_off"
+  }
+ ],
+ "now": {
+  "polling": 1,
+  "run_limit_s": 3600,
+  "run_slots": {
+   "used": 4,
+   "total": 5
+  },
+  "gate_slots": {
+   "used": 1,
+   "total": 1
+  },
+  "agents": [
+   {
+    "repo": "orders-api",
+    "issue": 231,
+    "pr": null,
+    "title": "Add cursor paging to the order list",
+    "lane": 0,
+    "phase": "gate",
+    "phase_since": "2031-01-15T13:56:19-05:00",
+    "started": "2031-01-15T13:31:31-05:00",
+    "phases": {
+     "setup": 60,
+     "agent": 1248,
+     "gate_wait": 180,
+     "gate": 372
+    }
+   },
+   {
+    "repo": "orders-api",
+    "issue": 234,
+    "pr": null,
+    "title": "Return 409 on a duplicate refund",
+    "lane": 1,
+    "phase": "gate_wait",
+    "phase_since": "2031-01-15T13:57:51-05:00",
+    "started": "2031-01-15T13:40:31-05:00",
+    "phases": {
+     "setup": 60,
+     "agent": 980,
+     "gate_wait": 280
+    }
+   },
+   {
+    "repo": "web-store",
+    "issue": 87,
+    "pr": null,
+    "title": "Keep filters after a page reload",
+    "lane": 0,
+    "phase": "agent",
+    "phase_since": "2031-01-15T13:51:26-05:00",
+    "started": "2031-01-15T13:50:31-05:00",
+    "phases": {
+     "setup": 55,
+     "agent": 665
+    }
+   },
+   {
+    "repo": "web-store",
+    "issue": 90,
+    "pr": null,
+    "title": null,
+    "lane": 1,
+    "phase": "agent",
+    "phase_since": "2031-01-15T14:00:13-05:00",
+    "started": "2031-01-15T13:59:31-05:00",
+    "phases": {
+     "setup": 42,
+     "agent": 138
+    }
+   }
+  ],
+  "lanes": [
+   {
+    "repo": "orders-api",
+    "used": 2,
+    "total": 2,
+    "state": "ok"
+   },
+   {
+    "repo": "web-store",
+    "used": 2,
+    "total": 2,
+    "state": "ok"
+   },
+   {
+    "repo": "docs-site",
+    "used": 0,
+    "total": 1,
+    "state": "paused"
+   },
+   {
+    "repo": "infra-tools",
+    "used": 0,
+    "total": 1,
+    "state": "stale"
+   }
+  ],
+  "last_run": {
+   "repo": "web-store",
+   "issue": 86,
+   "result": "pr_open",
+   "reason": "opened",
+   "at": "2031-01-15T13:56:00-05:00"
+  },
+  "next_tick_at": "2031-01-15T14:06:00-05:00"
+ },
+ "recorded_from": "2031-01-02T09:00:00+00:00",
+ "last_row_at": "2031-01-15T14:02:20-05:00",
+ "bad_lines": 0,
+ "flow": {
+  "days": [
+   {
+    "date": "2031-01-09",
+    "recorded": "yes",
+    "worked": 8,
+    "opened": 7,
+    "merged": 6,
+    "rounds_landed": 0
+   },
+   {
+    "date": "2031-01-10",
+    "recorded": "yes",
+    "worked": 7,
+    "opened": 6,
+    "merged": 5,
+    "rounds_landed": 0
+   },
+   {
+    "date": "2031-01-11",
+    "recorded": "yes",
+    "worked": 3,
+    "opened": 2,
+    "merged": 2,
+    "rounds_landed": 0
+   },
+   {
+    "date": "2031-01-12",
+    "recorded": "yes",
+    "worked": 2,
+    "opened": 1,
+    "merged": 1,
+    "rounds_landed": 0
+   },
+   {
+    "date": "2031-01-13",
+    "recorded": "yes",
+    "worked": 8,
+    "opened": 7,
+    "merged": 6,
+    "rounds_landed": 0
+   },
+   {
+    "date": "2031-01-14",
+    "recorded": "yes",
+    "worked": 9,
+    "opened": 7,
+    "merged": 7,
+    "rounds_landed": 0
+   },
+   {
+    "date": "2031-01-15",
+    "recorded": "yes",
+    "worked": 18,
+    "opened": 11,
+    "merged": 9,
+    "rounds_landed": 0
+   }
+  ],
+  "hours": [
+   {
+    "hour": 0,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 1,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 2,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 3,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 4,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 5,
+    "worked": 1,
+    "opened": 1,
+    "merged": 0
+   },
+   {
+    "hour": 6,
+    "worked": 1,
+    "opened": 1,
+    "merged": 0
+   },
+   {
+    "hour": 7,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 8,
+    "worked": 3,
+    "opened": 1,
+    "merged": 1
+   },
+   {
+    "hour": 9,
+    "worked": 2,
+    "opened": 2,
+    "merged": 2
+   },
+   {
+    "hour": 10,
+    "worked": 3,
+    "opened": 2,
+    "merged": 1
+   },
+   {
+    "hour": 11,
+    "worked": 1,
+    "opened": 1,
+    "merged": 2
+   },
+   {
+    "hour": 12,
+    "worked": 1,
+    "opened": 1,
+    "merged": 1
+   },
+   {
+    "hour": 13,
+    "worked": 6,
+    "opened": 2,
+    "merged": 2
+   },
+   {
+    "hour": 14,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 15,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 16,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 17,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 18,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 19,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 20,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 21,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 22,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 23,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   }
+  ],
+  "repos": [
+   {
+    "repo": "docs-site",
+    "worked": 2,
+    "opened": 1,
+    "merged": 1,
+    "merged_days": [
+     1,
+     0,
+     1,
+     0,
+     0,
+     1,
+     1
+    ]
+   },
+   {
+    "repo": "infra-tools",
+    "worked": 1,
+    "opened": 1,
+    "merged": 1,
+    "merged_days": [
+     0,
+     1,
+     0,
+     0,
+     1,
+     1,
+     1
+    ]
+   },
+   {
+    "repo": "orders-api",
+    "worked": 8,
+    "opened": 4,
+    "merged": 4,
+    "merged_days": [
+     3,
+     2,
+     1,
+     0,
+     3,
+     3,
+     4
+    ]
+   },
+   {
+    "repo": "web-store",
+    "worked": 7,
+    "opened": 5,
+    "merged": 3,
+    "merged_days": [
+     2,
+     2,
+     0,
+     1,
+     2,
+     2,
+     3
+    ]
+   }
+  ]
+ },
+ "bottlenecks": {
+  "days": [
+   {
+    "date": "2031-01-09",
+    "recorded": "yes",
+    "runs": 8,
+    "agent_s": 1092.0,
+    "gate_wait_s": 120,
+    "gate_s": 768.0
+   },
+   {
+    "date": "2031-01-10",
+    "recorded": "yes",
+    "runs": 7,
+    "agent_s": 1146.0,
+    "gate_wait_s": 180,
+    "gate_s": 780
+   },
+   {
+    "date": "2031-01-11",
+    "recorded": "yes",
+    "runs": 3,
+    "agent_s": 1020,
+    "gate_wait_s": 0,
+    "gate_s": 720
+   },
+   {
+    "date": "2031-01-12",
+    "recorded": "yes",
+    "runs": 2,
+    "agent_s": 972.0,
+    "gate_wait_s": 0,
+    "gate_s": 708.0
+   },
+   {
+    "date": "2031-01-13",
+    "recorded": "yes",
+    "runs": 8,
+    "agent_s": 1200,
+    "gate_wait_s": 300,
+    "gate_s": 822.0
+   },
+   {
+    "date": "2031-01-14",
+    "recorded": "yes",
+    "runs": 9,
+    "agent_s": 1200,
+    "gate_wait_s": 420,
+    "gate_s": 822.0
+   },
+   {
+    "date": "2031-01-15",
+    "recorded": "yes",
+    "runs": 18,
+    "agent_s": 1260,
+    "gate_wait_s": 540,
+    "gate_s": 894.0
+   }
+  ],
+  "mean_7d": {
+   "runs": 55,
+   "agent_s": 1178.9,
+   "gate_wait_s": 329.5,
+   "gate_s": 822.7
+  },
+  "gate_wait": {
+   "today_mean_s": 540.0,
+   "median_s_7d": 190.0,
+   "p95_s_7d": 1260.0
+  }
+ },
+ "quality": {
+  "attempts": 55,
+  "opened": 41,
+  "all_attempts": 70,
+  "errors": 5,
+  "first_gate": {
+   "passed": 38,
+   "ran": 50
+  },
+  "usage_limited": 3,
+  "unrecorded": 0,
+  "reasons": [
+   {
+    "code": "opened",
+    "count": 41
+   },
+   {
+    "code": "gate_failed",
+    "count": 6
+   },
+   {
+    "code": "agent_timeout",
+    "count": 3
+   },
+   {
+    "code": "agent_failed",
+    "count": 2
+   },
+   {
+    "code": "gate_timeout",
+    "count": 1
+   },
+   {
+    "code": "no_change",
+    "count": 1
+   },
+   {
+    "code": "no_gate_slot",
+    "count": 1
+   }
+  ]
+ },
+ "spend": {
+  "days": [
+   {
+    "date": "2031-01-09",
+    "cost_usd": 24.0,
+    "unknown_cost_runs": 0,
+    "merged": 6,
+    "cost_per_merged": 4.0
+   },
+   {
+    "date": "2031-01-10",
+    "cost_usd": 21.9,
+    "unknown_cost_runs": 0,
+    "merged": 5,
+    "cost_per_merged": 4.38
+   },
+   {
+    "date": "2031-01-11",
+    "cost_usd": 7.2,
+    "unknown_cost_runs": 0,
+    "merged": 2,
+    "cost_per_merged": 3.6
+   },
+   {
+    "date": "2031-01-12",
+    "cost_usd": 4.9,
+    "unknown_cost_runs": 0,
+    "merged": 1,
+    "cost_per_merged": 4.9
+   },
+   {
+    "date": "2031-01-13",
+    "cost_usd": 29.7,
+    "unknown_cost_runs": 0,
+    "merged": 6,
+    "cost_per_merged": 4.95
+   },
+   {
+    "date": "2031-01-14",
+    "cost_usd": 31.4,
+    "unknown_cost_runs": 0,
+    "merged": 7,
+    "cost_per_merged": 4.4857
+   },
+   {
+    "date": "2031-01-15",
+    "cost_usd": 38.4,
+    "unknown_cost_runs": 2,
+    "merged": 9,
+    "cost_per_merged": 4.2667
+   }
+  ],
+  "total_usd_7d": 157.5,
+  "unknown_cost_runs_7d": 2,
+  "repos": [
+   {
+    "repo": "docs-site",
+    "cost_usd": 13.5
+   },
+   {
+    "repo": "infra-tools",
+    "cost_usd": 9.0
+   },
+   {
+    "repo": "orders-api",
+    "cost_usd": 74.0
+   },
+   {
+    "repo": "web-store",
+    "cost_usd": 61.0
+   }
+  ],
+  "tokens_7d": {
+   "input": 1200000,
+   "output": 1900000,
+   "cache_read": 118400000,
+   "cache_write": 5000000,
+   "unknown_runs": 2
+  }
+ },
+ "blocked": [
+  {
+   "code": "slots",
+   "count": 14
+  },
+  {
+   "code": "budget",
+   "count": 3
+  }
+ ],
+ "polls": {
+  "count": 1130,
+  "errors": 2
+ },
+ "setup": {
+  "groups": [
+   {
+    "name": "This machine",
+    "checks": [
+     {
+      "status": "done",
+      "text": "Keys are set in .envrc",
+      "detail": null,
+      "command": "source .envrc"
+     },
+     {
+      "status": "done",
+      "text": "Dependencies and models",
+      "detail": null,
+      "command": "./setup.sh"
+     },
+     {
+      "status": "done",
+      "text": "Team config",
+      "detail": null,
+      "command": "bin/init"
+     },
+     {
+      "status": "done",
+      "text": "Repos cloned",
+      "detail": "4 of 4",
+      "command": "bin/sync-workspace"
+     },
+     {
+      "status": "fix",
+      "text": "Search index is old",
+      "detail": "Built 9 days ago. Agents may not find new files.",
+      "command": "bin/local index"
+     },
+     {
+      "status": "done",
+      "text": "Proxy starts after a reboot",
+      "detail": null,
+      "command": "bin/litellm-agent install"
+     },
+     {
+      "status": "unknown",
+      "text": "Health check",
+      "detail": "Run it to test the models.",
+      "command": "bin/local health"
+     }
+    ]
+   },
+   {
+    "name": "Unattended work",
+    "checks": [
+     {
+      "status": "done",
+      "text": "Org watch job is installed",
+      "detail": "Last tick 2 min ago",
+      "command": "bin/org-watch install"
+     },
+     {
+      "status": "done",
+      "text": "Not stopped by hand",
+      "detail": "No STOP file",
+      "command": "bin/org-watch on"
+     },
+     {
+      "status": "unknown",
+      "text": "GitHub App for the workers",
+      "detail": "Configured. The page does not call GitHub.",
+      "command": "bin/org-watch app check"
+     }
+    ]
+   },
+   {
+    "name": "Repos",
+    "checks": [
+     {
+      "status": "done",
+      "text": "orders-api: both keys hold",
+      "detail": "2 lanes",
+      "command": "bin/org-watch verify --repo orders-api"
+     },
+     {
+      "status": "done",
+      "text": "web-store: both keys hold",
+      "detail": "2 lanes",
+      "command": "bin/org-watch verify --repo web-store"
+     },
+     {
+      "status": "done",
+      "text": "docs-site: both keys hold",
+      "detail": "1 lane",
+      "command": "bin/org-watch verify --repo docs-site"
+     },
+     {
+      "status": "fix",
+      "text": "infra-tools: no tick since 13:15",
+      "detail": "An org watch tick installs a missing watch.",
+      "command": "bin/org-watch tick"
+     },
+     {
+      "status": "optional",
+      "text": "search-index: not watched",
+      "detail": "Add it if you want unattended work.",
+      "command": "bin/org-watch watch add example/search-index"
+     }
+    ]
+   }
+  ]
+ }
+}

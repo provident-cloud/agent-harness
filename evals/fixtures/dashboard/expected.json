@@ -1,0 +1,426 @@
+{
+ "recorded_from": "2031-01-14T15:00:00+00:00",
+ "last_row_at": "2031-01-15T18:50:00+00:00",
+ "bad_lines": 1,
+ "flow": {
+  "days": [
+   {
+    "date": "2031-01-09",
+    "recorded": "yes",
+    "worked": 0,
+    "opened": 0,
+    "merged": 0,
+    "rounds_landed": 0
+   },
+   {
+    "date": "2031-01-10",
+    "recorded": "no",
+    "worked": null,
+    "opened": null,
+    "merged": 1,
+    "rounds_landed": 0
+   },
+   {
+    "date": "2031-01-11",
+    "recorded": "no",
+    "worked": null,
+    "opened": null,
+    "merged": 1,
+    "rounds_landed": 0
+   },
+   {
+    "date": "2031-01-12",
+    "recorded": "yes",
+    "worked": 0,
+    "opened": 0,
+    "merged": 0,
+    "rounds_landed": 0
+   },
+   {
+    "date": "2031-01-13",
+    "recorded": "yes",
+    "worked": 0,
+    "opened": 0,
+    "merged": 0,
+    "rounds_landed": 0
+   },
+   {
+    "date": "2031-01-14",
+    "recorded": "yes",
+    "worked": 2,
+    "opened": 2,
+    "merged": 1,
+    "rounds_landed": 0
+   },
+   {
+    "date": "2031-01-15",
+    "recorded": "yes",
+    "worked": 2,
+    "opened": 0,
+    "merged": 1,
+    "rounds_landed": 1
+   }
+  ],
+  "hours": [
+   {
+    "hour": 0,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 1,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 2,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 3,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 4,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 5,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 6,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 7,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 8,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 9,
+    "worked": 1,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 10,
+    "worked": 0,
+    "opened": 0,
+    "merged": 1
+   },
+   {
+    "hour": 11,
+    "worked": 1,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 12,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 13,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 14,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 15,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 16,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 17,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 18,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 19,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 20,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 21,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 22,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   },
+   {
+    "hour": 23,
+    "worked": 0,
+    "opened": 0,
+    "merged": 0
+   }
+  ],
+  "repos": [
+   {
+    "repo": "orders-api",
+    "worked": 1,
+    "opened": 0,
+    "merged": 1,
+    "merged_days": [
+     0,
+     1,
+     1,
+     0,
+     0,
+     1,
+     1
+    ]
+   },
+   {
+    "repo": "web-store",
+    "worked": 1,
+    "opened": 0,
+    "merged": 0,
+    "merged_days": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ]
+   }
+  ]
+ },
+ "bottlenecks": {
+  "days": [
+   {
+    "date": "2031-01-09",
+    "recorded": "yes",
+    "runs": 0,
+    "agent_s": null,
+    "gate_wait_s": null,
+    "gate_s": null
+   },
+   {
+    "date": "2031-01-10",
+    "recorded": "no",
+    "runs": 0,
+    "agent_s": null,
+    "gate_wait_s": null,
+    "gate_s": null
+   },
+   {
+    "date": "2031-01-11",
+    "recorded": "no",
+    "runs": 0,
+    "agent_s": null,
+    "gate_wait_s": null,
+    "gate_s": null
+   },
+   {
+    "date": "2031-01-12",
+    "recorded": "yes",
+    "runs": 0,
+    "agent_s": null,
+    "gate_wait_s": null,
+    "gate_s": null
+   },
+   {
+    "date": "2031-01-13",
+    "recorded": "yes",
+    "runs": 0,
+    "agent_s": null,
+    "gate_wait_s": null,
+    "gate_s": null
+   },
+   {
+    "date": "2031-01-14",
+    "recorded": "yes",
+    "runs": 2,
+    "agent_s": 750.0,
+    "gate_wait_s": 30.0,
+    "gate_s": 300.0
+   },
+   {
+    "date": "2031-01-15",
+    "recorded": "yes",
+    "runs": 4,
+    "agent_s": 575.0,
+    "gate_wait_s": 37.5,
+    "gate_s": 350.0
+   }
+  ],
+  "mean_7d": {
+   "runs": 6,
+   "agent_s": 633.3,
+   "gate_wait_s": 35.0,
+   "gate_s": 333.3
+  },
+  "gate_wait": {
+   "today_mean_s": 37.5,
+   "median_s_7d": 0.0,
+   "p95_s_7d": 120.0
+  }
+ },
+ "quality": {
+  "attempts": 4,
+  "opened": 2,
+  "all_attempts": 8,
+  "errors": 2,
+  "first_gate": {
+   "passed": 2,
+   "ran": 5
+  },
+  "usage_limited": 1,
+  "unrecorded": 2,
+  "reasons": [
+   {
+    "code": "opened",
+    "count": 2
+   },
+   {
+    "code": "agent_timeout",
+    "count": 1
+   },
+   {
+    "code": "gate_failed",
+    "count": 1
+   }
+  ]
+ },
+ "spend": {
+  "days": [
+   {
+    "date": "2031-01-09",
+    "cost_usd": 0,
+    "unknown_cost_runs": 0,
+    "merged": 0,
+    "cost_per_merged": null
+   },
+   {
+    "date": "2031-01-10",
+    "cost_usd": 4.0,
+    "unknown_cost_runs": 0,
+    "merged": 1,
+    "cost_per_merged": 4.0
+   },
+   {
+    "date": "2031-01-11",
+    "cost_usd": 0,
+    "unknown_cost_runs": 0,
+    "merged": 1,
+    "cost_per_merged": 0.0
+   },
+   {
+    "date": "2031-01-12",
+    "cost_usd": 0,
+    "unknown_cost_runs": 0,
+    "merged": 0,
+    "cost_per_merged": null
+   },
+   {
+    "date": "2031-01-13",
+    "cost_usd": 0,
+    "unknown_cost_runs": 0,
+    "merged": 0,
+    "cost_per_merged": null
+   },
+   {
+    "date": "2031-01-14",
+    "cost_usd": 5.0,
+    "unknown_cost_runs": 0,
+    "merged": 1,
+    "cost_per_merged": 5.0
+   },
+   {
+    "date": "2031-01-15",
+    "cost_usd": 3.0,
+    "unknown_cost_runs": 1,
+    "merged": 1,
+    "cost_per_merged": 3.0
+   }
+  ],
+  "total_usd_7d": 12.0,
+  "unknown_cost_runs_7d": 1,
+  "repos": [
+   {
+    "repo": "orders-api",
+    "cost_usd": 8.5
+   },
+   {
+    "repo": "web-store",
+    "cost_usd": 3.5
+   }
+  ],
+  "tokens_7d": {
+   "input": 315,
+   "output": 3070,
+   "cache_read": 121300,
+   "cache_write": 5140,
+   "unknown_runs": 2
+  }
+ },
+ "blocked": [
+  {
+   "code": "slots",
+   "count": 2
+  },
+  {
+   "code": "budget",
+   "count": 1
+  }
+ ],
+ "polls": {
+  "count": 1,
+  "errors": 3
+ }
+}
