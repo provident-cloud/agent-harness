@@ -2816,7 +2816,8 @@ try:
     with case("round-notify"):
         filled("round-notify")
         p = rounds(limits={"size": 1}, TEST_GATE_FAIL="1", HARNESS_NOTIFY='["acme-lead"]')
-        check("round-notify", posts()[-1].startswith("@acme-lead ") and "Other rounds go on" in posts()[-1],
+        check("round-notify", posts()[-1].startswith("@acme-lead ") and "Other rounds go on" in posts()[-1]
+              and "`round/one`" in posts()[-1],
               p.stdout + p.stderr)
 
     with case("round-merge-refused"):

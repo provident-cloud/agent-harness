@@ -2266,7 +2266,7 @@ class RoundStatus(MergeStatus):
         mention = " ".join(f"@{login}" for login in notify)
         comment(self.n, (f"{mention} " if mention else "")
                 + f"**Agent worker** — this round was not merged: {outcome}. Its issues, and issues "
-                "that depend on them, wait. Other rounds go on. Fix the branch `{ROUND}{self.name}` or merge this PR yourself. "
+                f"that depend on them, wait. Other rounds go on. Fix the branch `{ROUND}{self.name}` or merge this PR yourself. "
                 f"Or remove `{NEEDS_HUMAN}` from this PR to let the worker try again."
                 + (f"\n\n{self.problem}" if self.problem else ""))
 
