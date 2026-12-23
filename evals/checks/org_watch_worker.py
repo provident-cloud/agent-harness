@@ -21,6 +21,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 TARGET = Path(os.environ.get("HARNESS_EVAL_TARGET") or os.getcwd()).resolve()
+sys.path.insert(0, str(TARGET / "lib"))
+import run_record  # noqa: E402
 REAL_GIT = shutil.which("git")
 if any(shutil.which(t) is None for t in ("uv", "git")):
     print("org-watch-worker: uv or git not on PATH")
@@ -254,6 +256,8 @@ elif a[:2] == ["pr", "view"]:
     pr["headRefOid"] = subprocess.run([real, "ls-remote", "origin", ref], check=True,
                                       capture_output=True, text=True).stdout.split()[0]
     pr.update(fixture.get("view", {}))
+    if (out / "gate.jsonl").exists():
+        pr.update(fixture.get("view_after_gate", {}))
     ran = (out / "claude.jsonl").exists()
     if ran and os.environ.get("TEST_PR_MERGED"):
         pr["state"] = "MERGED"
@@ -349,6 +353,8 @@ if mode in ("commit", "commit-dirty", "edit-gate-dirty", "leak-commit", "slow-co
         Path("work.txt").write_text("acme work, fixed\n")
     git("add", "work.txt")
     git("commit", "-qm", "Fix the acme issue", "--allow-empty")
+if mode == "amend":
+    git("commit", "--amend", "-qm", "Acme history, changed")
 if mode == "own-gate-hang":  # as Claude Code: a shell in its own process group
     gate = subprocess.Popen(["/bin/sh", "-c", f"eval {os.environ.get('TEST_OWN', 'scripts/gate.sh')}; exit $?"], start_new_session=True)
     code = gate.wait(timeout=60)
@@ -389,8 +395,14 @@ if mode in ("leak", "leak-commit"):
     message = ("ghs_" + "A" * 36 + " "
                + os.environ["TEST_SECRET"]
                + " @acme-maintainer")
+# modelUsage has every model, the subagents' too. usage has only the last part of the session.
+def used(n):
+    return {"inputTokens": n, "outputTokens": 10 * n, "cacheReadInputTokens": 100 * n,
+            "cacheCreationInputTokens": 1000 * n, "costUSD": 0.1}
+usage = {"none": {}, "bad": {"modelUsage": {"acme-large-1": {**used(1), "outputTokens": "many"}}}}.get(
+    os.environ.get("TEST_USAGE"), {"modelUsage": {"acme-large-1": used(1), "acme-small-1": used(2)}})
 print(json.dumps({"is_error": mode == "is_error", "total_cost_usd": 0.25,
-                  "result": message}))
+                  "usage": {"input_tokens": 7, "output_tokens": 7}, **usage, "result": message}))
 '''
 
 GATE = r'''#!/usr/bin/env python3
@@ -448,6 +460,75 @@ sys.exit(1 if os.environ.get("TEST_GATE_FAIL") else 0)
 '''
 
 
+# "job: result/reason" -> the cases that end so. A case that runs the worker more than once
+# is in MORE_ENDS. Each other case still needs a result: see case().
+ENDS = {name: [end] for end, names in {
+    "None: no_work/idle": "nothing-to-do open-pr unlisted-author dep-cycle round-empty-no-gate",
+    "None: no_work/lane_busy": "lock-busy",
+    "None: no_work/misconfigured": "round-needs-auto-merge",
+    "None: no_work/held": "round-held-alone",
+    "None: infra_error/setup": "select-fails-issue select-fails-pr cost-file-missing gate-parent "
+                               "check-parent lane-invalid error-not-expected",
+    "None: infra_error/unknown_exit": "exit-not-recorded",
+    "None: killed/stopped": "term-before-agent",
+    "issue: pr_open/opened": "happy-path gate-passes check-red-then-fixed merge-off usage-none usage-bad",
+    "issue: pr_open/recovered": "recover-pr-False",
+    "issue: pr_open/merge_waits": "merge-new-pr-refused",
+    "issue: pr_open/person_must_merge": "merge-new-pr-trusted",
+    "issue: merged/merged": "merge-new-pr merge-lost-answer round-first-issue",
+    "issue: gate_red/gate_failed": "gate-fails check-red-twice check-red-short-time round-check-red",
+    "issue: needs_person/no_change": "no-commit",
+    "issue: needs_person/gate_edited": "gate-edit-gate",
+    "issue: needs_person/gate_changed_tree": "gate-changes-1 gate-changes-commit",
+    "issue: needs_person/time_too_short": "deadline-too-short",
+    "issue: agent_error/agent_failed": "claude-is_error merge-lock-busy",
+    "issue: agent_error/agent_timeout": "claude-timeout",
+    "issue: agent_error/unreadable_result": "claude-badjson claude-crash",
+    "issue: infra_error/setup": "comments-fetch-fails",
+    "issue: infra_error/error": "launch-fails",
+    "issue: infra_error/push_failed": "push-fails",
+    "issue: infra_error/pr_failed": "pr-fails recover-pr-True",
+    "issue: infra_error/no_gate_time": "gate-no-time",
+    "issue: no_slot/no_gate_slot": "gate-slot-starved-no-try",
+    "issue: killed/stopped": "sigterm heartbeat-term-in-flight",
+    "conflict: pr_open/conflicts_resolved": "conflict-resolved conflict-check merge-resolved-person",
+    "conflict: merged/merged": "merge-resolved-recorded",
+    "conflict: gate_red/gate_failed": "conflict-gate-fails conflict-red-short-time",
+    "conflict: gate_red/gate_timeout": "conflict-gate-hangs",
+    "conflict: needs_person/merge_unfinished": "conflict-no-commit",
+    "conflict: needs_person/merge_rejected": "conflict-markers conflict-drop",
+    "conflict: deferred/pr_changed": "conflict-merged-during conflict-race-agent conflict-race-push",
+    "conflict: agent_error/unreadable_result": "conflict-no-cost conflict-fix-no-cost",
+    "conflict: infra_error/push_failed": "conflict-push-refused",
+    "merge: merged/merged": "merge-later-same-base merge-base-moved",
+    "merge: pr_open/person_must_merge": "merge-trusted-path merge-workflow-path",
+    "merge: gate_red/gate_failed": "merge-pr-broken",
+    "merge: infra_error/merge_call_failed": "merge-no-answer",
+    "merge: deferred/base_moved": "merge-base-moves-in-gate",
+    "merge: deferred/pr_changed": "merge-in-gate-draft",
+    "merge: deferred/person_took_it": "merge-in-gate-label merge-in-gate-review",
+    "round: merged/merged": "round-fixed round-base-moved round-due-size",
+    "round: pr_open/person_must_merge": "round-trusted-path",
+    "round: gate_red/gate_failed": "round-pr-after-red-gates",
+    "round: needs_person/round_conflict": "round-base-conflict",
+    "round: needs_person/history_changed": "round-history-changed",
+    "round: deferred/person_took_it": "round-person-merge-green round-person-squash-red round-person-close-red",
+    "round: deferred/merge_busy": "round-land-busy",
+    "round: killed/stopped": "round-testing-label-term",
+}.items() for name in names.split()}
+MORE_ENDS = {
+    "usage-limit": ["issue: deferred/usage_limit", "None: no_work/paused", "issue: pr_open/opened"],
+    "merge-base-broken": ["merge: base_red/base_failed", "issue: agent_error/agent_failed"],
+    "merge-tries-used": ["merge: infra_error/github_refused"] * 3,
+    "round-merge-refused": ["round: infra_error/github_refused"] * 3,
+    "round-push-refused": ["round: infra_error/push_failed"] * 3,
+    "round-red": ["round: gate_red/gate_failed", "None: no_work/held", "round: merged/merged"],
+    "round-red-on-old-base": ["round: deferred/base_moved", "round: merged/merged"],
+    "rounds-base-moves-in-gate": ["round: deferred/base_moved", "round: merged/merged"],
+}
+SEEN: set[tuple[str, str]] = set()
+
+
 def check(name: str, cond: object, detail: str = "") -> None:
     print(f"{'PASS' if cond else 'FAIL'} {name}" + (f": {detail}" if detail and not cond else ""))
     if not cond:
@@ -458,13 +539,38 @@ class OtherShard(Exception):
     pass
 
 
+# The records of this case's runs (class Did), in order.
+WORKS: list[dict] = []
+BAD_WORKS: list[str] = []
+
+
+def take_works() -> None:
+    """Read the status file of each run that ended. No run may leave without a result."""
+    for path in sorted(OUT.glob("status-*.json")):
+        work, problems = run_record.load(path, time.time(), 1e6)
+        path.unlink()
+        WORKS.append(work)
+        BAD_WORKS.extend(problems)
+        SEEN.add((work["result"], work["reason"]))
+
+
+def ends() -> list[str]:
+    return [f"{w.get('job')}: {w['result']}/{w['reason']}" for w in WORKS]
+
+
 @contextmanager
 def case(name: str):
     """An unexpected result fails this case, without hiding later cases."""
     global CASES
     CASES += 1
+    WORKS.clear()
+    BAD_WORKS.clear()
     try:
         yield
+        take_works()
+        if WORKS:
+            good = not BAD_WORKS and ends() == (MORE_ENDS.get(name) or ENDS.get(name, ends()))
+            check(f"{name}-record", good, f"{ends()} {BAD_WORKS}")
     except OtherShard:
         pass
     except Exception as exc:
@@ -516,6 +622,7 @@ def tick_env(mode: str = "commit", gate: str = "", quick: str = "", **extra: str
     return {**GENV, "PATH": f"{FAKEBIN}:{os.environ['PATH']}", "OUT": str(OUT),
            "HARNESS_UNATTENDED": "1", "HARNESS_POLICY": json.dumps(policy),
            "HARNESS_COST_FILE": str(COST), "HARNESS_BASE_BRANCH": "next",
+           "HARNESS_RUN_STATUS_FILE": str(OUT / f"status-{extra.get('HARNESS_WORKER_LANE', '0')}.json"),
            "HARNESS_WORKER_AUTH_FILE": str(OUT / "token"), "GH_TOKEN": "acme-token",
            "GITHUB_TOKEN": "acme-token", "GH_CONFIG_DIR": str(OUT / "gh-config"),
            "GIT_CONFIG_COUNT": "3", "GIT_CONFIG_KEY_0": "credential.helper",
@@ -527,8 +634,10 @@ def tick_env(mode: str = "commit", gate: str = "", quick: str = "", **extra: str
 
 def tick(mode: str = "commit", gate: str = "", **extra: str) -> subprocess.CompletedProcess:
     env = tick_env(mode, gate, **extra)
-    return subprocess.run(["uv", "run", "--quiet", "--script", str(TARGET / "bin/agent-worker")],
-                          cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
+    p = subprocess.run(["uv", "run", "--quiet", "--script", str(TARGET / "bin/agent-worker")],
+                       cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
+    take_works()
+    return p
 
 
 def agent_tools() -> list[tuple[bool, bool]]:
@@ -738,7 +847,7 @@ try:
         setup("nothing-to-do", issues=[])
         p = tick()
         check("nothing-to-do", p.returncode == 0 and "nothing to do" in p.stdout
-              and cost() == 0 and not rows("claude") and not TRIES.exists() and clean()
+              and cost() == 0 and not rows("claude") and tries() == {"_needs_human": []} and clean()
               and not calls("label") and not edits() and not calls("api"), p.stderr)
 
     with case("happy-path"):
@@ -905,9 +1014,91 @@ try:
             check(f"cost-file-not-in-{tool}-env", leaks == [False], str(leaks))
         check("cost-file-worker-still-reports", cost() == 0.25, str(cost()))
         last = json.loads(path.read_text())
+        work = last.pop("work")
+        spent = work.pop("phases")
+        check("run-status-work", work == {
+            "v": 1, "job": "issue", "result": "pr_open", "reason": "opened", "issue": 1, "pr": 1,
+            "agents": 1, "models": ["acme-large-1", "acme-small-1"], "first_gate": "pass",
+            "gate_kind": "gate", "tokens": {"input": 3, "output": 30, "cache_read": 300,
+                                            "cache_write": 3000}}
+              and set(spent) == {"select", "setup", "agent", "gate", "push", "finish"}
+              and 0 < sum(spent.values()) < 60, f"{work} {spent}")
+        # What a run that dies now leaves: the totals so far, and no result.
+        mid = {r["tool"]: r["work"] for r in rows("phases")}
+        check("run-status-totals-so-far", all(w["result"] is None and w["reason"] is None for w in mid.values())
+              and set(mid["claude"]["phases"]) == {"select", "setup"}
+              and set(mid["gh pr create"]["phases"]) == {"select", "setup", "agent", "gate"}
+              and mid["gh pr create"]["first_gate"] == "pass" and mid["gh pr create"]["agents"] == 1, str(mid))
         check("run-status-only-facts", set(last) == {"v", "phase", "since", "issue", "pr"}
               and last["phase"] == "finish" and abs(time.time() - last["since"]) < 60
               and not path.with_suffix(".tmp").exists(), str(last))
+
+    for kind in ("none", "bad"):  # no token data: the cost is known all the same
+        with case(f"usage-{kind}"):
+            setup(f"usage-{kind}")
+            p = tick(TEST_USAGE=kind)
+            check(f"usage-{kind}", p.returncode == 0 and cost() == 0.25 and WORKS[-1]["tokens"] is None
+                  and WORKS[-1]["models"] == ([] if kind == "none" else ["acme-large-1"])
+                  and WORKS[-1]["agents"] == 1, f"{WORKS} {p.stderr}")
+
+    with case("killed-in-agent"):  # KILL: no last write, but the totals so far are there
+        setup("killed-in-agent")
+        with worker(mode="hang-child") as proc:
+            wait_for(lambda: (OUT / "grandchild.pid").exists(), 60)
+            time.sleep(1)
+            proc.kill()
+            proc.wait(timeout=10)
+        os.killpg(os.getpgid(int((OUT / "grandchild.pid").read_text())), signal.SIGKILL)  # the agent
+        path = OUT / "status-0.json"
+        work, problems = run_record.load(path, time.time(), 60)
+        path.unlink()
+        check("killed-in-agent", (work["result"], work["reason"]) == ("infra_error", "unknown_exit")
+              and problems == ["the worker ended without a result"] and work["issue"] == 1
+              and work["agents"] == 1 and work["tokens"] is None and work["phases"]["agent"] >= 1
+              and "setup" in work["phases"], f"{work} {problems}")
+
+    # main() with one function replaced: a way out with no result, and an error of a new kind.
+    patched = ("import importlib.machinery, sys\n"
+               "w = importlib.machinery.SourceFileLoader('w', sys.argv[1]).load_module()\n"
+               "end = w.did.end\n"
+               "def boom(*a): raise RuntimeError('acme')\n"
+               "{}\n"
+               "sys.exit(w.main())\n")
+
+    def run_patched(line: str, env: dict) -> subprocess.CompletedProcess:
+        return subprocess.run([WORKER_PYTHON, "-c", patched.replace("{}", line),
+                               str(TARGET / "bin/agent-worker")], cwd=REPO, env=env,
+                              capture_output=True, text=True, timeout=90)
+
+    with case("exit-not-recorded"):
+        setup("exit-not-recorded", issues=[])
+        p = run_patched("w.did.end = lambda *a: end(*a) if a[1] == 'unknown_exit' else None", tick_env())
+        path = OUT / "status-0.json"
+        raw = json.loads(path.read_text())["work"]
+        take_works()
+        check("exit-not-recorded", p.returncode == 0 and "records no result" in p.stderr
+              and raw["reason"] == "unknown_exit", f"{raw} {p.stderr}")
+
+    with case("error-not-expected"):
+        setup("error-not-expected")
+        p = run_patched("w.repair_stale = boom", tick_env())
+        check("error-not-expected", p.returncode == 1 and "RuntimeError: acme" in p.stderr
+              and cost() == 0, p.stderr)
+
+    with case("gate-no-time"):
+        setup("gate-no-time")
+        # When the agent has reported, the time that is kept for the finish is all that is left.
+        # Not a deadline that ends just then: that depends on the speed of the machine.
+        p = run_patched("old = w.did.usage\n"
+                        "def usage(*a):\n"
+                        "    old(*a)\n"
+                        "    w.TAIL = 10 ** 6\n"
+                        "w.did.usage = usage", tick_env(
+                            gate="scripts/gate.sh", HARNESS_WORKER_DEADLINE=str(time.time() + 3000)))
+        take_works()
+        check("gate-no-time", p.returncode == 0 and rows("claude") and not rows("gate") and not pushed()
+              and any("no time left to run the gate" in b for b in posts())
+              and WORKS[-1]["first_gate"] is None and WORKS[-1]["gate_kind"] is None, f"{WORKS} {p.stderr}")
 
     with case("run-status-unwritable"):
         setup("run-status-unwritable")
@@ -1085,7 +1276,8 @@ try:
             setup(f"select-fails-{kind}")
             p = tick(TEST_SELECT=f"fail-{kind}")
             check(f"select-fails-{kind}", p.returncode == 1 and "TLS handshake timeout" in p.stderr
-                  and cost() == 0 and not rows("claude") and not TRIES.exists() and clean(), p.stderr)
+                  and cost() == 0 and not rows("claude") and clean()
+                  and (tries() == {"_needs_human": []} if kind == "pr" else not TRIES.exists()), p.stderr)
 
     with case("term-before-agent"):
         setup("term-before-agent")
@@ -1193,6 +1385,9 @@ try:
               and agent_tools() == [(False, True)] * 2 and "The first gate run failed" in pr_body()
               and not failure_comments() and len(commit_statuses()) == 1
               and try_counts(tries()) == {"1": 1} and cost() == 0.5 and clean(), p.stderr)
+        check("record-two-agents", WORKS[-1]["agents"] == 2 and WORKS[-1]["first_gate"] == "fail"
+              and WORKS[-1]["gate_kind"] == "gate" and WORKS[-1]["tokens"] == {
+                  "input": 6, "output": 60, "cache_read": 600, "cache_write": 6000}, str(WORKS))
 
     for name, env, line in (("check-red-twice", {}, "gate line 49"),
                             ("check-red-silent", {"TEST_GATE_SILENT": "1"}, "(no output)")):
@@ -1375,7 +1570,7 @@ try:
             git(REPO, "push", "origin", "origin/next:refs/heads/agent/issue-1")
             if fail:
                 TRIES.write_text(json.dumps({"1": 1}))
-            before_tries = TRIES.read_text() if TRIES.exists() else None
+            before_tries = tries() if fail else {}
             # A gate is set, but recovery runs no gate, so it posts no status.
             p = tick(gate="scripts/gate.sh", **({"TEST_PR_FAIL": "1"} if fail else {}))
             check(f"recover-pr-{fail}", p.returncode == int(fail) and cost() == 0
@@ -1386,7 +1581,7 @@ try:
                   and (fail or label_edit(add=("agent:complete",),
                                           remove=("agent:running", "agent:needs-human")))
                   and not rows("claude") and not rows("gate")
-                  and (TRIES.read_text() if TRIES.exists() else None) == before_tries
+                  and tries() == {**before_tries, "_needs_human": []}
                   and pushed() and clean(), p.stderr)
             check(f"recover-pr-{fail}-no-status", not commit_statuses(), str(commit_statuses()))
 
@@ -1508,6 +1703,63 @@ try:
               and [r["branch"] for r in rows("claude")] == ["agent/issue-2"]
               and pushed(2) and not pushed(1) and clean(), p.stderr)
 
+    # `_needs_human` in agent-tries.json: the open issues that wait for a person.
+    def relabel(*issues: dict) -> None:
+        data = json.loads((OUT / "fixture.json").read_text())
+        (OUT / "fixture.json").write_text(json.dumps({**data, "issues": list(issues)}))
+
+    stuck = ("agent:needs-human",)
+    with case("needs-human-list"):
+        setup("needs-human-list", issues=[issue(12, labels=stuck), issue(3), issue(5, labels=stuck)],
+              prs=[{"headRefName": "agent/issue-3", "body": "Fixes #3"}])
+        TRIES.write_text(json.dumps({"_parked": ["5", "9"]}))  # 9 is closed: only _parked keeps it
+        p = tick()
+        first, written = tries(), TRIES.stat()
+        q = tick()
+        same = TRIES.stat()
+        check("needs-human-list", p.returncode == q.returncode == 0 and first["_needs_human"] == [5, 12]
+              and first["_parked"] == ["5", "9"] and not rows("claude"), f"{first} {p.stderr}")
+        check("needs-human-written-once", (written.st_ino, written.st_mtime_ns) == (same.st_ino, same.st_mtime_ns))
+        relabel(issue(12), issue(3), issue(5, labels=stuck))  # a person took the label off 12
+        p = tick(mode="nothing")
+        check("needs-human-unlabelled", tries()["_needs_human"] == [5]
+              and [r["branch"] for r in rows("claude")] == ["agent/issue-12"], f"{tries()} {p.stderr}")
+        relabel(issue(3))  # 5 was closed
+        p = tick()
+        check("needs-human-closed", tries()["_needs_human"] == [], f"{tries()} {p.stderr}")
+
+    with case("needs-human-closed-now"):  # this tick closes 1: its PR is merged
+        setup("needs-human-closed-now", issues=[issue(1, labels=stuck), issue(2, labels=stuck)],
+              merged=[{"number": 9, "headRefName": "agent/issue-1", "baseRefName": "next",
+                       "isCrossRepository": False}])
+        p = tick()
+        check("needs-human-closed-now", p.returncode == 0 and [a[2] for a in calls("issue", "close")] == ["1"]
+              and tries()["_needs_human"] == [2], f"{tries()} {p.stderr}")
+
+    with case("needs-human-deferred"):  # its PR lookup failed, so the tick skips it: it still waits
+        setup("needs-human-deferred", issues=[issue(1, labels=(*stuck, "agent:running"))],
+              running=[{"number": 1}])
+        p = tick(TEST_STALE_PR="error")
+        check("needs-human-deferred", p.returncode == 0 and "skipping repair" in p.stderr
+              and tries()["_needs_human"] == [1], f"{tries()} {p.stderr}")
+
+    with case("needs-human-other-housekeeper"):
+        setup("needs-human-other-housekeeper", issues=[issue(1, labels=stuck)])
+        with (TRIES.parent / "agent-housekeeping.lock").open("a") as held_lock:
+            fcntl.flock(held_lock, fcntl.LOCK_EX)
+            p = tick()
+        check("needs-human-other-housekeeper", p.returncode == 0 and not TRIES.exists(), p.stderr)
+
+    with case("needs-human-not-stored"):  # a failed write does not stop the work
+        setup("needs-human-not-stored")
+        p = run_patched("old = w.Tries.update\n"
+                        "def update(self, change):\n"
+                        "    if 'waiting' in change.__code__.co_freevars: raise OSError('acme')\n"
+                        "    old(self, change)\n"
+                        "w.Tries.update = update", tick_env())
+        check("needs-human-not-stored", p.returncode == 0 and pushed() and "_needs_human" not in tries()
+              and "could not store the issues that wait for a person (OSError)" in p.stderr, p.stderr)
+
     with case("parked-retry"):
         setup("parked-retry")
         TRIES.write_text(json.dumps({"1": 2, "_parked": ["1"]}))
@@ -1565,11 +1817,12 @@ try:
             TRIES.write_text(json.dumps(data))
             p = tick(TEST_STALE_PR=kind)
             if lookup_failed:
-                expected = not edits() and not posts() and not rows("claude") and tries() == data
+                expected = not edits() and not posts() and not rows("claude") and tries() == {
+                    **data, "_needs_human": []}
             elif kind == "merged":
                 expected = (len(edits()) == 1 and adds(edits()[0]) == {"agent:complete"}
                             and removes(edits()[0]) == {"agent:running"} and not posts()
-                            and tries() == data)
+                            and tries() == {**data, "_needs_human": []})
             else:
                 expected = (label_edit(add=("agent:needs-human",), remove=("agent:running",))
                             and never_added("agent:complete") and tries().get("_parked") == ["1"]
@@ -2108,6 +2361,16 @@ try:
                   and "got a new commit" in patches()[-1] and tries()["_conflicts"] == {"1": 0}
                   and not pr_comments() and never_added("agent:needs-human") and clean(), p.stderr)
 
+    with case("conflict-push-refused"):
+        old = conflict("conflict-push-refused")
+        hook = BARE / "hooks/pre-receive"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        p = resolve()
+        check("conflict-push-refused", p.returncode == 1 and remote() == old
+              and "push failed" in patches()[-1] and clean(), p.stderr)
+
     red = {"TEST_GATE_FAIL_FILE": "work.txt=red"}
     with case("conflict-red-then-fixed"):
         old = conflict("conflict-red-then-fixed")
@@ -2288,6 +2551,35 @@ try:
         check("merge-lost-answer", p.returncode == 0 and len(merges()) == 1
               and "merged into `next`" in patches()[-1], p.stderr)
 
+    with case("merge-new-pr-trusted"):
+        setup("merge-new-pr-trusted")
+        p = merging(HARNESS_AUTO_MERGE=json.dumps({**json.loads(AUTO), "enablement_file": "work.txt"}))
+        check("merge-new-pr-trusted", p.returncode == 0 and pushed() and not merges()
+              and "a person must merge it" in patches()[-1], p.stderr)
+
+    with case("merge-no-answer"):
+        green("merge-no-answer", moved=False)
+        p = merging(TEST_MERGE_FAIL="none")
+        check("merge-no-answer", p.returncode == 0 and len(merges()) == 1 and "(no answer)" in p.stdout,
+              p.stdout + p.stderr)
+
+    with case("merge-base-moves-in-gate"):
+        green("merge-base-moves-in-gate")
+        p = merging(TEST_GATE_PERSON="land")
+        check("merge-base-moves-in-gate", p.returncode == 0 and len(rows("gate")) == 1 and not merges()
+              and "next moved" in p.stdout and tries()["_merge"]["1"]["tries"] == 0, p.stdout + p.stderr)
+
+    # A person acts on the PR during the gate.
+    for name, view in (("draft", {"isDraft": True}), ("label", {"labels": [{"name": "agent:needs-human"}]}),
+                       ("review", {"latestReviews": [{"state": "CHANGES_REQUESTED"}]})):
+        with case(f"merge-in-gate-{name}"):
+            head, _ = green(f"merge-in-gate-{name}")
+            data = json.loads((OUT / "fixture.json").read_text())
+            (OUT / "fixture.json").write_text(json.dumps({**data, "view_after_gate": view}))
+            p = merging()
+            check(f"merge-in-gate-{name}", p.returncode == 0 and len(rows("gate")) == 1 and not merges()
+                  and remote() == head and "not merged: " in p.stdout, p.stdout + p.stderr)
+
     with case("merge-later-same-base"):
         head, base = green("merge-later-same-base", moved=False)
         p = merging()
@@ -2462,6 +2754,12 @@ try:
         setup("round-line-forms", issues=[issue(1, body="- **Build round:** `one`\nDepends on #")])
         p = rounds()
         check("round-line-forms", p.returncode == 0 and has_round() and len(merges()) == 1, p.stderr)
+
+    with case("round-needs-human-list"):  # no round has work: the tick ends early
+        setup("round-needs-human-list", issues=[of(4, labels=("agent:needs-human",))])
+        p = rounds()
+        check("round-needs-human-list", p.returncode == 0 and "no build round has work" in p.stdout
+              and tries()["_needs_human"] == [4], f"{tries()} {p.stdout + p.stderr}")
 
     with case("round-needs-auto-merge"):
         setup("round-needs-auto-merge", issues=[of(1)])
@@ -2808,6 +3106,7 @@ try:
                 time.sleep(0.1)
             change("next", "origin/next", "other.txt", merge=False)
         text = run_now.communicate(timeout=60)[0]
+        take_works()
         check("rounds-base-moves-in-gate", not merges() and "next moved" in text
               and tries()["_landing"] == ["one"] and not human_label(), text)
         p = rounds()
@@ -2842,6 +3141,24 @@ try:
             p = rounds(TEST_MERGE_FAIL="403")
         check("round-merge-refused", len(rows("gate")) == 1 and len(merges()) == 3 and human_label()
               and has_round(), p.stdout + p.stderr)
+
+    with case("round-history-changed"):
+        filled("round-history-changed")
+        p = rounds("amend", TEST_GATE_FAIL="1")
+        check("round-history-changed", len(rows("gate")) == 1 and not merges() and human_label()
+              and "changed the history" in posts()[-1], p.stdout + p.stderr)
+
+    with case("round-land-busy"):  # another round merges for longer than LAND_WAIT
+        filled("round-land-busy")
+        (OUT / "token").write_text("acme-app-token")
+        env = tick_env(**{"HARNESS_POLICY": json.dumps({**POLICY, "worker": {
+            "kind": "standard", "gate": "scripts/gate.sh", "check": "scripts/check.sh",
+            "rounds": "required"}}), "HARNESS_AUTO_MERGE": AUTO, "AGENT_WORKER_MERGE_WAIT": "0"})
+        with (TRIES.parent / "agent-merge.lock").open("a") as held_lock:
+            fcntl.flock(held_lock, fcntl.LOCK_EX)
+            p = run_patched("w.LAND_WAIT = 1", env)
+        check("round-land-busy", p.returncode == 0 and len(rows("gate")) == 1 and not merges()
+              and "another round merges now" in p.stdout, p.stdout + p.stderr)
 
     with case("round-trusted-path"):
         setup("round-trusted-path", issues=[])
@@ -3069,6 +3386,9 @@ try:
         check("tries-no-lost-update", codes == [0] * 4
               and data == {"_parked": ["9"], "w0": 60, "w1": 60, "w2": 60, "w3": 60}
               and not list(TRIES.parent.glob(".agent-tries.*.tmp")), str(data))
+    if SHARDS == 1 and not ONLY:  # killed/timeout is watch-tick's word: org_watch_tick.py
+        every = {(result, reason) for result, reasons in run_record.RESULTS.items() for reason in reasons}
+        check("every-reason-is-reached", every - SEEN == {("killed", "timeout")}, str(sorted(every - SEEN)))
 except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as exc:
     check("fixture-or-worker", False, str(exc))
 finally:

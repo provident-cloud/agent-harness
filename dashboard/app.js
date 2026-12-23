@@ -19,6 +19,7 @@ const REASONS = {
   unreadable_result: "Agent result not readable",
   setup: "Setup failed", push_failed: "Push failed", pr_failed: "PR not created",
   merge_call_failed: "Merge call failed", github_refused: "GitHub refused", error: "Worker error",
+  no_gate_time: "No time left for the gate", unknown_exit: "Ended with no result",
   timeout: "Run timed out", stopped: "Run stopped", no_gate_slot: "No gate slot in time",
   usage_limit: "Usage limit", base_moved: "Base branch moved", pr_changed: "PR changed",
   merge_busy: "Another merge runs", person_took_it: "A person took it",
@@ -33,6 +34,7 @@ const REASONS = {
 const PHASES = {
   select: ["Select", "c1"], setup: ["Setup", "c1"], agent: ["Agent", "ca"],
   gate_wait: ["Gate wait", "cw"], gate: ["Gate", "cg"], push: ["Push", "c2"],
+  merge: ["Merge", "c2"], finish: ["Finish", "c2"],
 };
 const COUNT_WORDS = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
 

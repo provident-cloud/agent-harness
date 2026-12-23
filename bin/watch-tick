@@ -71,7 +71,8 @@ The run itself:
     GitHub logins that a stopped build round mentions;
   * HARNESS_RUN_STATUS_FILE (standard worker only): var/org-watch/run-status/
     <run_id>.json, where the worker keeps its issue and phase for bin/agents.
-    For display only: no gate reads it. Removed when the run ends;
+    For bin/agents, and for `work` on the `ran` row: what the run did
+    (lib/run_record.py). No gate and no budget reads it. Removed when the run ends;
   * HARNESS_WORKER_LANE: this job's lane (0-7), from the launchd job. Lane N
     runs only while N < the repo's worker lanes (h.worker_lanes); a lane above
     that is deferred. Each lane is its own tick, journal row (`lane`) and slot.
@@ -120,6 +121,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 from git_fetch import locked_fetch  # noqa: E402
 import github_app as ga  # noqa: E402
 import harness_lib as h  # noqa: E402
+import run_record  # noqa: E402
 
 EXIT_DEFERRED = 75
 LANE = 0  # HARNESS_WORKER_LANE; set in main(), added to every journal row when > 0.
@@ -759,6 +761,36 @@ def worker_fields(path: Path) -> dict[str, Any]:
     return {}
 
 
+def drop_run_status(path: Path | None) -> None:
+    for f in (path, path.with_suffix(".tmp")) if path else ():
+        try:
+            f.unlink(missing_ok=True)
+        except OSError:
+            pass  # already read; a later tick removes it
+
+
+def read_work(path: Path | None, name: str, duration: float, killed: str = "",
+              ended: float | None = None) -> dict[str, Any]:
+    """{"work": what the worker says it did}, or {} with a warning. The `ran` row must be
+    written whatever the agent did to this file."""
+    def warn(text: str) -> None:
+        try:
+            h.warn(f"watch-tick {name}: {text}")
+        except OSError:  # a closed stderr must not cost the row
+            pass
+    if path is None:  # a repo's own script, or run_status_path() already warned
+        return {}
+    try:
+        work, problems = run_record.load(path, ended or time.time(), duration, killed)
+    except (OSError, run_record.BadRecord) as exc:
+        why = exc.strerror if isinstance(exc, OSError) else exc
+        warn(f"no record of what this run did ({why})")
+        return {}
+    if problems:
+        warn(f"the record of this run is not complete: {'; '.join(problems)}")
+    return {"work": work}
+
+
 def _on_stop(signum: int, frame: Any) -> None:
     """The first stop signal ends the tick; later ones do nothing, so a burst of
     them cannot break the cleanup, the revoke or the run row. A handler that does
@@ -982,17 +1014,15 @@ def main(argv: list[str]) -> int:
                        exit=proc.returncode if proc.returncode is not None else -signal.SIGTERM,
                        duration_s=round(time.monotonic() - started, 1),
                        cost_usd=run_cost(cost_file, name),
-                       identity=cred.name if cred else "machine-user")
+                       identity=cred.name if cred else "machine-user",
+                       **worker_fields(cost_file),  # `merged`: a stop can come after the merge
+                       **read_work(run_status, name, time.monotonic() - started, "stopped"))
+                drop_run_status(run_status)
                 raise
             finally:
                 unrevoked = cred.close() if cred else 0
                 running.unlink(missing_ok=True)
-                for f in (run_status, run_status.with_suffix(".tmp")) if run_status else ():
-                    try:
-                        f.unlink(missing_ok=True)
-                    except OSError:
-                        pass  # display only; a later tick removes it
-            duration = round(time.monotonic() - started, 1)
+            duration, ended = round(time.monotonic() - started, 1), time.time()
             cost = run_cost(cost_file, name)
             extra_fields = worker_fields(cost_file)
         finally:
@@ -1036,13 +1066,16 @@ def main(argv: list[str]) -> int:
                            "nobody checked this run")
             if why:
                 revoke(name, why)
+        # Read it here, where no signal can end the tick: a display must not cost the row.
+        work = read_work(run_status, name, duration, "timeout" if timed_out else "", ended)
+        drop_run_status(run_status)
         record(repo=name, outcome="ran", run_id=run_id, exit=code, duration_s=duration, cost_usd=cost,
                worker=worker["kind"],
                timed_out=timed_out, direct_push=pushed or None,
                push_check_failures=retry.failures or None,
                identity=cred.name if cred else "machine-user",
                token_refresh_errors=(cred.refresh_errors if cred else None) or None,
-               tokens_unrevoked=unrevoked or None, **extra_fields)
+               tokens_unrevoked=unrevoked or None, **extra_fields, **work)
     if stopped:
         raise stopped
     if timed_out:

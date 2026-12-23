@@ -160,6 +160,12 @@ row with `terminated: true` and no cost uses the same estimate. Any other run
 with unknown cost spends the day's budget. An idle run (clean exit, zero cost,
 no timeout or direct push) uses no run allowance.
 
+With the standard worker, the `ran` row also has `work`: what the run did, in
+numbers and fixed words (job, result, reason, agents, tokens, seconds per phase).
+It is for reports. The budget never reads it. If the worker leaves no usable
+record, the row has no `work` and the tick prints one warning. The words are in
+`evals/fixtures/dashboard/CONTRACT.md`.
+
 **No daily budget.** Set `limits.daily_budget: false` to turn off all daily caps:
 runs, dollars, and the stop on unknown cost, for all repos. It also turns off
 `daily_usd` and `daily_runs` in the repos' enablement files. The default is

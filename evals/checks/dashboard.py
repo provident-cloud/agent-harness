@@ -345,6 +345,10 @@ def door(d, factory) -> None:
 
 def page() -> None:
     html, js, css = ((TARGET / "dashboard" / n).read_text() for n in ("index.html", "app.js", "app.css"))
+    import run_record  # the library path is set in load()
+    words = {w for result, reasons in run_record.RESULTS.items() for w in (result, *reasons)} | set(run_record.PHASES)
+    missing = sorted(w for w in words if not re.search(rf"\b{w}: [\[\"]", js))
+    expect(not missing, "the page has words for each result, reason and phase", missing)
     bad = re.findall(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function", js)
     expect(not bad, "the page never makes HTML from text", bad)
     expect(not re.findall(r"<style|\sstyle=|\son\w+=|<script(?![^>]*\ssrc=)", html), "no inline code: the policy blocks it")
