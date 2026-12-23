@@ -23,6 +23,7 @@ TARGET = Path(os.environ.get("HARNESS_EVAL_TARGET") or os.getcwd()).resolve()
 sys.path.insert(0, str(TARGET / "lib"))
 sys.dont_write_bytecode = True
 import factory_setup as dashboard
+import harness_lib  # noqa: F401 -- before the tests patch sys.platform: urllib loads a Mac module by it
 
 NOW = datetime(2031, 1, 15, tzinfo=timezone.utc)
 SECRET = "secret-sentinel-399"
