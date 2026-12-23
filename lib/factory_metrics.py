@@ -159,7 +159,7 @@ class Journal:
         pr = obj(row.get("merged")).get("pr")
         merged = repo and type(pr) is int and pr > 0 and outcome == "ran"
         if merged:
-            self.merges.setdefault((repo, pr), (ts, work.get("job") == "round"))
+            self.merges.setdefault((repo, pr), (ts, work.get("job")))
         if work and (self.recorded is None or ts < self.recorded):
             self.recorded = ts
         if h < self.floor:
@@ -333,7 +333,10 @@ class Journal:
                     if i == 6:
                         hours[local.hour][key] += 1
 
-        for (repo, _), (ts, is_round) in self.merges.items():
+        for (repo, pr), (ts, job) in self.merges.items():
+            known = (finished or {}).get(repo)
+            # An old row has no job. A PR that is not on the worker's list was a round.
+            is_round = job == "round" or (not job and known and pr not in known["merged"])
             place(ts, *([("round", repo)] if is_round else [("merged", repo), "by_worker"]))
         for repo, known in (finished or {}).items():
             for pr, at in (known or {}).get("merged", {}).items():

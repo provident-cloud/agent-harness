@@ -86,7 +86,7 @@ What the numbers mean:
 - `flow.worked`: attempts with `job` `issue`. `opened`: those with `merged` or `pr_open`.
 - `flow.merged`: different (`repo`, `merged.pr`) pairs, without rows whose `job` is `round`. Those
   count in `rounds_landed`. A pair belongs to the time of its first row. An old row has no `job`
-  and counts as `merged`. The merged PRs in `finished` that are in no row count too, at their merge
+  and counts as `merged`, or as a round when the repo has a list in `finished` without that PR. The merged PRs in `finished` that are in no row count too, at their merge
   time: a person merged them, or another machine did.
 - `flow.finished_7d`: `worker` and `person` split those merges; `closed` counts issues that a worker
   tried and that were closed with no merged worker PR. `unknown_repos` have no list. Null without
