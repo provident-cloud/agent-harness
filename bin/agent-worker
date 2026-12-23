@@ -441,10 +441,10 @@ def note_needs_human(issues: list, closed: set[str], tries: Tries) -> None:
     """Store the open listed issues that wait for a person as `_needs_human`, for the
     dashboard. Display only: no decision may read it, and a failure never fails the tick.
     Hold the housekeeping lock."""
-    # Its own view: with another lane's new `_parked` in this run's view, unpark() would take
-    # this run's older label list for a person's removal of the label, and give a try back.
-    tries = Tries(tries.path)
     try:
+        # Its own view: with another lane's new `_parked` in this run's view, unpark() would take
+        # this run's older label list for a person's removal of the label, and give a try back.
+        tries = Tries(tries.path)
         waiting = sorted({int(i["number"]) for i in issues if str(i["number"]) not in closed
                           and NEEDS_HUMAN in {label["name"] for label in i.get("labels", [])}})
         if tries.get("_needs_human") != waiting:  # An absent key is not []: write it once.

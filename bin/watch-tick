@@ -773,16 +773,21 @@ def read_work(path: Path | None, name: str, duration: float, killed: str = "",
               ended: float | None = None) -> dict[str, Any]:
     """{"work": what the worker says it did}, or {} with a warning. The `ran` row must be
     written whatever the agent did to this file."""
+    def warn(text: str) -> None:
+        try:
+            h.warn(f"watch-tick {name}: {text}")
+        except OSError:  # a closed stderr must not cost the row
+            pass
     if path is None:  # a repo's own script, or run_status_path() already warned
         return {}
     try:
         work, problems = run_record.load(path, ended or time.time(), duration, killed)
     except (OSError, run_record.BadRecord) as exc:
         why = exc.strerror if isinstance(exc, OSError) else exc
-        h.warn(f"watch-tick {name}: no record of what this run did ({why})")
+        warn(f"no record of what this run did ({why})")
         return {}
     if problems:
-        h.warn(f"watch-tick {name}: the record of this run is not complete: {'; '.join(problems)}")
+        warn(f"the record of this run is not complete: {'; '.join(problems)}")
     return {"work": work}
 
 

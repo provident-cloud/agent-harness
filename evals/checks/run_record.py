@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 TARGET = Path(os.environ.get("HARNESS_EVAL_TARGET") or os.getcwd()).resolve()
 sys.path.insert(0, str(TARGET / "lib"))
@@ -222,6 +223,15 @@ try:
     w.unpark("5", mine, 3)
     now = json.loads(tries_file.read_text())
     check("worker-other-lane-stays-parked", now == {"5": 3, "_parked": ["5"], "_needs_human": []}, now)
+
+    tries_file.write_text("{")  # unreadable at this moment: the tick goes on
+    w.note_needs_human([], set(), mine)
+    check("worker-unreadable-tries-go-on", tries_file.read_text() == "{")
+    loader = importlib.machinery.SourceFileLoader("watch_tick", str(TARGET / "bin/watch-tick"))
+    t = importlib.util.module_from_spec(importlib.util.spec_from_loader("watch_tick", loader))
+    loader.exec_module(t)
+    with patch.object(t.h, "warn", side_effect=BrokenPipeError):
+        check("tick-closed-stderr", t.read_work(TMP / "absent.json", "acme", 1) == {})
 
     # The record never comes between a fact and the place that keeps it.
     source = (TARGET / "bin/agent-worker").read_text()
