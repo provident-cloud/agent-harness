@@ -1405,7 +1405,7 @@ try:
         bodies = posts() + patches()
         check("status-happy", p.returncode == 0 and pushed() and clean() and cost() == 0.25
               and len(calls("label", "list")) == 1
-              and len(creates) == 3 and {a[2] for a in creates} == set(expected_labels)
+              and len(creates) == len(expected_labels) and {a[2] for a in creates} == set(expected_labels)
               and all(option(a, "--color") == expected_labels[a[2]][0]
                       and option(a, "--description") == expected_labels[a[2]][1]
                       and "--force" not in a for a in creates)
