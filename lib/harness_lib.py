@@ -782,6 +782,8 @@ class OrgWatchSettings:
     worker_round_size: int = 8
     worker_round_lines: int = 5000
     worker_round_hours: float = 4
+    # GitHub logins that a stopped build round mentions, so that GitHub tells them.
+    worker_notify: tuple[str, ...] = ()
 
     def is_approver(self, login: str) -> bool:
         return login.lower() in {a.lower() for a in self.approvers}
@@ -891,13 +893,16 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
         raise _ow_fail("worker", "must be a mapping")
     unknown = sorted(set(worker) - {"script", "interval", "timeout", "shared_build_cache",
                                     "resolve_conflicts", "auto_merge", "round_size",
-                                    "round_lines", "round_hours"})
+                                    "round_lines", "round_hours", "notify"})
     if unknown:
         raise _ow_fail("worker", f"has unknown key(s): {', '.join(unknown)}")
     auto_merge = _ow_strs(worker, "auto_merge", (), "worker.auto_merge")
     bad = [r for r in auto_merge if not _GH_REPO.match(r)]
     if bad:
         raise _ow_fail("worker.auto_merge", f"entries must be owner/name: {', '.join(bad)}")
+    notify = _ow_strs(worker, "notify", (), "worker.notify")
+    if bad := [n for n in notify if not re.fullmatch(r"[A-Za-z0-9](?:-?[A-Za-z0-9])*", n)]:
+        raise _ow_fail("worker.notify", f"entries must be GitHub logins: {', '.join(bad)}")
     hours = worker.get("round_hours", OrgWatchSettings.worker_round_hours)
     if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 <= hours < float("inf"):
         raise _ow_fail("worker.round_hours", "must be a finite number >= 0")
@@ -971,6 +976,7 @@ def parse_org_watch(section: Any) -> OrgWatchSettings:
         worker_round_lines=_ow_int(worker, "round_lines", OrgWatchSettings.worker_round_lines, 0,
                                    "worker.round_lines"),
         worker_round_hours=hours,
+        worker_notify=notify,
         post_register=_ow_strs(section, "post_register", ()),
         limits=lim,
         app_id=app_ids["id"],

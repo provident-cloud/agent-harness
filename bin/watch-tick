@@ -65,6 +65,8 @@ The run itself:
     KILL follows if the group does not stop;
   * HARNESS_ROUND_LIMITS: JSON with size, lines and hours for a standard
     worker that requires rounds. Zero turns off that trigger;
+  * HARNESS_NOTIFY (standard worker, only with worker.notify): a JSON list of
+    GitHub logins that a stopped build round mentions;
   * HARNESS_RUN_STATUS_FILE (standard worker only): var/org-watch/run-status/
     <run_id>.json, where the worker keeps its issue and phase for bin/agents.
     For display only: no gate reads it. Removed when the run ends;
@@ -897,6 +899,9 @@ def main(argv: list[str]) -> int:
                 env["HARNESS_ROUND_LIMITS"] = json.dumps({
                     "size": settings.worker_round_size, "lines": settings.worker_round_lines,
                     "hours": settings.worker_round_hours})
+            env.pop("HARNESS_NOTIFY", None)
+            if standard and settings.worker_notify:
+                env["HARNESS_NOTIFY"] = json.dumps(settings.worker_notify)
             env.pop("HARNESS_WORKER_RESOLVE_CONFLICTS", None)
             if settings.worker_resolve_conflicts:
                 env["HARNESS_WORKER_RESOLVE_CONFLICTS"] = "1"

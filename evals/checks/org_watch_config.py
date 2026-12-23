@@ -89,6 +89,10 @@ for key in ("round_size", "round_lines", "round_hours"):
         refused(f"{key}-rejects-{value!r}", {"worker": {key: value}}, f"worker.{key}")
 refused("resolve-conflicts-config-bool", {**ON, "worker": {"resolve_conflicts": "yes"}},
         "org_watch.worker.resolve_conflicts must be true or false")
+refused("notify-not-login", {**ON, "worker": {"notify": ["@acme lead"]}},
+        "org_watch.worker.notify entries must be GitHub logins")
+check("notify", h.parse_org_watch({**ON, "worker": {"notify": ["acme-lead"]}}).worker_notify == ("acme-lead",)
+      and off.worker_notify == ())
 refused("auto-merge-not-list", {**ON, "worker": {"auto_merge": True}},
         "org_watch.worker.auto_merge must be a list")
 refused("auto-merge-not-slug", {**ON, "worker": {"auto_merge": ["app"]}},
