@@ -337,6 +337,8 @@ class Journal:
             known = (finished or {}).get(repo)
             # An old row has no job. A PR that is not on the worker's list was a round.
             is_round = job == "round" or (not job and known and pr not in known["merged"])
+            if known and pr in known["merged"]:
+                ts = stamp(known["merged"][pr])  # the row comes later, perhaps the next day
             place(ts, *([("round", repo)] if is_round else [("merged", repo), "by_worker"]))
         for repo, known in (finished or {}).items():
             for pr, at in (known or {}).get("merged", {}).items():

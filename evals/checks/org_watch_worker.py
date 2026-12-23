@@ -1787,39 +1787,43 @@ try:
         fixture = json.loads((OUT / "fixture.json").read_text())
         (OUT / "fixture.json").write_text(json.dumps(
             {**fixture, "old_merged": [merged_pr(8, 5, "2026-01-01T00:00:00Z")]}))
-        TRIES.write_text(json.dumps({**{str(n): 1 for n in range(1, 7)}, "_parked": ["2"]}))
+        TRIES.write_text(json.dumps({**{str(n): 1 for n in range(1, 8)}, "_parked": ["2"]}))
+        path = TRIES.parent / "agent-finished.json"
+        asks = lambda: [a[2] for a in calls("issue", "view")]
         p = tick()
-        first, asks = finished(), [a[2] for a in calls("issue", "view")]
-        check("finished-three-lookups", p.returncode == 0 and asks == ["2", "4", "5"]
-              and first["closed"] == {"2": "2026-01-03T00:00:00Z"} and list(first["asked"]) == ["4"]
-              and first["merged"] == {"9": [1, "2026-01-02T00:00:00Z"], "8": [5, "2026-01-01T00:00:00Z"]},
-              f"{asks} {first} {p.stderr}")
-        tick()
-        second, path = finished(), TRIES.parent / "agent-finished.json"
-        written = path.stat()
+        first = finished()
+        check("finished-one-lookup", p.returncode == 0 and asks() == ["2"]
+              and first["closed"] == {"2": "2026-01-03T00:00:00Z"} and first["asked"] == {}
+              and first["merged"] == {"9": [1, "2026-01-02T00:00:00Z"]}, f"{asks()} {first} {p.stderr}")
+        for _ in range(4):
+            p = tick()
+        later, written = finished(), path.stat()
         p = tick()
-        check("finished-asks-once", [a[2] for a in calls("issue", "view")] == ["2", "4", "5", "6"]
-              and set(second["closed"]) == {"2", "6"} and finished() == second
-              and path.stat().st_ino == written.st_ino and not rows("claude"), f"{second} {p.stderr}")
-        path.write_text(json.dumps({**second, "asked": {"4": 1}}))  # an hour later
+        # 7 fails: it waits like 4, which is open, and stops none of the others.
+        check("finished-asks-once", asks() == ["2", "4", "5", "6", "7"] and set(later["closed"]) == {"2", "6"}
+              and set(later["asked"]) == {"4", "7"} and set(later["merged"]) == {"9", "8"}
+              and finished() == later and path.stat().st_ino == written.st_ino and not rows("claude"),
+              f"{asks()} {later} {p.stderr}")
+        path.write_text(json.dumps({**later, "asked": {"4": 1, "7": later["asked"]["7"]}}))  # an hour later
         relabel(issue(2), issue(3))  # a person opened 2 again
         p = tick(mode="nothing")
-        check("finished-opened-again", set(finished()["closed"]) == {"6"}
-              and [a[2] for a in calls("issue", "view")].count("4") == 2, f"{finished()} {p.stderr}")
+        check("finished-opened-again", set(finished()["closed"]) == {"6"} and asks().count("4") == 2
+              and asks().count("7") == 1, f"{finished()} {p.stderr}")
         path.write_text("[")
         tick(mode="nothing")
         check("finished-bad-file-starts-again", set(finished()["merged"]) >= {"9"}, str(finished()))
 
-    for kind, extra in (("gh-fails", {"TEST_MERGED_FAIL": "1"}), ("lookup-fails", {}), ("no-write", {})):
+    for kind, extra in (("gh-fails", {"TEST_MERGED_FAIL": "1"}), ("no-write", {})):
         with case(f"finished-{kind}"):  # display only: the work goes on
-            setup(f"finished-{kind}")
+            setup(f"finished-{kind}", states={"8": {"state": "CLOSED", "closedAt": "2026-01-03T00:00:00Z"}})
             TRIES.write_text(json.dumps({"8": 1}))
             if kind == "no-write":
                 (TRIES.parent / "agent-finished.json").mkdir()
             p = tick(**extra)
             check(f"finished-{kind}", (kind == "gh-fails" or pushed()) and p.returncode == 0
                   and not (TRIES.parent / "agent-finished.json").is_file()
-                  and (kind == "gh-fails") != ("could not store the finished issues" in p.stderr), p.stderr)
+                  and ("could not store the finished issues" in p.stderr) == (kind == "no-write")
+                  and "could not look up" not in p.stderr, p.stderr)
 
     with case("parked-retry"):
         setup("parked-retry")

@@ -454,8 +454,8 @@ def note_needs_human(issues: list, closed: set[str], tries: Tries) -> None:
               f"({type(exc).__name__})", file=sys.stderr)
 
 
-FINISHED_LOOKUPS = 3  # Most issues that note_finished asks GitHub about in one tick.
-FINISHED_ASK_AGAIN = 3600  # Seconds between two questions about one issue that is still open.
+FINISHED_ASK_AGAIN = 3600  # Seconds between two questions about one issue, also after a failure.
+FINISHED_TIMEOUT = 15  # Seconds for one call: a display must not use the time of the work.
 
 
 def note_finished(common: Path, prs: list | None, listed: set[str], tries: Tries) -> None:
@@ -464,7 +464,7 @@ def note_finished(common: Path, prs: list | None, listed: set[str], tries: Tries
 
     Display only: no decision may read it, and a failure never fails the tick. prs is the
     list that close_merged got (None: gh failed). It asks GitHub only about an issue that left
-    the list of open issues with no merged PR. Hold the housekeeping lock."""
+    the list of open issues with no merged PR, and about one in a tick. Hold the housekeeping lock."""
     if prs is None:
         return
     path = common / "agent-finished.json"
@@ -480,25 +480,28 @@ def note_finished(common: Path, prs: list | None, listed: set[str], tries: Tries
                 merged[str(pr["number"])] = [int(pr["headRefName"].rpartition("-")[2]), pr["mergedAt"]]
         for n in [n for n in closed if n in listed]:
             del closed[n]  # A person opened it again.
-        done, now, lookups = {str(issue) for issue, _ in merged.values()}, time.time(), 0
+        done, now = {str(issue) for issue, _ in merged.values()}, time.time()
         closed = {n: at for n, at in closed.items() if n not in done}
         gone = [n for n in tries.data if n.isdigit() and n not in listed and n not in done and n not in closed]
         asked = {n: at for n, at in asked.items() if n in gone}
-        for n in gone:
-            if lookups >= FINISHED_LOOKUPS or now - asked.get(n, 0) < FINISHED_ASK_AGAIN:
-                continue
-            lookups += 1
-            issue = gh("issue", "view", n, "--json", "state,closedAt")
-            if issue["state"] != "CLOSED":  # A person took the label off.
-                asked[n] = int(now)
-                continue
-            found = [pr for pr in gh("pr", "list", "--state", "merged", "--head", f"agent/issue-{n}",
-                                     "--limit", "10", "--json", "number,mergedAt,isCrossRepository")
-                     if not pr["isCrossRepository"]]
-            if found:  # Older than the list of the last merged PRs.
-                merged[str(found[0]["number"])] = [int(n), found[0]["mergedAt"]]
-            else:
-                closed[n] = issue["closedAt"]
+        n = next((n for n in gone if now - asked.get(n, 0) >= FINISHED_ASK_AGAIN), None)
+        if n is not None:
+            asked[n] = int(now)
+            try:
+                issue, found = (json.loads(run("gh", *args, timeout=FINISHED_TIMEOUT).stdout) for args in (
+                    ("issue", "view", n, "--json", "state,closedAt"),
+                    ("pr", "list", "--state", "merged", "--head", f"agent/issue-{n}", "--limit", "10",
+                     "--json", "number,mergedAt,isCrossRepository")))
+                found = [pr for pr in found if not pr["isCrossRepository"]]
+                if found:  # Older than the list of the last merged PRs.
+                    merged[str(found[0]["number"])] = [int(n), found[0]["mergedAt"]]
+                elif issue["state"] == "CLOSED":
+                    closed[n] = issue["closedAt"]
+                # Else a person took the label off, and the issue is open.
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                print(f"agent-worker: could not look up issue #{n} ({type(exc).__name__})", file=sys.stderr)
+            if n in closed or n in {str(issue) for issue, _ in merged.values()}:
+                del asked[n]
         new = {"v": 1, "merged": merged, "closed": closed, "asked": asked}
         if new != old:
             tmp = path.with_name(f".agent-finished.{os.getpid()}.tmp")

@@ -111,7 +111,8 @@ def bad_fields(path):
 
 
 def finished(path):
-    """Merges by a person come from the worker's list; a PR in both counts once, as the worker's."""
+    """Merges by a person come from the worker's list; a PR in both counts once, as the
+    worker's, on the day of its merge."""
     day = timedelta(days=1)
     path.write_bytes(encode([ran(NOW - day, merged={"pr": 1}, cost_usd=6), ran(cost_usd=2),
                              ran(merged={"pr": 5}, work={"job": "round", "result": "merged"}),
@@ -119,13 +120,13 @@ def finished(path):
                              ran(merged={"pr": 8}, work={"job": "merge", "result": "merged"})]))  # not listed yet
     j = Journal(path)
     j.poll()
-    known = {"store": {"merged": {1: NOW - 3 * day, 2: NOW, 3: NOW - day, 4: NOW - 9 * day, 6: NOW + day},
+    known = {"store": {"merged": {1: NOW - 2 * day, 2: NOW, 3: NOW - day, 4: NOW - 9 * day, 6: NOW + day},
                        "closed": [NOW - day, NOW - 30 * day]}, "new-store": None,
              "other": {"merged": {2: NOW}, "closed": []}}
     h = j.history(NOW, TZ, known)
     assert h["flow"]["finished_7d"] == dict(worker=2, person=3, closed=1, unknown_repos=["new-store"])
-    assert [d["merged"] for d in h["flow"]["days"]] == [0, 0, 0, 0, 0, 2, 3], h["flow"]["days"]
-    assert [d["cost_per_merged"] for d in h["spend"]["days"]][-2:] == [3, .6667]
+    assert [d["merged"] for d in h["flow"]["days"]] == [0, 0, 0, 0, 1, 1, 3], h["flow"]["days"]
+    assert [d["cost_per_merged"] for d in h["spend"]["days"]][-2:] == [6, .6667]
     assert {r["repo"]: r["merged"] for r in h["flow"]["repos"]} == {"store": 2, "other": 1}
     assert sum(x["merged"] for x in h["flow"]["hours"]) == 3 and h["flow"]["days"][-1]["rounds_landed"] == 2
     bare = j.history(NOW, TZ)

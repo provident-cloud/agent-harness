@@ -85,7 +85,7 @@ What the numbers mean:
 
 - `flow.worked`: attempts with `job` `issue`. `opened`: those with `merged` or `pr_open`.
 - `flow.merged`: different (`repo`, `merged.pr`) pairs, without rows whose `job` is `round`. Those
-  count in `rounds_landed`. A pair belongs to the time of its first row. An old row has no `job`
+  count in `rounds_landed`. A pair belongs to its merge time in `finished`, else to the time of its first row. An old row has no `job`
   and counts as `merged`, or as a round when the repo has a list in `finished` without that PR. The merged PRs in `finished` that are in no row count too, at their merge
   time: a person merged them, or another machine did.
 - `flow.finished_7d`: `worker` and `person` split those merges; `closed` counts issues that a worker
@@ -128,7 +128,7 @@ collector and the settings. Times are ISO 8601 with an offset.
   the first key the repo is in `people_unknown`.
 - `finished` comes from `agent-finished.json` next to it, which the worker's housekeeping keeps:
   `{"v": 1, "merged": {"<pr>": [<issue>, "<merged at>"]}, "closed": {"<issue>": "<closed at>"},
-  "asked": {"<issue>": <epoch>}}`. `asked` is when GitHub last said that a delisted issue is open.
+  "asked": {"<issue>": <epoch>}}`. `asked` is when it last asked GitHub about an issue that left the list.
   It covers the worker's branches (`agent/issue-N`). No decision reads it.
 - `run_limit_s` and the slot totals are null when the settings cannot be read.
 - `now.agents`: worker runs that work on something. Polls are only in `now.polling`. `title` can be
