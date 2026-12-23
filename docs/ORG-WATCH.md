@@ -457,7 +457,11 @@ issue waits.
    this step again. So rounds land one at a time, each tested with the ones before
    it. More active rounds mean more gate runs and more conflicts between rounds.
 7. The round goes to the base branch in its own PR, `round/<name>` to the base.
-   When the gate is green, the worker merges it and deletes the round branch. It
+   The worker opens this PR only when the gate is green, or when a person must
+   act: GitHub shows an open PR as ready to merge, also while the gate runs. If
+   the PR is there from an earlier run, it has the label `agent:testing` during
+   the gate. Do not merge it then. If a person does, the worker stops that run.
+   After a green gate the worker merges the PR and deletes the round branch. It
    keeps the branch while an open PR targets it. If
    issues with that name are left, the same name starts again from the new base.
 
@@ -524,6 +528,7 @@ the round are refused.
 | `agent:running` | Yellow (`fbca04`) | A worker is on this issue now. |
 | `agent:complete` | Green (`0e8a16`) | The worker opened a PR. It stays while the worker resolves conflicts in that PR. |
 | `agent:needs-human` | Red (`d93f0b`) | The worker stopped. A person must act. |
+| `agent:testing` | Yellow (`fbca04`) | Only on the PR of a build round: its full gate runs now. Do not merge it. |
 
 The worker retries a failed final label edit up to twice. If `agent:running` stays
 after the claim is released, the next tick checks the PR. An open or merged PR

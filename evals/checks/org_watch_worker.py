@@ -412,7 +412,17 @@ with (Path(os.environ["OUT"]) / f"{Path(sys.argv[0]).stem}.jsonl").open("a") as 
                                 if k.startswith("GIT_CONFIG_") or k == "PATH"},
                         "helpers": git("config", "--get-all", "credential.helper").stdout,
                         "status": git("status", "--porcelain").stdout,
+                        "pr_open": (Path(os.environ["OUT"]) / "created.json").exists(),
                         "head": git("rev-parse", "HEAD").stdout.strip()}) + "\n")
+person = os.environ.get("TEST_GATE_PERSON")  # what a person does to round/one during the gate
+if person == "merge":
+    git("push", "-q", "origin", "origin/round/one:refs/heads/next").check_returncode()
+elif person == "squash":  # and the branch is deleted
+    new = git("commit-tree", "origin/round/one^{tree}", "-p", "origin/next", "-m", "Squashed").stdout.strip()
+    git("push", "-q", "origin", f"{new}:refs/heads/next", ":refs/heads/round/one").check_returncode()
+elif person == "close":
+    fixture = Path(os.environ["OUT"]) / "fixture.json"
+    fixture.write_text(json.dumps({**json.loads(fixture.read_text()), "view": {"state": "CLOSED"}}))
 if os.environ.get("TEST_GATE_HANG"):
     import time
     child = subprocess.Popen(["sleep", "300"])
@@ -1378,6 +1388,7 @@ try:
             "agent:running": ("fbca04", "A worker is on this issue now"),
             "agent:complete": ("0e8a16", "The worker opened a PR"),
             "agent:needs-human": ("d93f0b", "The worker stopped; a person must act"),
+            "agent:testing": ("fbca04", "The full gate runs on this round now; do not merge it"),
         }
         creates = calls("label", "create")
         events = rows("events")
@@ -1394,7 +1405,7 @@ try:
         bodies = posts() + patches()
         check("status-happy", p.returncode == 0 and pushed() and clean() and cost() == 0.25
               and len(calls("label", "list")) == 1
-              and len(creates) == 3 and {a[2] for a in creates} == set(expected_labels)
+              and len(creates) == len(expected_labels) and {a[2] for a in creates} == set(expected_labels)
               and all(option(a, "--color") == expected_labels[a[2]][0]
                       and option(a, "--description") == expected_labels[a[2]][1]
                       and "--force" not in a for a in creates)
@@ -1414,7 +1425,8 @@ try:
 
     with case("labels-exist"):
         setup("labels-exist", labels=[{"name": name} for name in
-                                     ("agent:running", "agent:complete", "agent:needs-human")])
+                                     ("agent:running", "agent:complete", "agent:needs-human",
+                                      "agent:testing")])
         p = tick()
         check("labels-exist", p.returncode == 0 and pushed() and clean()
               and len(calls("label", "list")) == 1 and not calls("label", "create")
@@ -2381,7 +2393,14 @@ try:
         return f"refs/heads/round/{name}" in git(BARE, "for-each-ref", "--format=%(refname)").split("\n")
 
     def human_label() -> bool:
-        return any(a[3].endswith("/issues/1/labels") for a in calls("api", "--method", "POST"))
+        return any(a[3].endswith("/issues/1/labels") and "labels[]=agent:needs-human" in a
+                   for a in calls("api", "--method", "POST"))
+
+    def testing_label() -> list[str]:
+        """What the runs did with agent:testing, in order: the PR numbers, added (+) or removed (-)."""
+        return [("+" if a[2] == "POST" else "-") + a[3].split("/")[4] for a in calls("api", "--method")
+                if "labels[]=agent:testing" in a or a[3].endswith("/labels/agent:testing")]
+
 
     def filled(name: str, issues: list | None = None, n: int = 1, when: str = "", **kw: object) -> str:
         """round/one with n merged changes. Returns its head."""
@@ -2564,6 +2583,71 @@ try:
             "labels": [{"name": "agent:needs-human"}]}], **kw)
         TRIES.write_text(json.dumps({"_landing": "one", "_rounds": {"one": {"tries": 0}}}))
         return head
+
+    def reopened(name: str, **kw: object) -> str:
+        """round/one, with its PR #9 open from an earlier run. Returns its head."""
+        head = held(name, [], **kw)
+        data = json.loads((OUT / "fixture.json").read_text())
+        data["prs"][0]["labels"] = []
+        (OUT / "fixture.json").write_text(json.dumps(data))
+        return head
+
+    with case("round-pr-after-gate"):  # GitHub shows an open PR as ready to merge
+        filled("round-pr-after-gate")
+        p = rounds()
+        check("round-pr-after-gate", [g["pr_open"] for g in rows("gate")] == [False] and len(merges()) == 1
+              and "full gate passed" in option(calls("pr", "create")[0], "--body")
+              and not testing_label(), p.stdout + p.stderr)
+
+    with case("round-pr-after-red-gates"):
+        filled("round-pr-after-red-gates")
+        p = rounds(TEST_GATE_FAIL="1")
+        check("round-pr-after-red-gates", [g["pr_open"] for g in rows("gate")] == [False] * 3
+              and "A person must act: gate failed" in option(calls("pr", "create")[0], "--body")
+              and human_label(), p.stdout + p.stderr)
+
+    with case("round-testing-label"):
+        reopened("round-testing-label")
+        p = rounds()
+        check("round-testing-label", len(merges()) == 1 and testing_label() == ["+9", "-9"]
+              and not calls("pr", "create"), p.stdout + p.stderr)
+
+    with case("round-testing-label-red"):
+        reopened("round-testing-label-red")
+        p = rounds(TEST_GATE_FAIL="1")
+        added = [a[3].split("/")[4] for a in calls("api", "--method", "POST") if "labels[]=agent:needs-human" in a]
+        check("round-testing-label-red", testing_label() == ["+9", "-9"] and added == ["9"], p.stdout + p.stderr)
+
+    with case("round-testing-label-term"):
+        reopened("round-testing-label-term")
+        (OUT / "token").write_text("acme-app-token")
+        env = tick_env("commit", **{
+            "HARNESS_POLICY": json.dumps({**POLICY, "worker": {
+                "kind": "standard", "gate": "scripts/gate.sh", "check": "scripts/check.sh",
+                "rounds": "required"}}),
+            "HARNESS_AUTO_MERGE": AUTO, "TEST_GATE_HANG": "1"})
+        proc = subprocess.Popen([WORKER_PYTHON, str(TARGET / "bin/agent-worker")], cwd=REPO, env=env,
+                                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        end = time.monotonic() + 60
+        while not (OUT / "grandchild.pid").exists() and time.monotonic() < end:
+            time.sleep(0.1)
+        proc.terminate()
+        said = proc.communicate(timeout=60)[0]
+        check("round-testing-label-term", testing_label() == ["+9", "-9"] and not merges()
+              and not human_label(), said)
+
+    for person in ("merge", "squash", "close"):
+        for gate in ("green", "red"):
+            name = f"round-person-{person}-{gate}"
+            with case(name):  # during the gate: no fix agent, push, comment or label
+                (reopened if person == "close" else filled)(name)
+                p = rounds(TEST_GATE_PERSON=person, **({"TEST_GATE_FAIL": "1"} if gate == "red" else {}))
+                check(name, p.returncode == 0 and "a person merged or closed it" in p.stdout
+                      and len(rows("gate")) == 1 and not rows("claude") and not merges() and not posts()
+                      and not calls("pr", "create") and has_round() == (person != "squash")
+                      and not any("labels[]=agent:needs-human" in a for a in calls("api", "--method", "POST"))
+                      and tries().get("_rounds", {}).get("one", {}).get("tries", 0) == 0,
+                      p.stdout + p.stderr)
 
     with case("round-held-others-go-on"):
         head = held("round-held-others-go-on", [of(1), of(2, "two")])

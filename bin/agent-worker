@@ -84,6 +84,7 @@ SHUTDOWN_GRACE = 15  # Leave margin before watch-tick's 20-second KILL.
 RUNNING = "agent:running"
 COMPLETE = "agent:complete"
 NEEDS_HUMAN = "agent:needs-human"
+TESTING = "agent:testing"  # Information only: no code decides on it.
 # The commit status a passed gate posts on the pushed head. A repo can merge on
 # approval when it is green (examples/acme/org-watch/merge-on-approval.yml).
 GATE_STATUS_CONTEXT = "gate"
@@ -91,6 +92,7 @@ LABELS = {
     RUNNING: ("fbca04", "A worker is on this issue now"),
     COMPLETE: ("0e8a16", "The worker opened a PR"),
     NEEDS_HUMAN: ("d93f0b", "The worker stopped; a person must act"),
+    TESTING: ("fbca04", "The full gate runs on this round now; do not merge it"),
 }
 status_failures = 0
 labels_ready: bool | None = None
@@ -2199,12 +2201,35 @@ ROUND_TRIES = 3  # Red gates (or refused merges) of one round before a person mu
 
 
 class RoundStatus(MergeStatus):
-    """The run that gates and merges a round. n is the number of the round's PR."""
+    """The run that gates and merges a round. GitHub shows an open PR as ready to merge, also
+    while the gate runs. So a round gets its PR only after a green gate, or when a person must
+    act. A PR that is there from an earlier run has the label TESTING during this one."""
 
-    def __init__(self, name: str, tries: Tries, pr: int):
-        super().__init__(str(pr), tries, pr)
-        self.name, self.maximum = name, ROUND_TRIES
-        self.k = self.previous = tries.get("_rounds", {}).get(name, {}).get("tries", 0)
+    def __init__(self, name: str, rounds: Rounds, head: str, pr: int | None):
+        super().__init__(str(pr or f"(round {name})"), rounds.tries, pr)
+        self.name, self.maximum, self.rounds = name, ROUND_TRIES, rounds
+        self.head = head  # the round's commit on GitHub, as far as this run knows
+        self.k = self.previous = rounds.tries.get("_rounds", {}).get(name, {}).get("tries", 0)
+        self.labeled = pr is not None
+        if self.labeled:
+            ensure_labels()
+            label_pr(self.n, TESTING)
+
+    def local(self, phase: str) -> None:
+        report_phase(phase, issue=self.pr, pr=self.pr)
+
+    def open_pr(self, why: str) -> None:
+        """Open the round's PR if there is none."""
+        if self.pr is None:
+            self.pr = open_round_pr(self.rounds, self.name, why)
+            self.n = str(self.pr)
+
+    def over(self) -> bool:
+        """A person merged the round, deleted its branch or closed its PR during this run."""
+        ref = f"refs/heads/{ROUND}{self.name}"
+        return ((self.pr is not None and view_pr(self.pr)["state"] != "OPEN")
+                or not run("git", "ls-remote", "--heads", "origin", ref, timeout=300).stdout.strip()
+                or is_ancestor(self.head, base_commit(self.rounds.common, self.rounds.land)))
 
     def _set(self, k: int) -> None:
         self.k = k
@@ -2220,10 +2245,14 @@ class RoundStatus(MergeStatus):
     def finish(self, outcome: str) -> None:
         self.local("finish")
         print(redact(f"round {self.name}, PR #{self.pr}: {outcome}"))
+        if self.labeled:  # A killed run leaves the label; the next run of the round ends here too.
+            _status_gh("api", "--method", "DELETE",
+                       f"repos/{{owner}}/{{repo}}/issues/{self.n}/labels/{TESTING}", force=True, count=False)
         if self.succeeded or term_at is not None or (
-                self.k < self.maximum and not self.non_retryable):
+                self.k < self.maximum and not self.non_retryable) or self.over():
             return
-        if not label_for_person(self.n):
+        self.open_pr(f"A person must act: {outcome}.")
+        if not label_pr(self.n, NEEDS_HUMAN):
             return  # The next tick tries again.
         self._set(0)
         mention = " ".join(f"@{login}" for login in notify)
@@ -2234,14 +2263,14 @@ class RoundStatus(MergeStatus):
                 + (f"\n\n{self.problem}" if self.problem else ""))
 
 
-def label_for_person(number: str) -> bool:
+def label_pr(number: str, label: str) -> bool:
     # The API, not `gh issue edit`: this number is a PR.
     return _status_gh("api", "--method", "POST", f"repos/{{owner}}/{{repo}}/issues/{number}/labels",
-                      "-f", f"labels[]={NEEDS_HUMAN}", force=True) is not None
+                      "-f", f"labels[]={label}", force=True) is not None
 
 
-def round_pr(rounds: Rounds, name: str, due: str) -> tuple[int, bool]:
-    """(number, waits for a person) of the round's PR. Opens it if there is none."""
+def round_pr(rounds: Rounds, name: str) -> tuple[int | None, bool]:
+    """(number, waits for a person) of the round's open PR. The number is None if there is none."""
     branch = ROUND + name
     # A fork can have a branch of the same name.
     found = [pr for pr in gh("pr", "list", "--state", "open", "--head", branch, "--base", rounds.land,
@@ -2249,12 +2278,15 @@ def round_pr(rounds: Rounds, name: str, due: str) -> tuple[int, bool]:
              if not pr["isCrossRepository"]]
     if found:
         return found[0]["number"], NEEDS_HUMAN in {label["name"] for label in found[0]["labels"]}
+    return None, False
+
+
+def open_round_pr(rounds: Rounds, name: str, why: str) -> int:
     changes = "\n".join(f"- {subject}" for _, subject in rounds.commits[name])
-    p = run("gh", "pr", "create", "--base", rounds.land, "--head", branch,
+    p = run("gh", "pr", "create", "--base", rounds.land, "--head", ROUND + name,
             "--title", f"Build round: {name}", "--body", body_text(
-                f"The full gate runs on this round now: {due}. When it is green, the worker merges "
-                f"the round into `{rounds.land}`.\n\n" + fenced(changes, 6000)))
-    return int(re.search(r"/pull/(\d+)", p.stdout)[1]), False
+                f"{why}\n\n" + fenced(changes, 6000)))
+    return int(re.search(r"/pull/(\d+)", p.stdout)[1])
 
 
 def push_round(job: Job, wt: Path, head: str, branch: str) -> bool:
@@ -2266,6 +2298,8 @@ def push_round(job: Job, wt: Path, head: str, branch: str) -> bool:
         job.outcome = "push failed"
         job.status.report("The worker could not push to the round.\n\n"
                           + fenced(redact(p.stderr)[-1500:], 3000))
+    else:
+        job.status.head = head
     return p.returncode == 0
 
 
@@ -2275,13 +2309,20 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
     land, tries, common = rounds.land, rounds.tries, rounds.common
     branch = ROUND + name
     old = base_commit(common, branch)
-    number, held = round_pr(rounds, name, due)
+    number, held = round_pr(rounds, name)
     if held:
         print(f"round {name}: PR #{number} waits for a person")
         return 0
     job.kind = "gate"
-    status = job.status = RoundStatus(name, tries, number)
+    print(f"round {name} is due: {due}")
+    status = job.status = RoundStatus(name, rounds, old, number)
     job.outcome = "the round run failed"
+    def left() -> bool:
+        """True, and the run ends quietly, when a person took the round during it."""
+        if status.over():
+            status.succeeded = True
+            job.outcome = f"stopped: a person merged or closed it during the run ({job.outcome})"
+        return status.succeeded
     status.local("setup")
     target = base_commit(common, land)
     # Not the round's own name: add_worktree removes a worktree that has the branch, and
@@ -2302,6 +2343,8 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
         while True:
             commit = head
             head = run_gate(job, wt, target, gate, deadline, report_red=False)
+            if left():
+                return 0
             if head is not None:
                 break
             if not job.gate_log:
@@ -2325,6 +2368,8 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
                 status.non_retryable = True
                 job.outcome = "the fix agent changed the history of the round"
                 return 0
+            if left():
+                return 0
             # Keep the fix, also when this run stops before the next gate.
             if head != commit and not push_round(job, wt, head, branch):
                 return 1
@@ -2334,17 +2379,23 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
         report_gate_status(job, head, gate, wt)
         tries.update(lambda t: t.setdefault("_rounds", {}).setdefault(name, {}).update(
             green=[head, target]))
-    if for_a_person(str(number), number, target, head, tries, auto):
-        label_for_person(str(number))
-        status.succeeded = True
-        job.outcome = "the gate passed; a person must merge it"
-        return 0
     job.outcome = "the merge call failed"
     land_lock = wait_merge_lock(common, land)  # Rounds land one at a time.
     if land_lock is None:
         job.outcome = "not merged: another round merges now"
         return 0
-    # If another round landed since the gate, this stops here and the next tick gates again.
+    # If another round landed since the gate, this stops before it opens a PR for a round
+    # that is not tested on the new base. The next tick gates again.
+    if base_commit(common, land) != target:
+        job.outcome = f"not merged: {land} moved"
+        return 0
+    status.open_pr(f"The full gate passed on this round. The worker merges it into `{land}` now.")
+    number = status.pr
+    if for_a_person(str(number), number, target, head, tries, auto):
+        label_pr(str(number), NEEDS_HUMAN)
+        status.succeeded = True
+        job.outcome = "the gate passed; a person must merge it"
+        return 0
     why = merge_now(job, str(number), number, head, target, land, common, auto)
     land_lock.close()
     if why is not None:
