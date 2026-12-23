@@ -1087,8 +1087,15 @@ try:
 
     with case("gate-no-time"):
         setup("gate-no-time")
-        p = tick(gate="scripts/gate.sh", AGENT_WORKER_CLAUDE_TIMEOUT="30",
-                 HARNESS_WORKER_DEADLINE=str(time.time() + 5 * 60 + 1))
+        # When the agent has reported, the time that is kept for the finish is all that is left.
+        # Not a deadline that ends just then: that depends on the speed of the machine.
+        p = run_patched("old = w.did.usage\n"
+                        "def usage(*a):\n"
+                        "    old(*a)\n"
+                        "    w.TAIL = 10 ** 6\n"
+                        "w.did.usage = usage", tick_env(
+                            gate="scripts/gate.sh", HARNESS_WORKER_DEADLINE=str(time.time() + 3000)))
+        take_works()
         check("gate-no-time", p.returncode == 0 and rows("claude") and not rows("gate") and not pushed()
               and any("no time left to run the gate" in b for b in posts())
               and WORKS[-1]["first_gate"] is None and WORKS[-1]["gate_kind"] is None, f"{WORKS} {p.stderr}")
