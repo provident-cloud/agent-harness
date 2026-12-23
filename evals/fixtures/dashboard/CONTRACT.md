@@ -50,7 +50,8 @@ The budget never reads it. It holds numbers and fixed words only.
 
 An **attempt** is a row whose `result` has "yes". An **unrecorded** row is a `ran` row with
 no `work` that did something: `exit` is not 0, or `cost_usd` is not 0 (null counts), or it has
-`merged`, `timed_out`, `terminated` or `direct_push`. All other `ran` rows are **polls**.
+`merged`, `timed_out`, `terminated` or `direct_push`. A `deferred` row had work, so it is neither.
+All other `ran` rows are **polls**.
 
 ## 2. `lib/factory_metrics.py`
 

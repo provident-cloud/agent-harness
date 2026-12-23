@@ -190,6 +190,8 @@ def _finish(bucket: dict[str, Any]) -> dict[str, Any]:
 
 
 def summarize_offload(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    # Model calls carry an alias even when they fail before getting a route.
+    rows = [row for row in rows if row.get("alias")]
     overall = _blank_bucket()
     by_alias: dict[str, dict[str, Any]] = defaultdict(_blank_bucket)
     by_tool: dict[str, dict[str, Any]] = defaultdict(_blank_bucket)
