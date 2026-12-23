@@ -437,6 +437,21 @@ def park(n: str, tries: Tries) -> None:
     tries.update(change)
 
 
+def note_needs_human(issues: list, closed: set[str], tries: Tries) -> None:
+    """Store the open listed issues that wait for a person as `_needs_human`, for the
+    dashboard. Display only: no decision may read it, and a failure never fails the tick.
+    Hold the housekeeping lock."""
+    try:
+        waiting = sorted({int(i["number"]) for i in issues if str(i["number"]) not in closed
+                          and NEEDS_HUMAN in {label["name"] for label in i.get("labels", [])}})
+        tries.reload()  # An earlier holder of the lock can have written since this run began.
+        if tries.get("_needs_human") != waiting:  # An absent key is not []: write it once.
+            tries.update(lambda t: t.__setitem__("_needs_human", waiting))
+    except Exception as exc:
+        print(f"agent-worker: could not store the issues that wait for a person "
+              f"({type(exc).__name__})", file=sys.stderr)
+
+
 def try_lock(path: Path):
     """An open, exclusively locked file, or None when another process holds it."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -2680,8 +2695,11 @@ def main() -> int:
                          "--author", author, "--limit", "1000",
                          "--json", "number,title,createdAt,labels,body")
         merged: dict = {}  # (head, base or None) -> merged PRs, for this tick only
+        every = issues
         issues = [i for i in issues if str(i["number"]) not in deferred]
         closed = close_merged(issues, base, merged) if house else set()
+        if house:
+            note_needs_human(every, closed, tries)
         issues = [i for i in issues if str(i["number"]) not in closed]
         listed = {str(i["number"]) for i in issues} | deferred
         for record in ("_waiting", "_queued", "_merge"):

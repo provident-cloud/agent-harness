@@ -847,7 +847,7 @@ try:
         setup("nothing-to-do", issues=[])
         p = tick()
         check("nothing-to-do", p.returncode == 0 and "nothing to do" in p.stdout
-              and cost() == 0 and not rows("claude") and not TRIES.exists() and clean()
+              and cost() == 0 and not rows("claude") and tries() == {"_needs_human": []} and clean()
               and not calls("label") and not edits() and not calls("api"), p.stderr)
 
     with case("happy-path"):
@@ -1269,7 +1269,8 @@ try:
             setup(f"select-fails-{kind}")
             p = tick(TEST_SELECT=f"fail-{kind}")
             check(f"select-fails-{kind}", p.returncode == 1 and "TLS handshake timeout" in p.stderr
-                  and cost() == 0 and not rows("claude") and not TRIES.exists() and clean(), p.stderr)
+                  and cost() == 0 and not rows("claude") and clean()
+                  and (tries() == {"_needs_human": []} if kind == "pr" else not TRIES.exists()), p.stderr)
 
     with case("term-before-agent"):
         setup("term-before-agent")
@@ -1562,7 +1563,7 @@ try:
             git(REPO, "push", "origin", "origin/next:refs/heads/agent/issue-1")
             if fail:
                 TRIES.write_text(json.dumps({"1": 1}))
-            before_tries = TRIES.read_text() if TRIES.exists() else None
+            before_tries = tries() if fail else {}
             # A gate is set, but recovery runs no gate, so it posts no status.
             p = tick(gate="scripts/gate.sh", **({"TEST_PR_FAIL": "1"} if fail else {}))
             check(f"recover-pr-{fail}", p.returncode == int(fail) and cost() == 0
@@ -1573,7 +1574,7 @@ try:
                   and (fail or label_edit(add=("agent:complete",),
                                           remove=("agent:running", "agent:needs-human")))
                   and not rows("claude") and not rows("gate")
-                  and (TRIES.read_text() if TRIES.exists() else None) == before_tries
+                  and tries() == {**before_tries, "_needs_human": []}
                   and pushed() and clean(), p.stderr)
             check(f"recover-pr-{fail}-no-status", not commit_statuses(), str(commit_statuses()))
 
@@ -1695,6 +1696,63 @@ try:
               and [r["branch"] for r in rows("claude")] == ["agent/issue-2"]
               and pushed(2) and not pushed(1) and clean(), p.stderr)
 
+    # `_needs_human` in agent-tries.json: the open issues that wait for a person.
+    def relabel(*issues: dict) -> None:
+        data = json.loads((OUT / "fixture.json").read_text())
+        (OUT / "fixture.json").write_text(json.dumps({**data, "issues": list(issues)}))
+
+    stuck = ("agent:needs-human",)
+    with case("needs-human-list"):
+        setup("needs-human-list", issues=[issue(12, labels=stuck), issue(3), issue(5, labels=stuck)],
+              prs=[{"headRefName": "agent/issue-3", "body": "Fixes #3"}])
+        TRIES.write_text(json.dumps({"_parked": ["5", "9"]}))  # 9 is closed: only _parked keeps it
+        p = tick()
+        first, written = tries(), TRIES.stat()
+        q = tick()
+        same = TRIES.stat()
+        check("needs-human-list", p.returncode == q.returncode == 0 and first["_needs_human"] == [5, 12]
+              and first["_parked"] == ["5", "9"] and not rows("claude"), f"{first} {p.stderr}")
+        check("needs-human-written-once", (written.st_ino, written.st_mtime_ns) == (same.st_ino, same.st_mtime_ns))
+        relabel(issue(12), issue(3), issue(5, labels=stuck))  # a person took the label off 12
+        p = tick(mode="nothing")
+        check("needs-human-unlabelled", tries()["_needs_human"] == [5]
+              and [r["branch"] for r in rows("claude")] == ["agent/issue-12"], f"{tries()} {p.stderr}")
+        relabel(issue(3))  # 5 was closed
+        p = tick()
+        check("needs-human-closed", tries()["_needs_human"] == [], f"{tries()} {p.stderr}")
+
+    with case("needs-human-closed-now"):  # this tick closes 1: its PR is merged
+        setup("needs-human-closed-now", issues=[issue(1, labels=stuck), issue(2, labels=stuck)],
+              merged=[{"number": 9, "headRefName": "agent/issue-1", "baseRefName": "next",
+                       "isCrossRepository": False}])
+        p = tick()
+        check("needs-human-closed-now", p.returncode == 0 and [a[2] for a in calls("issue", "close")] == ["1"]
+              and tries()["_needs_human"] == [2], f"{tries()} {p.stderr}")
+
+    with case("needs-human-deferred"):  # its PR lookup failed, so the tick skips it: it still waits
+        setup("needs-human-deferred", issues=[issue(1, labels=(*stuck, "agent:running"))],
+              running=[{"number": 1}])
+        p = tick(TEST_STALE_PR="error")
+        check("needs-human-deferred", p.returncode == 0 and "skipping repair" in p.stderr
+              and tries()["_needs_human"] == [1], f"{tries()} {p.stderr}")
+
+    with case("needs-human-other-housekeeper"):
+        setup("needs-human-other-housekeeper", issues=[issue(1, labels=stuck)])
+        with (TRIES.parent / "agent-housekeeping.lock").open("a") as held_lock:
+            fcntl.flock(held_lock, fcntl.LOCK_EX)
+            p = tick()
+        check("needs-human-other-housekeeper", p.returncode == 0 and not TRIES.exists(), p.stderr)
+
+    with case("needs-human-not-stored"):  # a failed write does not stop the work
+        setup("needs-human-not-stored")
+        p = run_patched("old = w.Tries.update\n"
+                        "def update(self, change):\n"
+                        "    if 'waiting' in change.__code__.co_freevars: raise OSError('acme')\n"
+                        "    old(self, change)\n"
+                        "w.Tries.update = update", tick_env())
+        check("needs-human-not-stored", p.returncode == 0 and pushed() and "_needs_human" not in tries()
+              and "could not store the issues that wait for a person (OSError)" in p.stderr, p.stderr)
+
     with case("parked-retry"):
         setup("parked-retry")
         TRIES.write_text(json.dumps({"1": 2, "_parked": ["1"]}))
@@ -1752,11 +1810,12 @@ try:
             TRIES.write_text(json.dumps(data))
             p = tick(TEST_STALE_PR=kind)
             if lookup_failed:
-                expected = not edits() and not posts() and not rows("claude") and tries() == data
+                expected = not edits() and not posts() and not rows("claude") and tries() == {
+                    **data, "_needs_human": []}
             elif kind == "merged":
                 expected = (len(edits()) == 1 and adds(edits()[0]) == {"agent:complete"}
                             and removes(edits()[0]) == {"agent:running"} and not posts()
-                            and tries() == data)
+                            and tries() == {**data, "_needs_human": []})
             else:
                 expected = (label_edit(add=("agent:needs-human",), remove=("agent:running",))
                             and never_added("agent:complete") and tries().get("_parked") == ["1"]
@@ -2688,6 +2747,12 @@ try:
         setup("round-line-forms", issues=[issue(1, body="- **Build round:** `one`\nDepends on #")])
         p = rounds()
         check("round-line-forms", p.returncode == 0 and has_round() and len(merges()) == 1, p.stderr)
+
+    with case("round-needs-human-list"):  # no round has work: the tick ends early
+        setup("round-needs-human-list", issues=[of(4, labels=("agent:needs-human",))])
+        p = rounds()
+        check("round-needs-human-list", p.returncode == 0 and "no build round has work" in p.stdout
+              and tries()["_needs_human"] == [4], f"{tries()} {p.stdout + p.stderr}")
 
     with case("round-needs-auto-merge"):
         setup("round-needs-auto-merge", issues=[of(1)])
