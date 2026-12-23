@@ -238,7 +238,8 @@
      0
     ]
    }
-  ]
+  ],
+  "finished_7d": null
  },
  "bottlenecks": {
   "days": [
@@ -318,6 +319,7 @@
   "errors": 2,
   "first_gate": {
    "passed": 2,
+   "repaired": 2,
    "ran": 5
   },
   "usage_limited": 1,
@@ -327,6 +329,16 @@
     "code": "opened",
     "count": 2
    },
+   {
+    "code": "agent_timeout",
+    "count": 1
+   },
+   {
+    "code": "gate_failed",
+    "count": 1
+   }
+  ],
+  "stops": [
    {
     "code": "agent_timeout",
     "count": 1

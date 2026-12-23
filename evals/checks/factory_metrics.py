@@ -110,6 +110,34 @@ def bad_fields(path):
     assert "private" not in json.dumps(h, allow_nan=False)
 
 
+def finished(path):
+    """Merges by a person come from the worker's list; a PR in both counts once, as the
+    worker's, on the day of its merge."""
+    day = timedelta(days=1)
+    path.write_bytes(encode([ran(NOW - day, merged={"pr": 1}, cost_usd=6), ran(cost_usd=2),
+                             ran(merged={"pr": 5}, work={"job": "round", "result": "merged"}),
+                             ran(merged={"pr": 7}),  # an old row, not on the list: a round
+                             ran(merged={"pr": 8}, work={"job": "merge", "result": "merged"})]))  # not listed yet
+    j = Journal(path)
+    j.poll()
+    known = {"store": {"merged": {1: NOW - 2 * day, 2: NOW, 3: NOW - day, 4: NOW - 9 * day, 6: NOW + day},
+                       "closed": [NOW - day, NOW - 30 * day]}, "new-store": None,
+             "other": {"merged": {2: NOW}, "closed": []}}
+    h = j.history(NOW, TZ, known)
+    assert h["flow"]["finished_7d"] == dict(worker=2, person=3, closed=1, unknown_repos=["new-store"])
+    assert [d["merged"] for d in h["flow"]["days"]] == [0, 0, 0, 0, 1, 1, 3], h["flow"]["days"]
+    assert [d["cost_per_merged"] for d in h["spend"]["days"]][-2:] == [6, .6667]
+    assert {r["repo"]: r["merged"] for r in h["flow"]["repos"]} == {"store": 2, "other": 1}
+    assert sum(x["merged"] for x in h["flow"]["hours"]) == 3 and h["flow"]["days"][-1]["rounds_landed"] == 2
+    bare = j.history(NOW, TZ)
+    assert bare["flow"]["finished_7d"] is None and sum(d["merged"] for d in bare["flow"]["days"]) == 3
+    # The same through the path that reads old rows again.
+    j.history(NOW + 20 * day, TZ, known)
+    assert j.history(NOW, TZ, known) == h
+    text = prometheus(h)
+    assert 'agent_factory_finished_7d{result="person"} 3' in text
+
+
 def windows(path):
     us = timedelta(microseconds=1)
     day = timedelta(days=1)
@@ -266,7 +294,7 @@ def usage():
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "runs.jsonl"
-        for check in (bad_fields, windows, legacy, daylight, large):
+        for check in (finished, bad_fields, windows, legacy, daylight, large):
             check(path)
         exposition()
         usage()

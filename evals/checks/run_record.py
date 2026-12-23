@@ -44,7 +44,7 @@ def check(name: str, cond: object, detail: object = "") -> None:
 
 WORK = {"v": 1, "job": "issue", "result": "pr_open", "reason": "opened", "issue": 21, "pr": 32,
         "agents": 2, "models": ["acme-large-1", "acme.small-1:0", "acme-2@20310101", "acme-3[1m]"],
-        "first_gate": "fail", "gate_kind": "gate",
+        "first_gate": "fail", "gate_kind": "gate", "asked": True,
         "tokens": {"input": 200, "output": 2000, "cache_read": 70000, "cache_write": 3000},
         "phases": {"setup": 5, "agent": 900.5, "gate_wait": 60, "gate": 300, "push": 4}}
 
@@ -132,6 +132,7 @@ try:
                    ["-acme"], ["acme-1"] * 9, [["acme"]]],
         "first_gate": ["green", True, 1, ["pass"], {}],
         "gate_kind": ["lunch", False, ["gate"]],
+        "asked": [None, 0, 1, "true", [True]],
         "tokens": [0, [], {}, {"input": 1}, {**WORK["tokens"], "acme": 1}, {**WORK["tokens"], "input": True},
                    {**WORK["tokens"], "input": 1.5}, {**WORK["tokens"], "input": -1},
                    {**WORK["tokens"], "input": nan}, {**WORK["tokens"], "input": 10 ** 13},

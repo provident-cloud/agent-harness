@@ -333,7 +333,9 @@ bin/dashboard --json         # the same data, for a script
 - It is read-only, takes no lock, and answers only on this machine.
 - **Success rate** counts issue runs that opened or merged a PR. The exit code is no success:
   a red gate exits 0. Idle polls are counted apart.
-- **Merged** is merged by the worker. **Dollars** are what the CLI reports; on a subscription
+- **Merged** is every merged worker PR. The line under the table says how many a person (or another
+  machine) merged.
+  It is no quality number: nobody may have read a PR that merged. **Dollars** are what the CLI reports; on a subscription
   the bill can differ. `?` marks a day with a run of unknown cost.
 - **Not recorded** means that the run journal does not have the number. It is not 0.
 - **Needs a person** is the open issues with the `needs-human` label, as the worker saw them at

@@ -159,7 +159,7 @@ class Journal:
         pr = obj(row.get("merged")).get("pr")
         merged = repo and type(pr) is int and pr > 0 and outcome == "ran"
         if merged:
-            self.merges.setdefault((repo, pr), (ts, work.get("job") == "round"))
+            self.merges.setdefault((repo, pr), (ts, work.get("job")))
         if work and (self.recorded is None or ts < self.recorded):
             self.recorded = ts
         if h < self.floor:
@@ -219,6 +219,10 @@ class Journal:
         gate = work.get("first_gate")
         if gate in ("pass", "fail"):
             add(ts, ("first_gate", gate))
+            if gate == "fail" and result in ("merged", "pr_open"):
+                add(ts, "repaired")
+        if work.get("asked") is True:
+            add(ts, ("stop", reason if isinstance(reason, str) and reason in REASONS else "other"))
         if work.get("job") == "issue":
             add(ts, ("worked", repo))
             if result in ("merged", "pr_open"):
@@ -242,7 +246,9 @@ class Journal:
         if issue:
             self.last_issue[repo, issue] = run
 
-    def history(self, now: datetime, tz: tzinfo) -> dict:
+    def history(self, now: datetime, tz: tzinfo, finished: dict | None = None) -> dict:
+        """finished: repo -> {"merged": {pr: datetime}, "closed": [datetime]} from the workers'
+        own lists, or None for a repo with no list. Without it, only merges in the journal count."""
         end = stamp(now)
         today = now.astimezone(tz).date()
         dates = [today - timedelta(days=i) for i in reversed(range(7))]
@@ -255,12 +261,12 @@ class Journal:
                 source = self.path.open("rb")
             except FileNotFoundError:
                 self._reset()
-                return self._history(end, tz, dates)
+                return self._history(end, tz, dates, finished)
             with source as f:
                 stat = os.fstat(f.fileno())
                 if (stat.st_dev, stat.st_ino) != self.identity or stat.st_size < self.size:
                     self.poll()
-                    return self.history(now, tz)
+                    return self.history(now, tz, finished)
                 remaining = self.offset
                 for line in f:
                     if len(line) > remaining:
@@ -271,9 +277,9 @@ class Journal:
                         break
             past.merges = self.merges
             past.bad_lines = self.bad_lines
-            return past._history(end, tz, dates)
+            return past._history(end, tz, dates, finished)
         self._expire(start // HOUR)
-        result = self._history(end, tz, dates)
+        result = self._history(end, tz, dates, finished)
         # Later windows can use just the total for an expired, whole civil hour.
         for h, bucket in self.hours.items():
             hi = (h + 1) * HOUR - 1
@@ -284,7 +290,7 @@ class Journal:
                     self.compacted_at, self.zone = end, tz
         return result
 
-    def _history(self, end, tz, dates):
+    def _history(self, end, tz, dates, finished):
         days = [Counter() for _ in dates]
         hours = [Counter() for _ in range(24)]
         recent = Counter()
@@ -316,19 +322,37 @@ class Journal:
                     recent.update(counts if lo >= end - DAY else bucket.collect(end - DAY, stop))
                 lo = stop + 1
 
-        for (repo, _), (ts, is_round) in self.merges.items():
+        def place(ts, *keys):
             if ts > end or ts < end - 8 * DAY:
-                continue
+                return
             local = instant(ts).astimezone(tz)
             i = (local.date() - dates[0]).days
             if 0 <= i < 7:
-                key = ("round" if is_round else "merged", repo)
-                days[i][key] += 1
-                if i == 6:
-                    hours[local.hour][key] += 1
+                for key in keys:
+                    days[i][key] += 1
+                    if i == 6:
+                        hours[local.hour][key] += 1
+
+        for (repo, pr), (ts, job) in self.merges.items():
+            known = (finished or {}).get(repo)
+            # An old row has no job. A PR that is not on the worker's list was a round.
+            is_round = job == "round" or (not job and known and pr not in known["merged"])
+            if known and pr in known["merged"]:
+                ts = stamp(known["merged"][pr])  # the row comes later, perhaps the next day
+            place(ts, *([("round", repo)] if is_round else [("merged", repo), "by_worker"]))
+        for repo, known in (finished or {}).items():
+            for pr, at in (known or {}).get("merged", {}).items():
+                if (repo, pr) not in self.merges:
+                    place(stamp(at), ("merged", repo), "by_person")
+            for at in (known or {}).get("closed", ()):
+                place(stamp(at), "closed")
 
         last = self.last if self.last is not None and self.last <= end else last
         result = summarize(dates, days, hours, recent)
+        result["flow"]["finished_7d"] = None if finished is None else dict(
+            worker=sum(d["by_worker"] for d in days), person=sum(d["by_person"] for d in days),
+            closed=sum(d["closed"] for d in days),
+            unknown_repos=sorted(repo for repo, known in finished.items() if known is None))
         result.update(bad_lines=self.bad_lines,
                       last_row_at=instant(last).isoformat() if last is not None else None,
                       recorded_from=instant(self.recorded).isoformat()
@@ -394,10 +418,10 @@ def summarize(dates, days, hours, recent):
     costs = group(week, "cost")
     repos = []
     today_status = flow_days[-1]["recorded"]
-    for repo in sorted(costs):
+    for repo in sorted({*costs, *group(week, "merged")}):
         today = flow(days[-1], today_status, repo)
         repos.append(dict(repo=repo, **today, merged_days=[d["merged", repo] for d in days]))
-    first_gate = dict(passed=week["first_gate", "pass"], ran=sum(group(week, "first_gate").values()))
+    first_gate = dict(passed=week["first_gate", "pass"], repaired=week["repaired"], ran=sum(group(week, "first_gate").values()))
     waits = group(week, "wait")
     tokens = {k: week["tokens", k] for k in TOKENS}
     tokens["unknown_runs"] = week["unknown_tokens"]
@@ -410,7 +434,8 @@ def summarize(dates, days, hours, recent):
         "quality": dict(attempts=sum(group(week, "worked").values()),
                         opened=sum(group(week, "opened").values()), all_attempts=week["attempt"],
                         errors=week["error"], first_gate=first_gate, usage_limited=week["usage_limited"],
-                        unrecorded=week["unrecorded"], reasons=ranked(group(week, "reason"))),
+                        unrecorded=week["unrecorded"], reasons=ranked(group(week, "reason")),
+                        stops=ranked(group(week, "stop"))),
         "spend": dict(days=spend_days, total_usd_7d=round(week["cost"], 4),
                       unknown_cost_runs_7d=week["unknown_cost"], tokens_7d=tokens if week["work"] else None,
                       repos=[dict(repo=k, cost_usd=round(costs[k], 4),
@@ -463,9 +488,15 @@ def prometheus(snapshot: dict) -> str:
 
     quality = obj(snapshot.get("quality"))
     emit("errors_7d", "Attempt errors in seven days.", quality.get("errors"))
-    for key in ("passed", "ran"):
+    for key in ("passed", "repaired", "ran"):
         emit("first_gate_7d", "First gate counts in seven days.", obj(quality.get("first_gate")).get(key),
              result=key)
+    for row in quality.get("stops") or []:
+        emit("stops_7d", "Runs that asked for a person in seven days.", row.get("count"), reason=row["code"])
+    finished = obj(obj(snapshot.get("flow")).get("finished_7d"))
+    for key in ("worker", "person", "closed"):
+        emit("finished_7d", "Merged by the worker or a person, or closed with no merged PR, in seven days.",
+             finished.get(key), result=key)
     spend = obj(snapshot.get("spend"))
     emit("cost_usd_today", "Known cost today in USD.", today("spend").get("cost_usd"))
     emit("cost_usd_7d", "Known cost in seven days in USD.", spend.get("total_usd_7d"))
