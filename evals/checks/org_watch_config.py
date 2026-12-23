@@ -109,6 +109,12 @@ refused("worker-typo", {**ON, "worker": {"scirpt": "x"}}, "org_watch.worker has 
 refused("limits-typo", {**ON, "limits": {"daily_usd": 5}}, "org_watch.limits has unknown key(s): daily_usd")
 refused("limits-budget-type", {**ON, "limits": {"daily_budget": 0}}, "org_watch.limits.daily_budget")
 refused("limits-negative", {**ON, "limits": {"daily_usd_global": -1}}, "org_watch.limits.daily_usd_global")
+for bad in (float("nan"), float("inf"), float("-inf"), -1, True, "5", None, 10 ** 400):
+    label = "huge-int" if bad == 10 ** 400 else repr(bad)
+    for key in ("daily_usd_per_repo", "daily_usd_global"):
+        refused(f"limits-{key}-{label}", {**ON, "limits": {key: bad}},
+                f"org_watch.limits.{key} must be a finite number >= 0")
+refused("round-hours-huge-int", {**ON, "worker": {"round_hours": 10 ** 400}}, "worker.round_hours")
 refused("limits-zero-slots", {**ON, "limits": {"max_concurrent_ticks": 0}},
         "org_watch.limits.max_concurrent_ticks must be an integer >= 1")
 refused("limits-lanes-too-many", {**ON, "limits": {"max_parallel_workers_per_repo": 9}},
@@ -155,6 +161,21 @@ try:
 except h.HarnessError as exc:
     raised = str(exc)
 check("policy-cannot-raise-parallel", "above the harness cap of 1" in raised, raised)
+for key, bad, needle in [
+        *(("daily_usd", v, "limits.daily_usd must be a finite number >= 0")
+          for v in (float("nan"), float("inf"), float("-inf"), -1, True, "5", None, 10 ** 400)),
+        ("daily_runs", float("nan"), "limits.daily_runs must be a whole number >= 0"),
+        ("daily_runs", 1.5, "limits.daily_runs must be a whole number >= 0")]:
+    try:
+        h.parse_enablement({**ENABLE, "limits": {key: bad}}, one)
+        raised = ""
+    except h.HarnessError as exc:
+        raised = str(exc)
+    except Exception as exc:  # an error that names nothing
+        raised = f"{type(exc).__name__}"
+    check(f"policy-{key}-{'huge-int' if bad == 10 ** 400 else repr(bad)}", needle in raised, raised[:200])
+check("policy-good-usd", [h.parse_enablement({**ENABLE, "limits": {"daily_usd": v}}, one).daily_usd
+                          for v in (0, 2, 2.5, 10)] == [0, 2, 2.5, 10])
 check("policy-parallel-absent-not-stored",
       "max_parallel_workers" not in h.parse_enablement(ENABLE, two).to_dict())
 check("policy-parallel-stored", h.parse_enablement({**ENABLE, "limits": {"max_parallel_workers": 1}},

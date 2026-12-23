@@ -75,6 +75,7 @@ if [ -n "$TEST_SLEEP" ]; then
   sleep "$TEST_SLEEP"
 fi
 [ -n "$TEST_COST" ] && printf '{"cost_usd": %s}' "$TEST_COST" > "$HARNESS_COST_FILE"
+[ -n "$TEST_COST_FROM" ] && cp "$OUT/cost-in" "$HARNESS_COST_FILE"
 touch "$OUT/ran"
 exit "${TEST_EXIT:-0}"
 '''
@@ -314,6 +315,20 @@ try:
         tick(TEST_COST="0.1")
         check(f"bad-cost-{label}-spends-the-day", not ran()
               and "reported no cost" in rows()[-1].get("reason", ""), str(rows()[-1]))
+    # The rest of the cost file is hostile: the `ran` row is written, without the bad field.
+    deep = "[" * 100_000 + "]" * 100_000
+    for label, value in {"deep": deep, "deep-merged": '0.1, "merged": {"pr": ' + deep + "}",
+                         "nested-merged": '0.1, "merged": {"pr": ' + "[" * 900 + "]" * 900 + "}",
+                         "nan-wait": '0.1, "gate_wait_s": NaN', "inf-wait": '0.1, "gate_wait_s": Infinity',
+                         "negative-wait": '0.1, "gate_wait_s": -1'}.items():
+        reset()
+        (OUT / "cost-in").write_text('{"cost_usd": %s}' % value)
+        code, err = tick(TEST_COST_FROM="1")
+        r = rows()[-1]
+        check(f"cost-file-{label}-row-written", code == 0 and r["outcome"] == "ran"
+              and r["cost_usd"] == (None if label.startswith("deep") else 0.1)
+              and "gate_wait_s" not in r and not (r.get("merged") or {}).get("pr"),
+              f"exit {code} {str(r)[:300]} {err[-300:]}")
     reset()
     tick()
     config(budget=False)  # same journal: one unknown cost, then dollars and runs over the caps
@@ -354,6 +369,15 @@ try:
     tick(TEST_COST="0.1")
     check("stored-bad-cost-not-in-estimate", not ran()
           and "daily budget spent ($5.00/$5.00)" in rows()[-1].get("reason", ""), str(rows()[-1:]))
+    # A NaN cap in a policy that was stored before the parser refused it.
+    reset()
+    nan_cap = json.loads(STATE.read_text())["repos"]["ID-app"]["key1"]
+    nan_cap["policy"]["daily_usd"] = float("nan")
+    state(key1=nan_cap)
+    tick(TEST_COST="0.1")
+    check("stored-nan-cap-blocks", not ran() and "the cap is unknown" in rows()[-1].get("reason", ""),
+          str(rows()[-1:]))
+    state()
     # Good rows still work: an old unknown, idle runs (0 and 0.0), an int and a float.
     reset()
     seed("ran", ts=old, cost_usd=None)
