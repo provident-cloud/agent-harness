@@ -420,6 +420,9 @@ if person == "merge":
 elif person == "squash":  # and the branch is deleted
     new = git("commit-tree", "origin/round/one^{tree}", "-p", "origin/next", "-m", "Squashed").stdout.strip()
     git("push", "-q", "origin", f"{new}:refs/heads/next", ":refs/heads/round/one").check_returncode()
+elif person == "land":  # another change lands in the base
+    new = git("commit-tree", "origin/next^{tree}", "-p", "origin/next", "-m", "Acme base fix").stdout.strip()
+    git("push", "-q", "origin", f"{new}:refs/heads/next").check_returncode()
 elif person == "close":
     fixture = Path(os.environ["OUT"]) / "fixture.json"
     fixture.write_text(json.dumps({**json.loads(fixture.read_text()), "view": {"state": "CLOSED"}}))
@@ -2636,6 +2639,28 @@ try:
         check("round-testing-label-term", testing_label() == ["+9", "-9"] and not merges()
               and not human_label(), said)
 
+    with case("round-red-on-old-base"):  # the base moved: no fix agent and no try, then a new gate
+        filled("round-red-on-old-base")
+        p = rounds(TEST_GATE_PERSON="land", TEST_GATE_FAIL="1")
+        check("round-red-on-old-base", "tests on the new next" in p.stdout and len(rows("gate")) == 1
+              and not rows("claude") and not posts() and not merges() and not human_label()
+              and tries()["_landing"] == ["one"] and tries()["_rounds"]["one"].get("tries", 0) == 0,
+              p.stdout + p.stderr)
+        p = rounds()
+        check("round-old-base-then-green", len(rows("gate")) == 2 and len(merges()) == 1
+              and not rows("claude"), p.stdout + p.stderr)
+
+    with case("round-red-base-always-moves"):  # each free gate needs a counted one before it
+        filled("round-red-base-always-moves")
+        seen = []
+        for _ in range(6):
+            p = rounds(TEST_GATE_PERSON="land", TEST_GATE_FAIL="1")
+            seen.append((len(rows("gate")), len(rows("claude"))))
+            if human_label():
+                break
+        check("round-red-base-always-moves", human_label() and not merges()
+              and seen == [(1, 0), (3, 1), (5, 2), (6, 2)], f"{seen}\n" + p.stdout + p.stderr)
+
     for person in ("merge", "squash", "close"):
         for gate in ("green", "red"):
             name = f"round-person-{person}-{gate}"
@@ -2791,7 +2816,8 @@ try:
     with case("round-notify"):
         filled("round-notify")
         p = rounds(limits={"size": 1}, TEST_GATE_FAIL="1", HARNESS_NOTIFY='["acme-lead"]')
-        check("round-notify", posts()[-1].startswith("@acme-lead ") and "Other rounds go on" in posts()[-1],
+        check("round-notify", posts()[-1].startswith("@acme-lead ") and "Other rounds go on" in posts()[-1]
+              and "`round/one`" in posts()[-1],
               p.stdout + p.stderr)
 
     with case("round-merge-refused"):
