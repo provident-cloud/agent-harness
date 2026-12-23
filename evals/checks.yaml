@@ -121,7 +121,8 @@ checks:
     timeout: 600
 
   - id: run-record
-    run: python3 -I "$HARNESS_ROOT/evals/checks/run_record.py"
+    # It loads bin/agent-worker, so it needs that script's Python.
+    run: uv run --quiet --no-project --python ">=3.11" python -I "$HARNESS_ROOT/evals/checks/run_record.py"
     trap: >
       A file that the agent can write puts text, a wrong word or a wrong number
       into the run journal, blocks the tick, or loses the run's row.

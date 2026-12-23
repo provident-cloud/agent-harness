@@ -761,13 +761,22 @@ def worker_fields(path: Path) -> dict[str, Any]:
     return {}
 
 
-def read_work(path: Path | None, name: str, duration: float, killed: str = "") -> dict[str, Any]:
+def drop_run_status(path: Path | None) -> None:
+    for f in (path, path.with_suffix(".tmp")) if path else ():
+        try:
+            f.unlink(missing_ok=True)
+        except OSError:
+            pass  # already read; a later tick removes it
+
+
+def read_work(path: Path | None, name: str, duration: float, killed: str = "",
+              ended: float | None = None) -> dict[str, Any]:
     """{"work": what the worker says it did}, or {} with a warning. The `ran` row must be
     written whatever the agent did to this file."""
     if path is None:  # a repo's own script, or run_status_path() already warned
         return {}
     try:
-        work, problems = run_record.load(path, time.time(), duration, killed)
+        work, problems = run_record.load(path, ended or time.time(), duration, killed)
     except (OSError, run_record.BadRecord) as exc:
         why = exc.strerror if isinstance(exc, OSError) else exc
         h.warn(f"watch-tick {name}: no record of what this run did ({why})")
@@ -989,12 +998,10 @@ def main(argv: list[str]) -> int:
                 running.write_text(json.dumps({"pid": proc.pid, "repo": name, "lane": LANE, "run_id": run_id,
                                                "lstart": process_start(proc.pid)}))
                 code = proc.wait(timeout=max(0, started + timeout - time.monotonic()))
-                work = read_work(run_status, name, time.monotonic() - started)
             except subprocess.TimeoutExpired:
                 timed_out = True
                 kill_group(proc)
                 code = proc.returncode if proc.returncode is not None else -9
-                work = read_work(run_status, name, time.monotonic() - started, "timeout")
             except BaseException:  # SIGTERM (see main) or an error: the token dies, so does the run
                 kill_group(proc)
                 record(repo=name, outcome="ran", run_id=run_id, worker=worker["kind"],
@@ -1005,16 +1012,12 @@ def main(argv: list[str]) -> int:
                        identity=cred.name if cred else "machine-user",
                        **worker_fields(cost_file),  # `merged`: a stop can come after the merge
                        **read_work(run_status, name, time.monotonic() - started, "stopped"))
+                drop_run_status(run_status)
                 raise
             finally:
                 unrevoked = cred.close() if cred else 0
                 running.unlink(missing_ok=True)
-                for f in (run_status, run_status.with_suffix(".tmp")) if run_status else ():
-                    try:
-                        f.unlink(missing_ok=True)
-                    except OSError:
-                        pass  # already read; a later tick removes it
-            duration = round(time.monotonic() - started, 1)
+            duration, ended = round(time.monotonic() - started, 1), time.time()
             cost = run_cost(cost_file, name)
             extra_fields = worker_fields(cost_file)
         finally:
@@ -1058,6 +1061,9 @@ def main(argv: list[str]) -> int:
                            "nobody checked this run")
             if why:
                 revoke(name, why)
+        # Read it here, where no signal can end the tick: a display must not cost the row.
+        work = read_work(run_status, name, duration, "timeout" if timed_out else "", ended)
+        drop_run_status(run_status)
         record(repo=name, outcome="ran", run_id=run_id, exit=code, duration_s=duration, cost_usd=cost,
                worker=worker["kind"],
                timed_out=timed_out, direct_push=pushed or None,

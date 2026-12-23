@@ -500,7 +500,8 @@ class Collector:
         except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
             return
         a.phase, a.phase_since, a.issue, a.pr = rec["phase"], since, issue, pr
-        ended = rec.get("phases")
+        work = rec.get("work")
+        ended = work.get("phases") if isinstance(work, dict) else None
         a.phases = {k: float(v) for k, v in (ended.items() if isinstance(ended, dict) else ())
                     if k in PHASES and type(v) in (int, float) and 0 <= v < 1e7}
 

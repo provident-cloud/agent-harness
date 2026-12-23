@@ -5,17 +5,21 @@
 2. good      a whole record, a run that died, a killed run
 3. fields    one bad optional field is left out; a bad result refuses the record
 4. files     a link, a pipe, a folder, a large or nested file: refused, and never a wait
+5. worker    the write is safe against the agent, and never costs a cost, a merge or a try
 Target tree: $HARNESS_EVAL_TARGET (bin/eval sets it), else the cwd.
 Exit 0 pass, 1 fail.
 """
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -190,6 +194,41 @@ try:
     full = {**WORK, "issue": rr.MAX_ID, "pr": rr.MAX_ID, "models": ["a" * 64 + "@20310101"] * rr.MAX_MODELS,
             "tokens": dict.fromkeys(rr.TOKENS, rr.MAX_TOKENS), "phases": dict.fromkeys(rr.PHASES, rr.MAX_SECONDS)}
     check("largest-record-fits", load(full, issue=rr.MAX_ID, pr=rr.MAX_ID) == (full, []), load(full))
+
+    # ------------------------------------------------------------ 5. worker
+    loader = importlib.machinery.SourceFileLoader("agent_worker", str(TARGET / "bin/agent-worker"))
+    w = importlib.util.module_from_spec(importlib.util.spec_from_loader("agent_worker", loader))
+    loader.exec_module(w)
+    w.run_status_file, tmp, other = TMP / "live.json", TMP / "live.tmp", TMP / "other"
+    other.write_text("keep")
+    w.report_phase("gate", issue=21)
+    for label, make in {"symlink": lambda: tmp.symlink_to(other), "fifo": lambda: os.mkfifo(tmp),
+                        "file": lambda: tmp.write_text("x")}.items():
+        make()
+        w.run_status_file.write_text("old")
+        writer = threading.Thread(target=w.write_run_status, daemon=True)
+        writer.start()
+        writer.join(5)
+        check(f"worker-write-{label}", not writer.is_alive() and other.read_text() == "keep"
+              and json.loads(w.run_status_file.read_text())["issue"] == 21 and not tmp.exists())
+        tmp.unlink(missing_ok=True)
+
+    # Lane A listed issue 5 before lane B stopped it, labelled it and parked it.
+    tries_file = TMP / "agent-tries.json"
+    tries_file.write_text('{"5": 3}')
+    mine = w.Tries(tries_file)
+    w.park("5", w.Tries(tries_file))
+    w.note_needs_human([{"number": 5, "labels": []}], set(), mine)
+    w.unpark("5", mine, 3)
+    now = json.loads(tries_file.read_text())
+    check("worker-other-lane-stays-parked", now == {"5": 3, "_parked": ["5"], "_needs_human": []}, now)
+
+    # The record never comes between a fact and the place that keeps it.
+    source = (TARGET / "bin/agent-worker").read_text()
+    for name, first, then in (("cost", "job.cost = None if spent is None", "did.usage(result)"),
+                              ("launch", "did.agent()", "job.cost = None\n"),
+                              ("merge", "job.merged = {", 'did.end("merged", "merged")')):
+        check(f"worker-order-{name}", 0 < source.find(first) < source.find(then), name)
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 

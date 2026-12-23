@@ -345,6 +345,11 @@ def check_snapshot(tmp: Path) -> None:
     a = next(a for a in c.snapshot() if a.pid == 99000021)
     expect((a.issue, a.state) == (7, "starting"),
            "snapshot: a run with an agent shows its issue, and keeps the agent's state", a)
+    a = phase(phase="gate", since=m.now, issue=8, pr=None, work={"phases": {"agent": 5.5, "gate": 2, "x": 1}})
+    expect(a.phases == {"agent": 5.5, "gate": 2.0}, "snapshot: the phases that ended, from the worker's record", a)
+    for bad in (None, 5, {"phases": [1]}, {"phases": {"gate": "x"}}):
+        a = phase(phase="gate", since=m.now, issue=8, pr=None, work=bad)
+        expect((a.phase, a.phases) == ("gate", {}), f"snapshot: a bad record keeps the phase {bad}", a)
     a = phase(phase="gate_wait", since=1, issue=8, pr=9)
     expect((a.state, a.step) == ("gate wait", "waits for a gate slot (conflicts in PR #9)"),
            "snapshot: a run that resolves conflicts names the PR", a)

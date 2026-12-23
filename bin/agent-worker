@@ -441,10 +441,12 @@ def note_needs_human(issues: list, closed: set[str], tries: Tries) -> None:
     """Store the open listed issues that wait for a person as `_needs_human`, for the
     dashboard. Display only: no decision may read it, and a failure never fails the tick.
     Hold the housekeeping lock."""
+    # Its own view: with another lane's new `_parked` in this run's view, unpark() would take
+    # this run's older label list for a person's removal of the label, and give a try back.
+    tries = Tries(tries.path)
     try:
         waiting = sorted({int(i["number"]) for i in issues if str(i["number"]) not in closed
                           and NEEDS_HUMAN in {label["name"] for label in i.get("labels", [])}})
-        tries.reload()  # An earlier holder of the lock can have written since this run began.
         if tries.get("_needs_human") != waiting:  # An absent key is not []: write it once.
             tries.update(lambda t: t.__setitem__("_needs_human", waiting))
     except Exception as exc:
@@ -853,7 +855,7 @@ class Did:
         write_run_status()  # the longest phase: a run that is killed in it must show its agent
 
     def usage(self, result: object) -> None:
-        """Add the usage in one agent's JSON result. Never raises: the cost is read after it."""
+        """Add the usage in one agent's JSON result. Never raises."""
         found = result.get("modelUsage") if isinstance(result, dict) else None
         if not isinstance(found, dict) or not found:
             return
@@ -917,8 +919,11 @@ def write_run_status() -> None:
         return
     try:
         tmp = run_status_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"v": 1, "phase": did.phase or "select", "since": did.since, **did.fields,
-                                   "work": did.record()}))
+        # The agent can put a pipe or a link there: never write through it, never wait.
+        tmp.unlink(missing_ok=True)
+        with open(tmp, "x") as fh:
+            fh.write(json.dumps({"v": 1, "phase": did.phase or "select", "since": did.since, **did.fields,
+                                 "work": did.record()}))
         os.replace(tmp, run_status_file)
     except OSError as exc:
         print(f"agent-worker: no local run status ({type(exc).__name__})", file=sys.stderr)
@@ -1397,9 +1402,9 @@ def run_agent(job: Job, wt: Path, base: str, prompt: str, gate: str,
     if own:
         threading.Thread(target=watch_agent_gates, args=(own, kind, done), daemon=True).start()
     try:
+        did.agent()  # First: a TERM in it must not make the cost unknown.
         # Before the launch, not after: a failed launch or a TERM during it is unknown.
         job.cost = None
-        did.agent()
         # Base-branch project settings and MCP config have not had key-2 review.
         p = run_child("claude", "-p", prompt, "--output-format", "json", "--permission-mode",
                       "acceptEdits", "--allowedTools", allowed,
@@ -1407,7 +1412,6 @@ def run_agent(job: Job, wt: Path, base: str, prompt: str, gate: str,
                       timeout=launch_limit, env=env)
         try:
             result = json.loads(p.stdout)
-            did.usage(result)
             reported_cost = float(result["total_cost_usd"])
             if not math.isfinite(reported_cost) or reported_cost < 0:
                 raise ValueError("invalid cost")
@@ -1420,6 +1424,7 @@ def run_agent(job: Job, wt: Path, base: str, prompt: str, gate: str,
             print(redact(p.stderr)[-1500:], file=sys.stderr)
             return None  # unknown cost: watch-tick counts the day as spent
         job.cost = None if spent is None else spent + reported_cost
+        did.usage(result)  # after the cost: a TERM in it must not lose the cost
     except subprocess.TimeoutExpired:
         job.outcome = "agent timed out"
         did.on_error = ("agent_error", "agent_timeout")
@@ -1912,8 +1917,8 @@ def merge_now(job: Job, n: str, number: int, head: str, target: str, base: str, 
             return Stop(f"GitHub refused the merge ({f'HTTP {code[1]}' if code else 'no answer'})",
                         "infra_error", "github_refused" if code else "merge_call_failed")
         time.sleep(float(os.environ.get("AGENT_WORKER_MERGE_WAIT", wait)))
-    did.end("merged", "merged")
     job.merged = {"pr": number, "sha": sha, "head": head, "base": target}
+    did.end("merged", "merged")
     try:  # A person can merge another PR between the check above and the call.
         base_commit(common, base)
         parent = run("git", "rev-parse", f"{sha}^1").stdout.strip()
@@ -2589,7 +2594,7 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
         return 0
     did.on_error = ("infra_error", "pr_failed")
     status.open_pr(f"The full gate passed on this round. The worker merges it into `{land}` now.")
-    did.on_error = None
+    did.on_error = ("pr_open", "merge_waits")
     number = status.pr
     if for_a_person(str(number), number, target, head, tries, auto):
         label_pr(str(number), NEEDS_HUMAN)
