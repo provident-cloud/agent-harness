@@ -325,8 +325,11 @@ try:
         (OUT / "cost-in").write_text('{"cost_usd": %s}' % value)
         code, err = tick(TEST_COST_FROM="1")
         r = rows()[-1]
+        # Python's nesting limit depends on the stack: some machines can read the deep file,
+        # and then its cost is valid. The row must be there in both cases.
+        costs = {"deep": (None,), "deep-merged": (None, 0.1)}.get(label, (0.1,))
         check(f"cost-file-{label}-row-written", code == 0 and r["outcome"] == "ran"
-              and r["cost_usd"] == (None if label.startswith("deep") else 0.1)
+              and r["cost_usd"] in costs
               and "gate_wait_s" not in r and not (r.get("merged") or {}).get("pr"),
               f"exit {code} {str(r)[:300]} {err[-300:]}")
     reset()
