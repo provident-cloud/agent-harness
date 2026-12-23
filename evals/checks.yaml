@@ -225,3 +225,10 @@ checks:
       bin/agents shows the wrong rows, a key stops working, old data looks
       live, or piped output carries escape codes.
     timeout: 300
+
+  - id: factory-metrics
+    run: python3 -I "$HARNESS_ROOT/evals/checks/factory_metrics.py"
+    trap: >
+      Dashboard history drifts from the journal, leaks blocked reason text,
+      or counts idle ticks as model calls.
+    timeout: 30
