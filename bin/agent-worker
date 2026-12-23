@@ -2450,7 +2450,9 @@ def main() -> int:
     job = Job()
     cost_file: Path | None = None
     try:
-        cost_file = Path(os.environ["HARNESS_COST_FILE"])  # First: every later failure reports.
+        # First: every later failure reports. Out of the environment too, so the agent
+        # and the gate do not inherit it. They run as the same user: this is no barrier.
+        cost_file = Path(os.environ.pop("HARNESS_COST_FILE"))
         deadline = worker_deadline()
         base = os.environ.get("HARNESS_BASE_BRANCH", "")
         if not base.strip():
