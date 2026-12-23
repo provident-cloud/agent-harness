@@ -490,7 +490,10 @@ restart does not lose them. The worker looks at them on each tick.
 4. The gate is green. The round merges into `next`, and its branch is deleted.
 
 **Red round.** If the gate fails, one fix agent gets the log and the history of
-the round. Then the gate runs again. After 3 red gates, the worker adds
+the round. Then the gate runs again. If the base branch moved during the red
+gate, the base can be the cause: the worker does not count that gate and starts
+no fix agent. The next run tests on the new base. This is free once for each
+counted red gate. After 3 counted red gates, the worker adds
 `agent:needs-human` to the round PR and comments there. The base branch does not
 get the round. The round stays as it is, and the other rounds go on from the base
 branch. The issues of the stopped round wait. An issue in another round that

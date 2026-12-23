@@ -2239,6 +2239,14 @@ class RoundStatus(MergeStatus):
     def failed(self) -> None:
         self._set(self.k + 1)
 
+    def old_base(self) -> bool:
+        """True if a red gate on an old base is not counted: once for each counted failure, so
+        that a base that moves all the time does not hide a broken round."""
+        free = self.tries.get("_rounds", {}).get(self.name, {}).get("old_base") != self.k
+        self.tries.update(
+            lambda t: t.setdefault("_rounds", {}).setdefault(self.name, {}).update(old_base=self.k))
+        return free
+
     def give_back(self) -> None:
         pass  # Only failed() counts.
 
@@ -2350,6 +2358,10 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
             if not job.gate_log:
                 if job.outcome == "gate timed out":
                     status.failed()
+                return 0
+            # The base can be the cause, and its new commits can have the fix. Test on it first.
+            if base_commit(common, land) != target and status.old_base():
+                job.outcome = f"gate failed, but {land} moved: the next run tests on the new {land}"
                 return 0
             status.failed()
             report_red_gate(job)
