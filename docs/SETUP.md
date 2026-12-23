@@ -78,6 +78,7 @@ claude plugin install agent-harness@agent-harness-local
 
 # 7. Check.
 bin/local health
+bin/dashboard                  # then open the Setup page: http://127.0.0.1:4180/setup
 ```
 
 > **Step 5 and hosted models.** The launcher reads provider keys from `.envrc`.
@@ -128,7 +129,16 @@ skill finds that branch in the repo's docs.
 ### Optional: let it work on issues unattended
 
 This is a separate opt-in, off by default. If org watch is not set up on this
-machine, do [*Set it up*](ORG-WATCH.md#set-it-up) first. For each repo:
+machine, do [*Set it up*](ORG-WATCH.md#set-it-up) first.
+
+> **One machine per repo.** A worker claims an issue with a file lock on its own machine.
+> Two machines that watch the same repo can take the same issue, and one can report the
+> other's live run as stopped. Agree in your team who runs which repo.
+>
+> **Keep the daily budget on**, and start with the default limits. Do not copy another
+> team's limits. The workers use your own Claude subscription or key. They need macOS.
+
+For each repo:
 
 1. Run `/agent-harness:watch-repo owner/name`. It drafts the files. It does not
    commit them.

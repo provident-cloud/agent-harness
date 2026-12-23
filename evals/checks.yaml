@@ -232,3 +232,31 @@ checks:
       bin/agents shows the wrong rows, a key stops working, old data looks
       live, or piped output carries escape codes.
     timeout: 300
+
+  - id: factory-metrics
+    run: python3 -I "$HARNESS_ROOT/evals/checks/factory_metrics.py"
+    trap: >
+      Dashboard history drifts from the journal, leaks blocked reason text,
+      or counts idle ticks as model calls.
+    timeout: 30
+
+  - id: factory-setup
+    run: uv run --quiet --with pyyaml python -I "$HARNESS_ROOT/evals/checks/factory_setup.py"
+    trap: >
+      Dashboard setup checks change local state, reveal a secret, claim live
+      health, or lose the rest of the checklist when one file is broken.
+    timeout: 120
+
+  - id: dashboard
+    run: uv run --quiet --with pyyaml python -I "$HARNESS_ROOT/evals/checks/dashboard.py"
+    trap: >
+      The dashboard answers a page of another site, accepts a write, changes a
+      local file, shows old data as live, or counts an idle poll as an agent.
+    timeout: 120
+
+  - id: dashboard-page
+    run: command -v node >/dev/null || exit 77; node "$HARNESS_ROOT/evals/checks/dashboard_page.mjs"
+    trap: >
+      The dashboard page shows an unknown number as 0, old data as live, a
+      problem as calm, or nothing at all.
+    timeout: 60
