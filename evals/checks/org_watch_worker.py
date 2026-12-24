@@ -963,6 +963,8 @@ try:
         check("agent-config", "--setting-sources" in argv
               and argv[argv.index("--setting-sources") + 1] == "user"
               and "--strict-mcp-config" in argv, str(argv))
+        check("agent-reads-instructions", "-p" in argv
+              and argv[argv.index("-p") + 1].startswith("Before you edit files, read `AGENTS.md`"), str(argv))
         env = gates[0]["env"] if gates else {}
         check("gate-auth-scrubbed", bool(gates)
               and all(k not in gates[0]["env_keys"] for k in ("HARNESS_WORKER_AUTH_FILE", "GH_TOKEN",
@@ -2460,6 +2462,7 @@ try:
         check("conflict-check", p.returncode == 0 and agent_tools() == [(False, True)] * 2
               and all("run the check as exactly `scripts/check.sh`" in text for text in prompts)
               and all("Do not run the gate" in text for text in prompts)
+              and all(text.startswith("Before you edit files, read `AGENTS.md`") for text in prompts)
               and len(rows("gate")) == 2 and len(pr_comments()) == 1 and cost() == 0.5
               and clean(), p.stderr)
 

@@ -604,7 +604,10 @@ in the agent's prompt. It does this for a new issue and for a conflict in its PR
 The worker creates its own worktree in a temporary folder outside the checkout.
 Claude edits and commits there. It does not switch the user's checkout. The
 base branch's project config has not had key-2 review. The worker does not load
-it: Claude gets `--setting-sources user --strict-mcp-config`. The worker never
+it: Claude gets `--setting-sources user --strict-mcp-config`. This also keeps the
+repo's `AGENTS.md`, `CLAUDE.md` and skills out of the agent's context. So the
+prompt tells the agent to read the `AGENTS.md` (or `CLAUDE.md`) in the root and
+in each folder it changes. It cannot use the repo's skills. The worker never
 loads the `delegate` tool or any other MCP server. Work that needs another model
 runs in an interactive session.
 
