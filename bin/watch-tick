@@ -119,6 +119,7 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 from git_fetch import locked_fetch  # noqa: E402
+from low_priority import low_priority  # noqa: E402
 import github_app as ga  # noqa: E402
 import harness_lib as h  # noqa: E402
 import run_record  # noqa: E402
@@ -991,7 +992,10 @@ def main(argv: list[str]) -> int:
             run_status = run_status_path(run_id) if worker["kind"] == "standard" else None
             if run_status:
                 env["HARNESS_RUN_STATUS_FILE"] = str(run_status)
-            proc = subprocess.Popen([str(target)], cwd=str(repo),
+            # The job has normal priority for the standard worker's gate. A repo's own
+            # script is no gate: it keeps the lower priority that every tick had before.
+            slow = low_priority() if worker["kind"] != "standard" else []
+            proc = subprocess.Popen([*slow, str(target)], cwd=str(repo),
                                     env=env,
                                     start_new_session=True)
             # So `bin/org-watch off` can find and kill this run's process group: it

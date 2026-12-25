@@ -296,6 +296,14 @@ if a[:2] == ["worktree", "remove"]:
 os.execv(os.environ["TEST_REAL_GIT"], [os.environ["TEST_REAL_GIT"], *a])
 '''
 
+# macOS's taskpolicy, also on Linux: writes down what it starts, then becomes that program.
+FAKE_TASKPOLICY = r'''#!/bin/sh
+[ "$1 $2" = "-c utility" ] || exit 64
+shift 2
+echo "$$ ${1##*/}" >> "$OUT/taskpolicy.txt"
+exec "$@"
+'''
+
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, subprocess, sys, time
 from pathlib import Path
@@ -832,7 +840,8 @@ def wait_for(predicate, timeout: float = 10) -> None:
 
 try:
     FAKEBIN.mkdir()
-    for name, body in (("gh", FAKE_GH), ("claude", FAKE_CLAUDE), ("git", FAKE_GIT)):
+    for name, body in (("gh", FAKE_GH), ("claude", FAKE_CLAUDE), ("git", FAKE_GIT),
+                       ("taskpolicy", FAKE_TASKPOLICY)):
         path = FAKEBIN / name
         path.write_text(body)
         path.chmod(0o755)
@@ -908,6 +917,20 @@ try:
             built = {"older-build"} | ({"claude-built", "gate-built"} if used == "link" else set())
             if enabled:
                 check(f"{name}-kept", {f.name for f in cache.iterdir()} == built)
+
+    with case("priority"):  # agents and checks step down; the full gate does not
+        setup("priority")
+        p = tick("red-fix", gate="scripts/gate.sh", quick="scripts/check.sh", TEST_GATE_FAIL_FILE="work.txt=red")
+        slow = (OUT / "taskpolicy.txt").read_text().split()
+        check("priority", p.returncode == 0 and pushed() and slow[1::2] == ["claude", "claude"]
+              and len(rows("gate")) == 2, f"{slow} {p.stderr}")
+
+    with case("priority-no-taskpolicy"):  # as on Linux: no wrapper, and nothing else changes
+        setup("priority-no-taskpolicy")
+        probe = ("import sys, unittest.mock as m\nsys.path.insert(0, sys.argv[1])\nimport low_priority as l\n"
+                 "with m.patch.object(l.shutil, 'which', return_value=None): print(l.low_priority())\n")
+        p = subprocess.run([WORKER_PYTHON, "-c", probe, str(TARGET / "lib")], capture_output=True, text=True)
+        check("priority-no-taskpolicy", p.stdout.strip() == "[]", p.stderr)
 
     with case("build-cache-link-states"):
         setup("build-cache-link-states")
@@ -2798,6 +2821,7 @@ try:
               and option(calls("pr", "create")[0], "--base") == "round/one" and merges() == [head]
               and git(BARE, "log", "-1", "--format=%P", "round/one").split() == [base, head]
               and git(BARE, "rev-parse", "next") == base and not has_round("two"), p.stdout + p.stderr)
+        check("round-check-priority", (OUT / "taskpolicy.txt").read_text().split()[1::2] == ["claude", "check.sh"])
         check("round-no-gate", not rows("gate") and len(rows("check")) == 1 and not commit_statuses()
               and agent_tools() == [(False, True)], str(agent_tools()))
         check("round-prompt", "Do not run the gate" not in option(rows("claude")[0]["argv"], "-p"))

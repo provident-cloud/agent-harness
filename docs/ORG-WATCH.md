@@ -618,6 +618,14 @@ at most 90 minutes and the gate for at most 30. The default `worker.timeout` (1 
 gives the agent less: set 10800 for the full time and a wait for a gate slot. If fewer than five minutes remain for the agent, the worker
 does not start it: it comments and adds `agent:needs-human`, with no try used.
 
+On macOS the worker's gate runs at normal CPU priority. Agents (with each gate or
+build that they start), `check` runs and a repo's own poll script run lower, through
+`taskpolicy -c utility`. For this, the launchd job of a managed watch has
+`ProcessType` `Interactive`: with no `ProcessType`, macOS runs the job and all its
+children at the lower priority, and no child can raise itself. A watch that was
+installed before this change must be installed again. Without `taskpolicy` (Linux),
+all of them run at the same priority.
+
 A gate run that the agent starts on a new issue has the same 30-minute limit.
 The worker finds the gate among the agent's processes and stops its whole process
 group, so no build or test process stays. The agent then continues and sees that

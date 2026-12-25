@@ -52,6 +52,7 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -64,6 +65,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 from git_fetch import locked_fetch  # noqa: E402
+from low_priority import low_priority  # noqa: E402
 from run_record import MAX_MODELS, MAX_TOKENS, MODEL, TOKENS, is_int  # noqa: E402
 from trust_surface import trusted_path  # noqa: E402
 
@@ -1474,7 +1476,10 @@ def run_agent(job: Job, wt: Path, base: str, prompt: str, gate: str,
         # Before the launch, not after: a failed launch or a TERM during it is unknown.
         job.cost = None
         # Base-branch project settings and MCP config have not had key-2 review.
-        p = run_child("claude", "-p", prompt, "--output-format", "json", "--permission-mode",
+        # Below the gate's priority, with the gates and builds that the agent starts itself.
+        # With no claude, start it without the wrapper: that raises, as a failed launch must.
+        slow = low_priority() if shutil.which("claude") else []
+        p = run_child(*slow, "claude", "-p", prompt, "--output-format", "json", "--permission-mode",
                       "acceptEdits", "--allowedTools", allowed,
                       "--setting-sources", "user", "--strict-mcp-config", cwd=wt,
                       timeout=launch_limit, env=env)
@@ -1583,7 +1588,10 @@ def run_gate(job: Job, wt: Path, base_ref: str, script: str, deadline: float | N
                     status.report(f"The worker had no time left to run the {kind}.")
                     return None
                 gate_at = time.monotonic()
-                p = run_child(str(wt / script), cwd=wt, env=gate_env(wt),
+                # Only the full gate runs at the job's own priority. A check is short, and many
+                # lanes run one: it must not slow a gate.
+                slow = low_priority() if kind == "check" else []
+                p = run_child(*slow, str(wt / script), cwd=wt, env=gate_env(wt),
                               timeout=gate_timeout, combine_output=True)
         except subprocess.TimeoutExpired:
             job.outcome = f"{kind} timed out"

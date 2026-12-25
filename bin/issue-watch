@@ -248,7 +248,11 @@ except Exception: print("ERR:unparseable output")' 2>/dev/null || echo "ERR:prob
 
   # A managed watch runs the poll script THROUGH bin/watch-tick, never directly:
   # that is where STOP, trust, budget and slots are checked on every tick.
-  local program="<string>$repo/$script</string>"
+  # Only watch-tick lowers the priority of what must not compete with a gate, so
+  # only its job may start at normal priority (see the template).
+  local program="<string>$repo/$script</string>" process_type=""
+  [ "$managed" = org-watch ] && \
+    process_type="<key>ProcessType</key><string>Interactive</string>"
   [ "$managed" = org-watch ] && \
     program="<string>$ROOT/bin/watch-tick</string><string>$repo</string><string>$script</string>"
   [ "$script" = @standard ] && \
@@ -264,6 +268,7 @@ except Exception: print("ERR:unparseable output")' 2>/dev/null || echo "ERR:prob
       -e "s|__INTERVAL__|$interval|g" \
       -e "s|__EXTRA_ENV__|$extra_env|g" \
       -e "s|__LOG_FILE__|$log_file|g" \
+      -e "s|__PROCESS_TYPE__|$process_type|g" \
       "$TEMPLATE" > "$target"
   plutil -lint "$target" >/dev/null || die "generated plist is invalid: $target"
   ok "wrote $target"

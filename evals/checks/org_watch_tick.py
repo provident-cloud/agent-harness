@@ -100,6 +100,14 @@ fi
 exit 0
 '''
 
+# macOS's taskpolicy, also on Linux: writes down what it starts, then becomes that program.
+FAKE_TASKPOLICY = r'''#!/bin/sh
+[ "$1 $2" = "-c utility" ] || exit 64
+shift 2
+echo "$1" >> "$OUT/taskpolicy.txt"
+exec "$@"
+'''
+
 
 def check(name: str, cond: bool, detail: str = "") -> None:
     print(f"{'ok  ' if cond else 'FAIL'} {name}" + (f": {detail}" if detail and not cond else ""))
@@ -170,6 +178,8 @@ try:
         (ROOT / "bin" / b).symlink_to(TARGET / "bin" / b)
     (FAKEBIN / "gh").write_text(FAKE_GH)
     (FAKEBIN / "gh").chmod(0o755)
+    (FAKEBIN / "taskpolicy").write_text(FAKE_TASKPOLICY)
+    (FAKEBIN / "taskpolicy").chmod(0o755)
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(BARE)], check=True, env=GENV)
     subprocess.run(["git", "init", "-q", "-b", "main", str(REPO)], check=True, env=GENV)
     poll = REPO / ".claude" / "dev-loop" / "poll"
@@ -230,6 +240,8 @@ try:
         "HARNESS_WORKER_DEADLINE", "0")
     check("env-has-gate-slots", "HARNESS_GATE_SLOTS=2" in env.splitlines()
           and f"HARNESS_GATE_SLOTS_DIR={ROOT}/var/gate-slots" in env.splitlines())
+    check("script-worker-low-priority", (OUT / "taskpolicy.txt").exists()
+          and (OUT / "taskpolicy.txt").read_text().split() == [str(poll)])
     check("env-has-deadline", before + 90 <= float(deadline) <= after + 90, deadline)
     if not rows():
         raise RuntimeError(f"tick exited {code} without a journal row: {err}")
