@@ -502,7 +502,7 @@ ENDS = {name: [end] for end, names in {
     "conflict: pr_open/conflicts_resolved": "conflict-resolved conflict-check merge-resolved-person",
     "conflict: merged/merged": "merge-resolved-recorded",
     "conflict: gate_red/gate_failed": "conflict-gate-fails conflict-red-short-time",
-    "conflict: gate_red/gate_timeout": "conflict-gate-hangs",
+    "conflict: infra_error/gate_timeout": "conflict-gate-hangs",
     "conflict: needs_person/merge_unfinished": "conflict-no-commit",
     "conflict: needs_person/merge_rejected": "conflict-markers conflict-drop",
     "conflict: deferred/pr_changed": "conflict-merged-during conflict-race-agent conflict-race-push",
@@ -531,6 +531,7 @@ MORE_ENDS = {
     "round-merge-refused": ["round: infra_error/github_refused"] * 3,
     "round-push-refused": ["round: infra_error/push_failed"] * 3,
     "round-red": ["round: gate_red/gate_failed", "None: no_work/held", "round: merged/merged"],
+    "round-gate-timeouts": ["round: infra_error/gate_timeout"] * 3,
     "round-red-on-old-base": ["round: deferred/base_moved", "round: merged/merged"],
     "rounds-base-moves-in-gate": ["round: deferred/base_moved", "round: merged/merged"],
 }
@@ -554,7 +555,7 @@ BAD_WORKS: list[str] = []
 
 # How many runs of a case put the needs-human label on their issue or PR.
 ASKED = {"needs-human-gate-last-try": 1, "needs-human-no-change": 1, "no-needs-human-first-try": 0,
-         "merge-tries-used": 1, "round-red": 1, "round-trusted-path": 1, "round-fixed": 0}
+         "merge-tries-used": 1, "round-red": 1, "round-gate-timeouts": 1, "round-trusted-path": 1, "round-fixed": 0}
 
 
 def take_works() -> None:
@@ -1495,7 +1496,7 @@ try:
                     cwd=REPO, env=tick_env(HARNESS_GATE_SLOTS_DIR=str(OUT), HARNESS_GATE_SLOTS="1", **env),
                     capture_output=True, text=True, timeout=90)
             head, ended, log, person, starts = json.loads(p.stdout.splitlines()[-1])
-            phase = {"passes": "passed", "red": "failed", "hangs": "failed", "dirty": "passed"}.get(name)
+            phase = {"passes": "passed", "red": "failed", "hangs": "timed out", "dirty": "passed"}.get(name)
             check(f"run-check-{name}", (head == git(BARE, "rev-parse", "next") if outcome is None
                                         else head is None and ended == outcome)
                   and person == stops and bool(log) == (name == "red")
@@ -3060,6 +3061,21 @@ try:
         said = proc.communicate(timeout=60)[0]
         check("round-testing-label-term", testing_label() == ["+9", "-9"] and not merges()
               and not human_label(), said)
+
+    with case("round-gate-timeouts"):  # no result: no red try, no fix agent, and not for ever
+        filled("round-gate-timeouts")
+        TRIES.write_text(json.dumps({"_rounds": {"one": {"tries": 1}}}))
+        seen = []
+        for _ in range(3):
+            p = rounds(TEST_GATE_HANG="1", AGENT_WORKER_GATE_TIMEOUT="6")
+            seen.append((tries()["_rounds"]["one"], human_label(), len(posts())))
+        check("round-gate-timeouts", p.returncode == 0 and len(rows("gate")) == 3 and not rows("claude")
+              and seen == [({"tries": 1, "timeouts": 1}, False, 0), ({"tries": 1, "timeouts": 2}, False, 0),
+                           ({"tries": 0}, True, 1)] and grandchild_dead() and not merges(),
+              f"{seen} {p.stdout + p.stderr}")
+        check("round-timeout-comment", "do not merge it by hand" in posts()[0]
+              and "merge this PR yourself" not in posts()[0] and "remove `agent:needs-human`" in posts()[0]
+              and "do not merge it by hand" in option(calls("pr", "create")[0], "--body"), str(posts()))
 
     with case("round-red-on-old-base"):  # the base moved: no fix agent and no try, then a new gate
         filled("round-red-on-old-base")

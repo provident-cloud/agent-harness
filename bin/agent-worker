@@ -14,7 +14,8 @@ Tries stay in git's common directory; the user's checkout stays untouched.
 A Claude usage limit uses no try: the repo's workers pause, then try again.
 AGENT_WORKER_CLAUDE_TIMEOUT overrides the Claude limit in seconds, and
 AGENT_WORKER_GATE_TIMEOUT the limit of one gate run (tests only).
-Gate timeouts stop the process group, comment on the issue and exit 0.
+Gate timeouts stop the process group, comment on the issue and exit 0. A timeout is
+no red gate: for a build round it has its own count (ROUND_TIMEOUTS).
 Each tick first closes listed issues whose `agent/issue-N` PR merged into the
 base. An issue waits until every `Depends on #N` issue is done.
 Each newly listed issue that is not picked gets one "queued" comment.
@@ -533,12 +534,12 @@ def try_lock(path: Path):
 GATE_MIN_WAIT_LEFT = 5 * 60  # Stop waiting for a gate slot when less gate time is left.
 
 
-def wait_for_gate(directory: Path, count: int, deadline: float, status):
+def wait_for_gate(directory: Path, count: int, deadline: float, status, least: float = GATE_MIN_WAIT_LEFT):
     """A locked gate slot, or None when none came free in time.
 
     Always one try at once: the agent's limit leaves about GATE_RESERVE for the
     gate, so a test against GATE_RESERVE alone would starve an agent that used
-    all its time. Then wait while at least GATE_MIN_WAIT_LEFT is left.
+    all its time. Then wait while at least `least` seconds are left for the gate.
     """
     waiting = False
     while True:
@@ -546,7 +547,7 @@ def wait_for_gate(directory: Path, count: int, deadline: float, status):
             slot = try_lock(directory / f"gate-{i}.lock")
             if slot is not None:
                 return slot
-        left = deadline - time.time() - TAIL - GATE_MIN_WAIT_LEFT
+        left = deadline - time.time() - TAIL - least
         if left <= 0:
             return None
         if not waiting:
@@ -1015,6 +1016,7 @@ class Status:
         self.closed = self.working = False
         self.thread = None
         self.non_retryable = self.succeeded = self.recover = False
+        self.untested = False  # the last gate gave no result: never tell a person to merge
 
     def local(self, phase: str) -> None:
         report_phase(phase, issue=int(self.n), pr=self.pr)
@@ -1536,6 +1538,7 @@ def run_gate(job: Job, wt: Path, base_ref: str, script: str, deadline: float | N
     slot: it is short, and a wait behind full gates would hold up each merge."""
     status, kind = job.status, job.kind
     job.gate_log = ""
+    status.untested = False
     did.next()
     # Gate only the committed tree that will be pushed, including ignored files.
     run("git", "reset", "--hard", "HEAD", cwd=wt)
@@ -1571,7 +1574,10 @@ def run_gate(job: Job, wt: Path, base_ref: str, script: str, deadline: float | N
             wait_start = time.monotonic()
             wait_deadline = deadline or (time.time() + GATE_TIMEOUT + TAIL)
             try:
-                slot = wait_for_gate(Path(slot_dir), count, wait_deadline, status)
+                # A round has no agent's work to lose: a later tick is better than a gate that
+                # is stopped before a normal run can end, and then looks like a hang.
+                slot = wait_for_gate(Path(slot_dir), count, wait_deadline, status,
+                                     GATE_TIMEOUT if did.job == "round" else GATE_MIN_WAIT_LEFT)
             finally:
                 job.gate_wait_s = round(time.monotonic() - wait_start, 3)
         gate_end = deadline - TAIL if deadline is not None else math.inf
@@ -1590,6 +1596,7 @@ def run_gate(job: Job, wt: Path, base_ref: str, script: str, deadline: float | N
                 if gate_timeout <= 0:
                     job.outcome = f"{kind} timed out"
                     did.end("infra_error", "no_gate_time")  # it did not run: it is not red
+                    status.untested = True
                     status.report(f"The worker had no time left to run the {kind}.")
                     return None
                 gate_at = time.monotonic()
@@ -1599,11 +1606,14 @@ def run_gate(job: Job, wt: Path, base_ref: str, script: str, deadline: float | N
                 p = run_child(*slow, str(wt / script), cwd=wt, env=gate_env(wt),
                               timeout=gate_timeout, combine_output=True)
         except subprocess.TimeoutExpired:
+            # Not red: a slow machine, a hang or a network fault. Nothing is known of the change.
             job.outcome = f"{kind} timed out"
-            did.gated(kind, False)
-            did.end("gate_red", "gate_timeout")
-            status.gate(script, "failed", time.monotonic() - gate_at, kind=kind)
-            status.report(f"The worker's {kind} timed out." + status.clue())
+            did.end("infra_error", "gate_timeout")
+            status.untested = True
+            ran = time.monotonic() - gate_at
+            status.gate(script, "timed out", ran, kind=kind)
+            status.report(f"The worker's {kind} timed out. It was stopped after {ran / 60:.0f} minutes, "
+                          "with no result: the change is not tested." + status.clue())
             return None
         job.gate_seconds = time.monotonic() - gate_at
         status.gate(script, "failed" if p.returncode else "passed", job.gate_seconds, kind=kind)
@@ -1867,6 +1877,8 @@ def resolve_conflict(job: Job, issue: dict, pr: dict, target: str, base: str, ga
 
 
 MERGE_TRIES = 3  # Failed merge runs of one PR before a person must act.
+UNTESTED = ("The gate gave no result, so nothing shows that this code is green: do not merge it by hand. "
+            "Find out why the gate is slow or hangs.")
 MERGE_WAITS = (5, 15, 30)  # GitHub needs some seconds after a push before it can merge.
 
 
@@ -1906,9 +1918,9 @@ class MergeStatus(Status):
             self._set(0)  # Without the label, the next tick tries again.
         else:
             forget_merge(self.n, self.tries)
-        comment(str(self.pr), f"**Agent worker** — this PR was not merged: {outcome}. Merge it "
-                f"yourself, or remove `{NEEDS_HUMAN}` from issue #{self.n} to let the worker try "
-                "again." + (f"\n\n{self.problem}" if self.problem else ""))
+        comment(str(self.pr), f"**Agent worker** — this PR was not merged: {outcome}. "
+                + (f"{UNTESTED} Then remove" if self.untested else "Merge it yourself, or remove")
+                + f" `{NEEDS_HUMAN}` from issue #{self.n} to let the worker try again." + (f"\n\n{self.problem}" if self.problem else ""))
 
 
 def remember_merge(n: str, head: str, base: str, tries: Tries, kind: str) -> None:
@@ -2462,6 +2474,8 @@ def is_ancestor(old: str, new: str, cwd: Path | None = None) -> bool:
 
 ROUND_TRIES = 3  # Red gates (or refused merges) of one round before a person must act.
 
+ROUND_TIMEOUTS = 3  # Gates of one round with no result (timeouts) before a person must act.
+
 
 class RoundStatus(MergeStatus):
     """The run that gates and merges a round. GitHub shows an open PR as ready to merge, also
@@ -2502,6 +2516,14 @@ class RoundStatus(MergeStatus):
     def failed(self) -> None:
         self._set(self.k + 1)
 
+    def timed_out(self) -> None:
+        """A gate with no result. Not a red gate, so it has its own count: a later tick tries again."""
+        n = self.tries.get("_rounds", {}).get(self.name, {}).get("timeouts", 0) + 1
+        self.tries.update(
+            lambda t: t.setdefault("_rounds", {}).setdefault(self.name, {}).update(timeouts=n))
+        if n >= ROUND_TIMEOUTS:
+            self.non_retryable = True
+
     def old_base(self) -> bool:
         """True if a red gate on an old base is not counted: once for each counted failure, so
         that a base that moves all the time does not hide a broken round."""
@@ -2522,16 +2544,19 @@ class RoundStatus(MergeStatus):
         if self.succeeded or term_at is not None or (
                 self.k < self.maximum and not self.non_retryable) or self.over():
             return
-        self.open_pr(f"A person must act: {outcome}.")
+        self.open_pr(f"A person must act: {outcome}." + (f" {UNTESTED}" if self.untested else ""))
         if not label_pr(self.n, NEEDS_HUMAN):
             return  # The next tick tries again.
         did.asked = True
         self._set(0)
+        self.tries.update(lambda t: t["_rounds"][self.name].pop("timeouts", None))
         mention = " ".join(f"@{login}" for login in notify)
         comment(self.n, (f"{mention} " if mention else "")
                 + f"**Agent worker** — this round was not merged: {outcome}. Its issues, and issues "
-                f"that depend on them, wait. Other rounds go on. Fix the branch `{ROUND}{self.name}` or merge this PR yourself. "
-                f"Or remove `{NEEDS_HUMAN}` from this PR to let the worker try again."
+                f"that depend on them, wait. Other rounds go on. "
+                + (f"{UNTESTED} Then remove" if self.untested else
+                   f"Fix the branch `{ROUND}{self.name}` or merge this PR yourself. Or remove")
+                + f" `{NEEDS_HUMAN}` from this PR to let the worker try again."
                 + (f"\n\n{self.problem}" if self.problem else ""))
 
 
@@ -2621,13 +2646,13 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
         while True:
             commit = head
             head = run_gate(job, wt, target, gate, deadline, report_red=False)
+            if status.untested:  # First: left() can raise, and an uncounted timeout can repeat for ever.
+                status.timed_out()
             if left():
                 return 0
             if head is not None:
                 break
             if not job.gate_log:
-                if job.outcome == "gate timed out":
-                    status.failed()
                 return 0
             # The base can be the cause, and its new commits can have the fix. Test on it first.
             if base_commit(common, land) != target and status.old_base():

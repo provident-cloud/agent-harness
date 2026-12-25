@@ -313,7 +313,8 @@ runs without these variables skip the semaphore.
 When all gate slots are busy, the status shows `waiting for a gate slot`.
 The worker tries once at once, then every five seconds while at least five
 minutes of gate time is left (after five minutes for final reporting). With a
-slot, the gate gets the time that is left. With no slot in time, it reports
+slot, the gate gets the time that is left. The gate of a build round waits only while a
+full gate run (30 minutes) still fits: a later tick can start it again at no cost. With no slot in time, it reports
 `no gate slot free in time`, does not push, and rolls back the try. The agent
 cost still counts.
 The cost file and the tick's `ran` row include `gate_wait_s`, the wait in
@@ -511,6 +512,12 @@ Remove the label to let the
 worker try again, or merge the PR yourself. The same stop occurs when the base
 branch does not merge cleanly into the round, and when three pushes or merges of
 the round are refused.
+
+**Gate timeout.** A gate that is stopped at its time limit gave no result. It is an
+infrastructure error, not a red gate: no fix agent starts, and it uses none of the 3
+red tries. A later tick runs the gate again. After 3 such gates the worker adds
+`agent:needs-human` and comments, as for a red round. Do not merge the PR by hand
+then: nothing tested it. Find out why the gate is slow or hangs, then remove the label.
 
 **When a person must act.**
 
