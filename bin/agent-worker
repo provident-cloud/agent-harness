@@ -2051,8 +2051,9 @@ def base_commit(common: Path, base: str) -> str:
     return run("git", "rev-parse", f"origin/{base}").stdout.strip()
 
 
-def merge_blocked(n: str, number: int, head: str, base: str) -> Stop | None:
-    """Why PR number may not be merged now, from GitHub's current state, or None."""
+def merge_blocked(n: str, number: int, head: str | None, base: str) -> Stop | None:
+    """Why PR number may not be merged now, from GitHub's current state, or None.
+    head None: at any commit."""
     pr = json.loads(run("gh", "pr", "view", str(number), "--json",
                         PR_FIELDS + ",labels,latestReviews").stdout)
     # A round's PR has no issue: n is then its own number.
@@ -2060,7 +2061,7 @@ def merge_blocked(n: str, number: int, head: str, base: str) -> Stop | None:
         run("gh", "issue", "view", n, "--json", "state,labels").stdout)
     if pr["state"] != "OPEN" or pr["isDraft"] or pr["isCrossRepository"] or pr["baseRefName"] != base:
         return Stop(f"it is not an open, ready PR into {base}", "deferred", "pr_changed")
-    if pr["headRefOid"] != head:
+    if head is not None and pr["headRefOid"] != head:
         return Stop("its head is not the commit that passed the gate", "deferred", "pr_changed")
     if issue["state"] != "OPEN":
         return Stop("its issue is closed", "deferred", "person_took_it")
@@ -2711,10 +2712,13 @@ def open_round_pr(rounds: Rounds, name: str, why: str) -> int:
     return int(re.search(r"/pull/(\d+)", p.stdout)[1])
 
 
-def push_round(job: Job, wt: Path, head: str, branch: str) -> bool:
+def push_round(job: Job, wt: Path, head: str, branch: str, old: str = "") -> bool:
     """Never force: git refuses this push if someone else pushed first. A failure counts,
-    so that a branch rule cannot make the worker gate the same round for ever."""
-    p = run("git", "push", "origin", f"{head}:refs/heads/{branch}", cwd=wt, timeout=300, check=False)
+    so that a branch rule cannot make the worker gate the same round for ever.
+    old: head comes after this commit, and the branch must still be there, at it: without this,
+    the push makes a branch again that a person deleted."""
+    lease = [f"--force-with-lease=refs/heads/{branch}:{old}"] if old else []
+    p = run("git", "push", *lease, "origin", f"{head}:refs/heads/{branch}", cwd=wt, timeout=300, check=False)
     if p.returncode:
         job.status.failed()
         job.outcome = "push failed"
@@ -2860,6 +2864,8 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
 
 LAND_GATES = 5  # Full gates of one landing: all rounds, three times without one, and the base.
 LAND_REFUSED = 3  # Refused merges of one landing before a person must act.
+LAND_PAUSE = 600  # Seconds after a failed step, and between two repairs of a round: the lanes work on.
+LAND_LOGS = 12  # Red trees whose output is kept.
 LANDING = "landing/"  # The branch of a landing. The worker makes it, and deletes it.
 
 
@@ -2923,8 +2929,10 @@ class Landing:
       take     the most rounds in the next landing, after one that found no single bad round
       alert    the issue that waits for a person, and the base commit it is about
       branch   [branch, commit, PR] of the last landing PR
-      gates, moved, target, refused, log   of the landing that runs: how many gates it used, how
-               often the base moved, the last base, refused merges, the last red gate's output
+      logs     red tree -> the end of its gate's output, and where its logs are
+      retry    no step before this time: the last one failed
+      gates, moved, target, refused   of the landing that runs: how many gates it used, how often
+               the base moved, the last base, and the failed steps and merges since the last gate
 
     Each step computes the trees again from the base's commit now and looks them up in `seen`. So
     a crash or a moved base needs no special case: the next step finds what is still true.
@@ -2970,7 +2978,17 @@ class Landing:
         return (name in self.rounds.commits and name not in self.rounds.held and name not in self.alone
                 and bool(self.rounds.due(name, self.limits)))
 
+    def blocked(self, name: str) -> Stop | None:
+        """A person holds the round: with its own PR, by the rules for each other merge."""
+        number, _ = open_pr_of(ROUND + name, self.land)
+        return None if number is None else merge_blocked(str(number), number, None, self.land)
+
     def repairs(self) -> list[str]:
+        """The broken rounds to repair now. A failed repair waits, so that it does not take each run."""
+        found = self.tries.get("_rounds", {})
+        return [name for name in self.broken() if found.get(name, {}).get("retry", 0) <= time.time()]
+
+    def broken(self) -> list[str]:
         """The due rounds that cannot land as they are: a landing blamed them, or they conflict
         with the base. Not those in the landing that runs: it can still land them."""
         running = {name for name, _ in self.rec.get("rounds", [])}
@@ -2980,7 +2998,11 @@ class Landing:
     def needs_repair(self, name: str) -> bool:
         """Look again: another lane can have done it. Hold the round's lock."""
         self.refresh()
-        return name in self.repairs()
+        if name not in self.repairs() or self.blocked(name):
+            return False
+        self.tries.update(lambda t: t.setdefault("_rounds", {}).setdefault(name, {}).update(
+            retry=time.time() + LAND_PAUSE))
+        return True
 
     def refresh(self) -> None:
         self.tries.reload()
@@ -2990,29 +3012,35 @@ class Landing:
     def ready(self) -> bool:
         """True when a landing runs or must start now. Hold the landing lock."""
         self.tries.reload()
+        if self.rec.get("retry", 0) > time.time():
+            return False
         if self.rec.get("rounds"):
             return True
         if (self.rec.get("alert") and not self.released()
                 or time.time() - self.rec.get("at", 0) < self.limits["land"] * 3600):
             return False
         self.refresh()
-        bad = self.repairs()
+        bad = self.broken()
         tips = [(name, self.tip(name)) for name in sorted(
             self.rounds.commits, key=lambda name: self.rounds.commits[name][0][0])
-            if name not in bad and self.due(name)]
+            if name not in bad and self.due(name) and not self.blocked(name)]
         # The tip can be newer than the one that __init__ looked at.
         tips = [(name, tip) for name, tip in tips if not self.needs_person(tip)][:self.rec.get("take")]
         if not tips:
             return False
         self.settle()
-        self.save(at=time.time(), rounds=tips, snap=tips, gates=None, moved=None, target=None, refused=None)
+        self.save(at=time.time(), rounds=tips, snap=tips, gates=None, moved=None, target=None, refused=None,
+                  retry=None)
         return True
 
     def released(self) -> bool:
-        """A person closed the alert's issue, or the base moved."""
+        """A person closed (or deleted) the alert's issue, or the base moved."""
         issue, target = self.rec["alert"]
         now = run("git", "rev-parse", f"origin/{self.land}").stdout.strip()
-        if gh("issue", "view", str(issue), "--json", "state")["state"] == "CLOSED":
+        p = run("gh", "issue", "view", str(issue), "--json", "state", check=False)
+        # Any other failure tells nothing: the issue still waits.
+        if (json.loads(p.stdout)["state"] == "CLOSED" if p.returncode == 0 else
+                re.search(r"Could not resolve to an issue|HTTP (?:404|410)", p.stderr or "")):
             # One plain run on the same trees, and now: a person asked for it.
             self.save(alert=None, slow=None, at=None, seen=greens(self.rec))
         elif now != target:
@@ -3038,9 +3066,34 @@ class Landing:
         job.outcome = "the landing failed"
         job.kind = "gate"
         self.status.local("setup")
-        while self.step():
-            pass
-        return 0
+        try:
+            while self.step():
+                pass
+            return 0
+        except Exception as exc:  # Any fault: else each run of each lane ends here, and tells nobody.
+            did.raised()
+            self.fault(exc)
+            return 1
+
+    def fault(self, exc: Exception) -> None:
+        """A step failed. Pause, so that the lanes do other work, and in the end tell a person."""
+        error = f"{type(exc).__name__}: {exc.stderr or ''}" if isinstance(
+            exc, subprocess.CalledProcessError) else repr(exc)
+        error = redact(error)[-1500:]
+        outcome = self.job.outcome
+        print(f"agent-worker: landing: {outcome}: {error}", file=sys.stderr)
+        if not self.rec.get("rounds"):
+            return  # It was over: only its cleanup failed.
+        refused = self.rec.get("refused", 0) + 1
+        self.save(refused=refused, retry=time.time() + LAND_PAUSE)
+        if refused < LAND_REFUSED:
+            return
+        end = did.result
+        try:
+            self.alert(f"A landing failed {refused} times: {outcome}", end, [error, ""], retry=None)
+        except Exception as again:  # The next try comes after the pause.
+            did.end(*end)
+            print(f"agent-worker: landing: no alert ({type(again).__name__})", file=sys.stderr)
 
     def end(self, outcome: str, result: str, reason: str, **fields: object) -> bool:
         """The landing is over. Returns False: no more steps."""
@@ -3076,7 +3129,7 @@ class Landing:
                 return self.test(rest)
             if seen[rest.tree] == "green":
                 left = others or [tip for tip in tips if tip[0] != name]
-                self.blame(name, left)
+                self.blame(name, left, full.tree)
                 if others:
                     return self.merge(rest)
                 return bool(left) or self.end(f"round {name} is red", "gate_red", "gate_failed")
@@ -3085,7 +3138,7 @@ class Landing:
             return self.test(base)
         if seen[base.tree] == "red":
             return self.alert(f"`{self.land}` at {target} fails its own full gate. No round is the cause. "
-                              "Fix that branch", ("base_red", "base_failed"), at=None)
+                              "Fix that branch", ("base_red", "base_failed"), self.log(base.tree), at=None)
         # Two rounds are bad, or they are bad only together. Half of them, at once: this ends
         # at one round, and there the base is the rest.
         return self.end("the gate is red, and no single round is the cause: the next landing takes fewer rounds",
@@ -3100,7 +3153,7 @@ class Landing:
             if is_ancestor(tip, f"origin/{self.land}"):
                 continue  # A person merged it.
             if (run("git", "rev-parse", "-q", "--verify", ref, check=False).returncode
-                    or not is_ancestor(tip, ref) or open_pr_of(ROUND + name, self.land)[1]):
+                    or not is_ancestor(tip, ref) or self.blocked(name)):
                 print(f"round {name}: a person took it out of this landing")
                 continue
             found.append((name, tip))
@@ -3130,6 +3183,13 @@ class Landing:
                                   "could be used. Let the branch rest for the time of one gate",
                                   ("deferred", "base_moved"))
             return self.end("it used all its gates; the next landing goes on", "gate_red", "gate_failed")
+        if self.wt is not None and self.deadline and (
+                self.deadline - TAIL - time.time() < GATE_TIMEOUT):
+            # Not the first gate of this run. A gate with less time could be stopped, and then
+            # it looks like a hang. The next run has the full time.
+            job.outcome = "no time left for one more full gate; a later run goes on"
+            did.end("infra_error", "no_gate_time")
+            return False
         self.save(target=tree.target, moved=moved)
         self.drop_branch()  # A PR that is still open is for an older base.
         print(f"landing: full gate on {what}")
@@ -3151,19 +3211,25 @@ class Landing:
             if self.status.non_retryable:
                 return self.alert(f"The full gate on {what} gave no result: {job.outcome}", end)
             return False  # No slot or no time: a later tick goes on.
-        fields: dict = {"gates": rec.get("gates", 0) + 1}
+        fields: dict = {"gates": rec.get("gates", 0) + 1, "refused": None}
         if head is not None or job.gate_log:
             # The newest 60 trees.
             fields["seen"] = dict([*rec.get("seen", {}).items(),
                                    (tree.tree, "red" if head is None else "green")][-60:])
         if job.gate_log:
-            fields["log"] = [job.gate_log[-6000:], job.logs_note]
+            fields["logs"] = dict([*rec.get("logs", {}).items(),
+                                   (tree.tree, [job.gate_log[-6000:], job.logs_note])][-LAND_LOGS:])
         self.save(**fields)
         return True
 
-    def blame(self, name: str, left: list) -> None:
+    def log(self, tree: str) -> list[str]:
+        """The end of the output of this tree's red gate, and where its logs are."""
+        return self.rec.get("logs", {}).get(tree) or ["(the output is not kept)", ""]
+
+    def blame(self, name: str, left: list, tree: str) -> None:
+        """tree: the red one with this round in it."""
         print(f"landing: the gate is green without round {name}, so that round is the cause")
-        log = self.rec.get("log", ["(no output)", ""])
+        log = self.log(tree)
         def change(t: dict) -> None:
             r = t.setdefault("_rounds", {}).setdefault(name, {})
             r.update(tries=r.get("tries", 0) + 1, bad=log)
@@ -3171,16 +3237,16 @@ class Landing:
             t["_land"].pop("take", None)
         self.tries.update(change)
 
-    def alert(self, why: str, end: tuple[str, str], **fields: object) -> bool:
-        """End the landing, and tell a person in a new issue: there is no PR to comment on."""
+    def alert(self, why: str, end: tuple[str, str], log: list[str] | None = None, **fields: object) -> bool:
+        """End the landing, and tell a person in a new issue: there is no PR to comment on.
+        log: the output that shows why, and where more of it is."""
         mention = " ".join(f"@{login}" for login in notify)
         text = (f"{mention} " if mention else "") + (
             f"**Agent worker** — build rounds do not land in `{self.land}` now. {why}. New work goes on in "
             f"the rounds. Close this issue to let the worker try again. The worker closes it when "
             f"`{self.land}` moves.")
-        if self.rec.get("log"):
-            log, note = self.rec["log"]
-            text += f"{note}\n\nThe end of the last red gate's output:\n\n{fenced(log, 6000)}"
+        if log:
+            text += f"{log[1]}\n\nThe end of the output:\n\n{fenced(log[0], 6000)}"
         did.on_error = ("infra_error", "error")  # Then the next tick comes to the same alert.
         p = run("gh", "issue", "create", "--title", "Build rounds do not land", "--body", body_text(text))
         did.asked = True
@@ -3281,6 +3347,33 @@ class Landing:
                     time.sleep(float(os.environ.get("AGENT_WORKER_MERGE_WAIT", wait)))
 
 
+def scheduled_work(rounds: Rounds, limits: dict, gate: str, auto: dict) -> tuple:
+    """("land", Landing), ("repair", round) or None: what this run must do for the landings. Then
+    the lock to hold until this process exits, and the rounds that land alone. A fault here must
+    not stop the run: it does other work."""
+    alone: list[str] = []
+    lock = None
+    try:
+        landing = Landing(rounds, limits, gate, auto)
+        alone = landing.alone
+        lock = try_lock(rounds.common / "agent-landing.lock")
+        if lock is not None and landing.ready():
+            return ("land", landing), lock, alone
+        if lock is not None:
+            lock.close()
+        for name in landing.repairs():
+            lock = merge_lock(rounds.common, ROUND + name)
+            if lock is not None and landing.needs_repair(name):
+                return ("repair", name), lock, alone
+            if lock is not None:
+                lock.close()
+    except Exception as exc:
+        print(f"agent-worker: landing: could not look for work: {redact(repr(exc))[-500:]}", file=sys.stderr)
+        if lock is not None:
+            lock.close()
+    return None, None, alone
+
+
 def greens(rec: dict) -> dict:
     return {tree: result for tree, result in rec.get("seen", {}).items() if result == "green"}
 
@@ -3315,7 +3408,7 @@ class RepairStatus(RoundStatus):
         super().finish(outcome)
         if did.asked:
             def held(t: dict) -> None:
-                for key in ("bad", "repairs"):
+                for key in ("bad", "repairs", "retry"):
                     t.get("_rounds", {}).get(self.name, {}).pop(key, None)
                 # The removed label is one plain run on the same tree.
                 if "_land" in t:
@@ -3394,6 +3487,7 @@ def repair_round(job: Job, rounds: Rounds, name: str, gate: str, check: str, dea
     commit = run("git", "rev-parse", "HEAD", cwd=wt).stdout.strip()
     if log:
         job.gate_log, job.logs_note = log
+        job.kind = "gate"  # what was red; with rounds on it is "check" until here
         fixed = fix_red_gate(
             job, wt, land, f"round-gate/{name}", commit, gate, check, deadline,
             f"It holds build round {name}: work of several agents that was merged with no test run. With "
@@ -3417,10 +3511,16 @@ def repair_round(job: Job, rounds: Rounds, name: str, gate: str, check: str, dea
         if run_gate(job, wt, target, check, deadline) is None:
             return 0
         status.local("push")
-        if not push_round(job, wt, head, branch):
-            return 1
+        # A person can delete or merge the round while the agent works, and also after this look.
+        if status.over() or not push_round(job, wt, head, branch, old):
+            if not status.over():
+                return 1
+            status.succeeded = True
+            job.outcome = "stopped: a person merged, closed or deleted it during the repair; nothing pushed"
+            did.end("deferred", "person_took_it")
+            return 0
     def repaired(t: dict) -> None:
-        for key in ("bad", "repairs"):
+        for key in ("bad", "repairs", "retry"):
             t.get("_rounds", {}).get(name, {}).pop(key, None)
     rounds.tries.update(repaired)
     status.succeeded = True
@@ -3543,23 +3643,13 @@ def main() -> int:
                 rounds.announce_missing()
             alone = rounds.active  # The rounds that finish_round lands, one by one.
             if limits.get("land"):
-                landing = Landing(rounds, limits, full_gate, auto)
-                lock = try_lock(common / "agent-landing.lock")
-                if lock is not None and landing.ready():  # Held until this process exits.
+                todo, land_lock, alone = scheduled_work(rounds, limits, full_gate, auto)
+                if todo is not None:
                     if house is not None:
                         house.close()
-                    return landing.run(job, deadline)
-                if lock is not None:
-                    lock.close()
-                for name in landing.repairs():
-                    lock = merge_lock(common, ROUND + name)
-                    if lock is not None and landing.needs_repair(name):  # Held, as above.
-                        if house is not None:
-                            house.close()
-                        return repair_round(job, rounds, name, full_gate, check, deadline)
-                    if lock is not None:
-                        lock.close()
-                alone = landing.alone
+                    if todo[0] == "land":
+                        return todo[1].run(job, deadline)
+                    return repair_round(job, rounds, todo[1], full_gate, check, deadline)
             if not rounds.active and not alone:
                 print("no build round has work")
                 did.end("no_work", "held" if rounds.held else "idle")

@@ -215,6 +215,9 @@ elif a[:2] == ["pr", "list"] and opt("--state") == "merged":
     print(json.dumps(found))
 elif a[:2] == ["issue", "view"]:
     if opt("--json") == "state":  # the issue of an alert
+        if os.environ.get("TEST_ALERT_VIEW_FAIL"):
+            print(os.environ["TEST_ALERT_VIEW_FAIL"], file=sys.stderr)
+            sys.exit(1)
         print(json.dumps(fixture.get("states", {}).get(a[2], {"state": "OPEN"})))
         sys.exit(0)
     if opt("--json") == "state,labels":
@@ -260,7 +263,7 @@ elif a[:2] == ["pr", "view"]:
     if (out / "created.json").exists():
         new.update(json.loads((out / "created.json").read_text()))
     pr = dict(next((p for p in fixture["prs"] if str(p["number"]) == a[2]), new))
-    pr = {**pr, "labels": pr.get("labels", []), "latestReviews": []}
+    pr = {**pr, "labels": pr.get("labels", []), "latestReviews": pr.get("latestReviews", [])}
     ref = "refs/heads/" + pr["headRefName"]
     real = os.environ["TEST_REAL_GIT"]
     pr["headRefOid"] = subprocess.run([real, "ls-remote", "origin", ref], check=True,
@@ -300,6 +303,10 @@ FAKE_GIT = r'''#!/usr/bin/env python3
 import json, os, sys, time
 from pathlib import Path
 a = sys.argv[1:]
+race = os.environ.get("TEST_RACE_DELETE")  # a person deletes this branch just before a push to it
+if race and a[:1] == ["push"] and a[-1].endswith(f":refs/heads/{race}") and not a[-1].startswith(":"):
+    import subprocess
+    subprocess.run([os.environ["TEST_REAL_GIT"], "push", "-q", "origin", f":refs/heads/{race}"], check=True)
 if a[:2] == ["worktree", "remove"]:
     out = Path(os.environ["OUT"])
     with (out / "events.jsonl").open("a") as f:
@@ -361,6 +368,8 @@ if mode in ("badjson", "crash"):
     sys.exit(3 if mode == "crash" else 0)
 count = len((Path(os.environ["OUT"]) / "claude.jsonl").read_text().splitlines())
 second = count > 1
+if os.environ.get("TEST_CLAUDE_DELETES"):  # a person deletes this branch while the agent works
+    git("push", "-q", "origin", ":refs/heads/" + os.environ["TEST_CLAUDE_DELETES"])
 if mode in ("edit-gate", "edit-gate-dirty"):
     g = Path("scripts/gate.sh")
     g.write_text(g.read_text() + "# loosened\n")
@@ -469,6 +478,15 @@ elif person == "late":  # a worker PR merges into round/one
     new = git("commit-tree", os.environ["TEST_LATE_TREE"], "-p", "origin/round/one", "-m",
               "Merge pull request #8 from acme/agent/issue-8").stdout.strip()
     git("push", "-q", "origin", f"{new}:refs/heads/round/one").check_returncode()
+elif person == "reset" and first:  # other history on round/one
+    new = git("commit-tree", "origin/round/one^{tree}", "-p", "origin/next", "-m",
+              "Merge pull request #7 from acme/agent/issue-7").stdout.strip()
+    git("push", "-q", "--force", "origin", f"{new}:refs/heads/round/one").check_returncode()
+elif person == "hold" and first:  # a person opens the round's PR, and holds it
+    fixture = Path(os.environ["OUT"]) / "fixture.json"
+    fixture.write_text(json.dumps({**json.loads(fixture.read_text()), "prs": [{
+        "number": 9, "state": "OPEN", "headRefName": "round/one", "baseRefName": "next", "isDraft": False,
+        "isCrossRepository": False, "mergeable": "MERGEABLE", "labels": [{"name": "agent:needs-human"}]}]}))
 elif person == "change" or person == "change-once" and first:  # the base gets a new file
     git("fetch", "-q", "origin")
     blob = git("rev-parse", "origin/next:work.txt").stdout.strip()
@@ -501,6 +519,7 @@ if len(bad) == 2 and Path(bad[0]).exists() and bad[1] in Path(bad[0]).read_text(
     sys.exit(1)
 for files in os.environ.get("TEST_GATE_BAD", "").split():  # "a.txt+b.txt": red with all of these
     if Path(sys.argv[0]).stem == "gate" and all(Path(f).exists() for f in files.split("+")):
+        print(f"cause: {files}")
         sys.exit(1)
 if not os.environ.get("TEST_GATE_FAIL"):
     with (Path(os.environ["OUT"]) / f"{Path(sys.argv[0]).stem}-green.txt").open("a") as f:

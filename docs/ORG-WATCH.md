@@ -557,6 +557,7 @@ org_watch:
 | A due round conflicts with the base branch | With `resolve_conflicts`, an agent merges the base branch into the round. Without it, or after 3 tries, a person must act. |
 | A gate times out | A later tick runs it again. After 3 times on the same files the worker opens an alert issue. |
 | The base branch moves all the time, or GitHub refuses the merge 3 times | An alert issue. |
+| A step of the landing fails, for example a refused push | The landing pauses for 10 minutes and the lanes do other work. After 3 failures in a row the worker opens an alert issue. |
 | A round changes the trust surface, `.github/` or the gate script | It does not land with others. It has its own gate and PR, as without this setting. |
 
 One landing runs at most 5 full gates, plus those that time out. The worker does not run the gate again on
@@ -571,7 +572,9 @@ asks a person.
 `notify`. No landing starts while it is open. Close it to let the worker try again. The
 worker closes it when the base branch moves.
 
-To keep a round out of the landings, add `agent:needs-human` to its PR to the base branch.
+To keep a round out of the landings, add `agent:needs-human` to its PR to the base branch. A
+draft PR and requested changes do the same. If you delete the round's branch, the worker does not make it again
+from a repair.
 To stop one landing, stop the worker: the next run goes on with the same rounds. If you set
 `land_hours` to 0, look for an open PR from a `landing/` branch and close it.
 

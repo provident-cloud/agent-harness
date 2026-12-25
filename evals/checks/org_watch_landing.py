@@ -37,9 +37,14 @@ def exact_trees() -> bool:
     return set(made) <= green_trees()
 
 
-def land(mode: str = "commit", now: bool = False, limits: dict | None = None,
+def land(mode: str = "commit", now: bool = False, limits: dict | None = None, later: bool = False,
          **extra: str) -> subprocess.CompletedProcess:
-    """One tick. now: the time for the next landing has come."""
+    """One tick. now: the time for the next landing has come. later: the pause after a fault is over."""
+    if later:
+        state = tries()
+        for rec in (state.get("_land", {}), *state.get("_rounds", {}).values()):
+            rec.pop("retry", None)
+        TRIES.write_text(json.dumps(state))
     if now:
         state = tries()
         state.setdefault("_land", {}).pop("at", None)
@@ -63,6 +68,12 @@ def alerts() -> list[str]:
 
 def record(name: str) -> dict:
     return tries().get("_rounds", {}).get(name, {})
+
+
+def own_pr(head: str, **fields: object) -> dict:
+    """PR #9 of round one into the base."""
+    return {"number": 9, "state": "OPEN", "headRefName": "round/one", "baseRefName": "next", "isDraft": False,
+            "isCrossRepository": False, "mergeable": "MERGEABLE", "headRefOid": head, "labels": [], **fields}
 
 
 def edit_fixture(**fields: object) -> None:
@@ -208,17 +219,13 @@ with case("land-third-blame"):  # the agent finds no cause: no new gate, and in 
 
 with case("land-held"):
     head, _ = some("land-held")
-    edit_fixture(prs=[{"number": 9, "state": "OPEN", "headRefName": "round/one", "baseRefName": "next",
-                       "isDraft": False, "isCrossRepository": False, "mergeable": "MERGEABLE", "headRefOid": head,
-                       "labels": [{"name": "agent:needs-human"}]}])
+    edit_fixture(prs=[own_pr(head, labels=[{"name": "agent:needs-human"}])])
     p = land()
     check("land-held", in_next("two") and has_round(), p.stdout + p.stderr)
 
 with case("land-testing-label"):  # GitHub closes PR #9 in the end; the fake one does not
     head, _ = some("land-testing-label")
-    edit_fixture(prs=[{"number": 9, "state": "OPEN", "headRefName": "round/one", "baseRefName": "next",
-                       "isDraft": False, "isCrossRepository": False, "mergeable": "MERGEABLE", "headRefOid": head,
-                       "labels": []}])
+    edit_fixture(prs=[own_pr(head)])
     p = land()
     check("land-testing-label", in_next("one", "two") and testing_label() == ["+9", "-9"]
           and has_round() and not has_round("two"), p.stdout + p.stderr)
@@ -247,7 +254,7 @@ with case("land-conflict-tries"):
     change("next", "origin/next", "work.txt", merge=False)
     seen = []
     for _ in range(3):
-        p = land("resolve-markers")
+        p = land("resolve-markers", later=bool(seen))
         seen.append(human_label())
     check("land-conflict-tries", seen == [False, False, True] and len(rows("claude")) == 3
           and git(BARE, "rev-parse", "round/one") == head and "repairs" not in record("one"), p.stdout + p.stderr)
@@ -370,7 +377,7 @@ with case("land-stopped-before-pr"):  # after the push: the same commit, and no 
     some("land-stopped-before-pr")
     p = land(TEST_PR_FAIL="1")
     failed = p.returncode
-    p = land()
+    p = land(later=True)
     check("land-stopped-before-pr", failed == 1 and in_next("one", "two") and len(rows("gate")) == 1
           and "landing/" not in git(BARE, "for-each-ref"), p.stdout + p.stderr)
 
@@ -385,7 +392,7 @@ with case("land-stopped-after-merge"):  # before its own records: the next run c
     p = run_patched("w.Landing.end = boom", env)
     take_works()
     merged_now = in_next("one", "two") and has_round() and has_round("two")
-    p = land()
+    p = land(later=True)
     check("land-stopped-after-merge", merged_now and len(merges()) == 1 and len(rows("gate")) == 1
           and not has_round() and not has_round("two") and "rounds" not in tries()["_land"], p.stdout + p.stderr)
 
@@ -393,3 +400,115 @@ with case("land-exact-tree-guard"):  # a tree that is not recorded green is neve
     some("land-exact-tree-guard", 1)
     p = land(TEST_GATE_DIRTY="1")
     check("land-exact-tree-guard", not merges() and in_next() and len(alerts()) == 1, p.stdout + p.stderr)
+
+for name, extra in (("in-repair", {"TEST_CLAUDE_DELETES": "round/one"}), ("before-push", {"TEST_RACE_DELETE": "round/one"})):
+    with case(f"land-deleted-{name}"):  # a person deletes the round: the repair must not make it again
+        some(f"land-deleted-{name}", 1)
+        land(TEST_GATE_BAD="one.txt")
+        p = land(**extra)
+        check(f"land-deleted-{name}", p.returncode == 0 and len(rows("claude")) == 1 and not has_round()
+              and "nothing pushed" in p.stdout and not human_label() and not calls("pr", "create"),
+              p.stdout + p.stderr)
+
+for name in ("push", "pr"):
+    with case(f"land-fault-{name}"):  # the lanes go on with other work, and in the end a person hears of it
+        some(f"land-fault-{name}", issues=[of(3, "three")])
+        extra = {"TEST_PR_FAIL": "1"} if name == "pr" else {}
+        if name == "push":
+            hook = BARE / "hooks/pre-receive"
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_text("#!/bin/sh\nwhile read a b c; do case $c in refs/heads/landing/*) echo acme rule; "
+                            "exit 1;; esac; done\n")
+            hook.chmod(0o755)
+        first = land(**extra)
+        early = len(rows("claude"))
+        p = land()  # in the pause
+        check(f"land-fault-{name}-work", first.returncode == 1 and early == 0 and len(rows("claude")) == 1
+              and p.returncode == 0, first.stdout + first.stderr + p.stdout + p.stderr)
+        for _ in range(2):
+            before = alerts()
+            p = land(later=True, **extra)
+        check(f"land-fault-{name}-alert", not before and len(alerts()) == 1 and "failed 3 times" in alerts()[0]
+              and len(rows("gate")) == 1 and "rounds" not in tries()["_land"], p.stdout + p.stderr)
+        p = land("is_error", later=True)
+        check(f"land-fault-{name}-waits", "#77 waits" in p.stdout and len(alerts()) == 1, p.stdout + p.stderr)
+
+with case("land-fault-look"):  # a fault before the landing: the run does its other work
+    some("land-fault-look", 1, issues=[of(2, "two")])
+    (OUT / "token").write_text("acme-app-token")
+    p = run_patched("w.Landing.__init__ = boom", tick_env("commit", **{
+        "HARNESS_POLICY": json.dumps({**POLICY, "worker": {"kind": "standard", "gate": "scripts/gate.sh",
+                                                           "check": "scripts/check.sh", "rounds": "required"}}),
+        "HARNESS_ROUND_LIMITS": '{"size": 0, "lines": 0, "hours": 0, "land": 4}',
+        "HARNESS_AUTO_MERGE": AUTO, "AGENT_WORKER_MERGE_WAIT": "0"}))
+    take_works()
+    check("land-fault-look", p.returncode == 0 and agent_branches() == ["agent/issue-2"]
+          and "could not look for work" in p.stderr, p.stdout + p.stderr)
+
+for name, error, lands in (
+        ("gone", "GraphQL: Could not resolve to an issue or pull request with the number of 77.", True),
+        ("no-answer", "net/http: TLS handshake timeout", False)):
+    with case(f"land-alert-{name}"):
+        some(f"land-alert-{name}", 1, issues=[of(2, "two")])
+        TRIES.write_text(json.dumps({"_land": {"at": 1, "alert": [77, git(BARE, "rev-parse", "next")]}}))
+        p = land(TEST_ALERT_VIEW_FAIL=error)
+        check(f"land-alert-{name}", p.returncode == 0 and in_next(*(("one",) if lands else ()))
+              and len(rows("claude")) == (not lands) and ("alert" in tries()["_land"]) != lands, p.stdout + p.stderr)
+
+with case("land-log-of-its-round"):  # the last red gate was for round two, but round one is blamed
+    some("land-log-of-its-round")
+    land(TEST_GATE_BAD="one.txt two.txt")
+    p = land(TEST_GATE_BAD="one.txt two.txt")
+    check("land-log-of-its-round", "cause: one.txt" in record("one")["bad"][0]
+          and "cause: two.txt" not in record("one")["bad"][0], str(record("one")))
+    p = land("nothing", TEST_GATE_BAD="one.txt two.txt")
+    prompt = option(rows("claude")[0]["argv"], "-p")
+    check("land-repair-prompt", "The gate `scripts/gate.sh` fails" in prompt and "Do not run the gate" in prompt
+          and "cause: one.txt" in prompt, prompt)
+
+with case("land-old-log"):  # an alert about something else does not show an old red gate
+    some("land-old-log")
+    land(TEST_GATE_BAD="two.txt")
+    git(BARE, "update-ref", "-d", "refs/heads/round/two")
+    change("round/three", "origin/next", "three.txt")
+    for k in range(3):
+        p = land(now=k == 0, TEST_MERGE_FAIL="403")
+    check("land-old-log", len(alerts()) == 1 and "was not merged" in alerts()[0] and "cause:" not in alerts()[0],
+          str(alerts()))
+
+for name, held in (("draft", {"isDraft": True}),
+                   ("review", {"latestReviews": [{"state": "CHANGES_REQUESTED"}]})):
+    with case(f"land-own-pr-{name}"):  # as without the setting: a person holds this round
+        head, _ = some(f"land-own-pr-{name}")
+        edit_fixture(prs=[own_pr(head, **held)])
+        p = land()
+        check(f"land-own-pr-{name}", in_next("two") and has_round() and len(rows("gate")) == 1, p.stdout + p.stderr)
+
+for person in ("hold", "reset"):
+    with case(f"land-taken-out-{person}"):  # during the gate: the other round is gated again, alone
+        some(f"land-taken-out-{person}")
+        p = land(TEST_GATE_PERSON=person)
+        check(f"land-taken-out-{person}", in_next("two") and has_round() and len(rows("gate")) == 2
+              and len(merges()) == 1, p.stdout + p.stderr)
+
+with case("land-trusted-guard"):  # the first look misses the file: merge() still refuses
+    some("land-trusted-guard", 1)
+    change("round/two", "origin/next", ".github/workflows/ci.yml")
+    (OUT / "token").write_text("acme-app-token")
+    p = run_patched("w.Landing.needs_person = lambda *a: []", tick_env("commit", **{
+        "HARNESS_POLICY": json.dumps({**POLICY, "worker": {"kind": "standard", "gate": "scripts/gate.sh",
+                                                           "check": "scripts/check.sh", "rounds": "required"}}),
+        "HARNESS_ROUND_LIMITS": '{"size": 0, "lines": 0, "hours": 0, "land": 4}',
+        "HARNESS_AUTO_MERGE": AUTO, "AGENT_WORKER_MERGE_WAIT": "0"}))
+    take_works()
+    check("land-trusted-guard", not merges() and in_next() and len(alerts()) == 1
+          and "a person must merge PR #1" in alerts()[0], p.stdout + p.stderr)
+
+with case("land-time-for-one-gate"):  # the second gate would have too little time: a later run has it
+    some("land-time-for-one-gate")
+    p = land(TEST_GATE_BAD="two.txt", AGENT_WORKER_GATE_TIMEOUT="60",
+             HARNESS_WORKER_DEADLINE=str(time.time() + 300 + 50))
+    one = (len(rows("gate")), "slow" in tries()["_land"], ends()[-1])
+    p = land(TEST_GATE_BAD="two.txt")
+    check("land-time-for-one-gate", one == (1, False, "round: infra_error/no_gate_time") and in_next("one")
+          and len(rows("gate")) == 2, f"{one} {p.stdout + p.stderr}")
