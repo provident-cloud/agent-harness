@@ -61,6 +61,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1257,19 +1258,52 @@ def watch_agent_gates(script: str, kind: str, done: threading.Event) -> None:
             print(f"agent-worker: gate watch failed ({type(exc).__name__})", file=sys.stderr)
 
 
+ROUND_CHECK = float(os.environ.get("AGENT_WORKER_ROUND_CHECK", 60))  # Seconds (tests change it).
+
+
+class GateNotNeeded(Exception):
+    """A person merged or closed the round while its gate ran."""
+
+
+def watch_round(over: Callable[[], bool], gone: threading.Event, done: threading.Event,
+                first: float) -> None:
+    """Set gone when a person took the round. A failed look (a network fault) is no answer.
+    A thread: a look can take minutes on a bad network, and the gate's output must be read."""
+    wait = first
+    while not done.wait(wait):
+        wait = ROUND_CHECK
+        try:
+            if over():
+                gone.set()
+                return
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            print(f"agent-worker: could not look if the round is still open ({type(exc).__name__})",
+                  file=sys.stderr)
+
+
 def run_child(*args: str, cwd: Path, timeout: float, env: dict | None = None,
-              combine_output: bool = False) -> subprocess.CompletedProcess:
+              combine_output: bool = False, gone: threading.Event | None = None) -> subprocess.CompletedProcess:
+    """gone: when it is set, stop the child's group and raise GateNotNeeded."""
     global live_child
     live_child = subprocess.Popen(args, cwd=cwd, env=env, start_new_session=True,
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT if combine_output else subprocess.PIPE,
                                   text=True)
     try:
-        try:
-            stdout, stderr = live_child.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            stop_child()
-            raise
+        end = time.monotonic() + timeout
+        while True:
+            left = max(0.0, end - time.monotonic())
+            try:
+                stdout, stderr = live_child.communicate(timeout=left if gone is None else min(left, 1))
+                break
+            except subprocess.TimeoutExpired:
+                if gone is not None and gone.is_set():
+                    stop_child()
+                    raise GateNotNeeded from None
+                if time.monotonic() < end:
+                    continue
+                stop_child()
+                raise subprocess.TimeoutExpired(args, timeout) from None
         return subprocess.CompletedProcess(args, live_child.returncode, stdout, stderr)
     finally:
         live_child = None
@@ -1531,8 +1565,11 @@ def report_red_gate(job: Job) -> None:
 
 
 def run_gate(job: Job, wt: Path, base_ref: str, script: str, deadline: float | None,
-             report_red: bool = True) -> str | None:
+             report_red: bool = True, over: Callable[[], bool] | None = None) -> str | None:
     """The commit to push, after a passed gate (if one is set), or None (see job.outcome).
+
+    over: looked at about each minute while the script runs. When it says True, a person
+    has already decided: the script's process group is stopped and the slot is free.
 
     A red gate also sets job.gate_log. report_red=False: the caller reports it.
     job.kind "check": script is the check. It has the same protections, but takes no gate
@@ -1601,11 +1638,23 @@ def run_gate(job: Job, wt: Path, base_ref: str, script: str, deadline: float | N
                     status.report(f"The worker had no time left to run the {kind}.")
                     return None
                 gate_at = time.monotonic()
+                gone, done = threading.Event() if over else None, threading.Event()
+                if over:  # After a long wait for the slot, look at once.
+                    threading.Thread(target=watch_round, daemon=True, args=(
+                        over, gone, done, 0 if job.gate_wait_s >= ROUND_CHECK else ROUND_CHECK)).start()
                 # Only the full gate runs at the job's own priority. A check is short, and many
                 # lanes run one: it must not slow a gate.
                 slow = low_priority() if kind == "check" else []
-                p = run_child(*slow, str(wt / script), cwd=wt, env=gate_env(wt),
-                              timeout=gate_timeout, combine_output=True)
+                try:
+                    p = run_child(*slow, str(wt / script), cwd=wt, env=gate_env(wt),
+                                  timeout=gate_timeout, combine_output=True, gone=gone)
+                finally:
+                    done.set()
+        except GateNotNeeded:
+            job.outcome = f"{kind} stopped"
+            did.end("deferred", "person_took_it")
+            status.gate(script, "stopped", time.monotonic() - gate_at, kind=kind)
+            return None
         except subprocess.TimeoutExpired:
             # Not red: a slow machine, a hang or a network fault. Nothing is known of the change.
             job.outcome = f"{kind} timed out"
@@ -2664,7 +2713,7 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
     if tries.get("_rounds", {}).get(name, {}).get("green") != [head, target]:
         while True:
             commit = head
-            head = run_gate(job, wt, target, gate, deadline, report_red=False)
+            head = run_gate(job, wt, target, gate, deadline, report_red=False, over=status.over)
             if status.untested:  # First: left() can raise, and an uncounted timeout can repeat for ever.
                 status.timed_out()
             if left():

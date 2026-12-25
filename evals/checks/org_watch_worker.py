@@ -47,6 +47,7 @@ GENV.pop("HARNESS_GATE_SLOTS_DIR", None)
 GENV.pop("HARNESS_WORKER_DEADLINE", None)
 GENV.pop("AGENT_WORKER_CLAUDE_TIMEOUT", None)
 GENV.pop("AGENT_WORKER_GATE_TIMEOUT", None)
+GENV.pop("AGENT_WORKER_ROUND_CHECK", None)
 GENV.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
             UV_CACHE_DIR=str(TMP / "uv-cache"),
             GIT_AUTHOR_NAME="acme", GIT_AUTHOR_EMAIL="acme@example.com",
@@ -525,7 +526,9 @@ ENDS = {name: [end] for end, names in {
     "round: gate_red/gate_failed": "round-pr-after-red-gates round-fix-nothing round-fix-empty-commit",
     "round: needs_person/round_conflict": "round-base-conflict",
     "round: needs_person/history_changed": "round-history-changed",
-    "round: deferred/person_took_it": "round-person-merge-green round-person-squash-red round-person-close-red",
+    "round: deferred/person_took_it": "round-person-merge-green round-person-squash-red round-person-close-red "
+                                      "round-person-merge-stops-gate round-person-squash-stops-gate "
+                                      "round-person-close-stops-gate",
     "round: deferred/merge_busy": "round-land-busy",
     "round: killed/stopped": "round-testing-label-term",
 }.items() for name in names.split()}
@@ -3125,6 +3128,36 @@ try:
                       and not any("labels[]=agent:needs-human" in a for a in calls("api", "--method", "POST"))
                       and tries().get("_rounds", {}).get("one", {}).get("tries", 0) == 0,
                       p.stdout + p.stderr)
+
+    for person in ("merge", "squash", "close"):
+        with case(f"round-person-{person}-stops-gate"):  # the gate would hang: only the look ends it
+            (reopened if person == "close" else filled)(f"round-person-{person}-stops-gate")
+            p = rounds(TEST_GATE_PERSON=person, TEST_GATE_HANG="1", AGENT_WORKER_ROUND_CHECK="0.5",
+                       AGENT_WORKER_GATE_TIMEOUT="80", HARNESS_GATE_SLOTS_DIR=str(OUT), HARNESS_GATE_SLOTS="1")
+            with (OUT / "gate-0.lock").open("a") as slot:
+                fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)  # raises when it is not free
+            check(f"round-person-{person}-stops-gate", p.returncode == 0 and grandchild_dead()
+                  and "a person merged or closed it during the run (gate stopped)" in p.stdout
+                  and len(rows("gate")) == 1 and not rows("claude") and not merges() and not posts()
+                  and not human_label() and tries().get("_rounds", {}).get("one", {}) in ({}, {"tries": 0}), p.stdout + p.stderr)
+
+    with case("round-look-fails"):  # GitHub does not answer: the gate goes on, and says so
+        setup("round-look-fails")
+        probe = (
+            "import importlib.machinery, sys, threading\n"
+            "w = importlib.machinery.SourceFileLoader('w', sys.argv[1]).load_module()\n"
+            "w.ROUND_CHECK = 0.01\n"
+            "gone, done, looks = threading.Event(), threading.Event(), []\n"
+            "def over():\n"
+            "    looks.append(1)\n"
+            "    if len(looks) < 3: raise w.subprocess.CalledProcessError(1, 'gh')\n"
+            "    return len(looks) == 5\n"
+            "w.watch_round(over, gone, done, 0)\n"
+            "print(len(looks), gone.is_set())\n")
+        p = subprocess.run([WORKER_PYTHON, "-c", probe, str(TARGET / "bin/agent-worker")], cwd=REPO,
+                           env=GENV, capture_output=True, text=True, timeout=60)
+        check("round-look-fails", p.stdout.split() == ["5", "True"]
+              and p.stderr.count("could not look if the round is still open") == 2, p.stdout + p.stderr)
 
     with case("round-held-others-go-on"):
         head = held("round-held-others-go-on", [of(1), of(2, "two")])

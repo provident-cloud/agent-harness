@@ -469,7 +469,9 @@ issue waits.
    The worker opens this PR only when the gate is green, or when a person must
    act: GitHub shows an open PR as ready to merge, also while the gate runs. If
    the PR is there from an earlier run, it has the label `agent:testing` during
-   the gate. Do not merge it then. If a person does, the worker stops that run.
+   the gate. Do not merge it then. If a person merges the round, closes its PR or
+   deletes its branch, the worker sees it in about a minute, stops the gate and
+   frees the gate slot.
    After a green gate the worker merges the PR and deletes the round branch. It
    keeps the branch while an open PR targets it. If
    issues with that name are left, the same name starts again from the new base.
