@@ -524,6 +524,57 @@ red tries. A later tick runs the gate again. After 3 such gates the worker adds
 `agent:needs-human` and comments, as for a red round. Do not merge the PR by hand
 then: nothing tested it. Find out why the gate is slow or hangs, then remove the label.
 
+**Land rounds together.** By default each round has its own gate and lands alone. When the
+gate is slow, let all complete rounds share one gate. Set the hours between two landings in
+`config/harness.yaml`. The default is 0: off. It applies to each repo with rounds on.
+
+```yaml
+org_watch:
+  worker:
+    land_hours: 4
+```
+
+1. A landing starts when that time has passed since the last one started, and at least one
+   round is due (the table above). The first one starts at once. Other rounds wait for the
+   next landing. A due round with no work left does not use a place of `max_active_rounds`.
+2. The worker merges the due rounds onto the base branch, oldest first, in its own worktree.
+   One full gate runs on the result. It uses the rounds as they are now. Work goes on in all
+   rounds during the gate, and what merges later is in the next landing.
+3. When the gate is green, one PR from `landing/<number>` brings all the rounds into the base
+   branch. **The merged commit always has a tree that passed the full gate.** Then the worker
+   deletes the branches of the landed rounds. A round with newer work, a running agent or an
+   open PR into it keeps its branch.
+4. If the base branch moves during the gate, the worker combines again. The same files need no
+   new gate. If the files differ, it stops the gate and starts a new one.
+
+| Problem | What the worker does |
+|---|---|
+| The gate is red | It runs the gate without one round, the newest first, for at most 3 rounds. When that is green, the round that was left out is the cause. The others land. |
+| No single round is the cause | It runs the gate on the base branch alone. If that is green, the next landing starts at once with half of the rounds. |
+| The base branch is red by itself | No round is blamed. The worker opens an alert issue. |
+| A round is the cause | A fix agent gets the log. It pushes to the round after `check`, and the round joins the next landing. The third time, the round PR gets `agent:needs-human`. |
+| Two rounds conflict | The older one lands. The other then conflicts with the base branch. |
+| A due round conflicts with the base branch | With `resolve_conflicts`, an agent merges the base branch into the round. Without it, or after 3 tries, a person must act. |
+| A gate times out | A later tick runs it again. After 3 times on the same files the worker opens an alert issue. |
+| The base branch moves all the time, or GitHub refuses the merge 3 times | An alert issue. |
+| A round changes the trust surface, `.github/` or the gate script | It does not land with others. It has its own gate and PR, as without this setting. |
+
+One landing runs at most 5 full gates, plus those that time out. The worker does not run the gate again on
+files that were red, unless a person closes the alert issue or removes the label.
+
+When the fix agent of a blamed round changes nothing, the worker does not ask a person at once,
+as it does without this setting. The round can be good: a flaky test can be red with it and
+green without it. The other work goes on, so one more landing costs little. The third blame
+asks a person.
+
+**The alert issue** has the title "Build rounds do not land", with no ready label. It mentions the logins in
+`notify`. No landing starts while it is open. Close it to let the worker try again. The
+worker closes it when the base branch moves.
+
+To keep a round out of the landings, add `agent:needs-human` to its PR to the base branch.
+To stop one landing, stop the worker: the next run goes on with the same rounds. If you set
+`land_hours` to 0, look for an open PR from a `landing/` branch and close it.
+
 **When a person must act.**
 
 - An issue with `agent:needs-human` does not hold its round. It goes into a later
