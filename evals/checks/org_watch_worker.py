@@ -989,6 +989,31 @@ try:
         check("priority", p.returncode == 0 and pushed() and slow[1::2] == ["claude", "claude"]
               and len(rows("gate")) == 2, f"{slow} {p.stderr}")
 
+    with case("gate-logs-save"):
+        setup("gate-logs-save", issues=[])
+        import gate_logs
+        wt = OUT / "wt"
+        wt.mkdir()
+        git(wt, "init", "-q")
+        key = "-----BEGIN RSA PRIVATE KEY-----\n" + "K" * 64 + "\n" + "S" * 64 + "\n-----END RSA PRIVATE KEY-----\n"
+        (wt / "output.log").write_text("from the worktree\n")
+        limit = gate_logs.MAX_BYTES
+        (wt / "cut.log").write_text("ghp_" + "A" * 40 + "\n" + "b" * (limit - 25) + "\nend\n")
+        (wt / "key.log").write_text(key + "c" * (limit - 70 - 33) + "\nend\n")
+        def hide(text: str) -> str:
+            return re.sub(r"ghp_A{36,}|-----BEGIN.*?KEY-----.*?-----END.*?KEY-----", "[redacted]", text, flags=re.S)
+        def saved(output: str) -> dict:
+            folder = OUT / "logs" / gate_logs.save(OUT / "logs", "round", len(output), wt, output, hide)
+            return {f.name: f.read_text() for f in folder.iterdir()}
+        logs = saved("from the gate\n")
+        check("gate-logs-output-stays", logs["output.log"] == "from the gate\n"
+              and "from the worktree\n" in logs.values() and len(logs) == 4, str(sorted(logs)))
+        check("gate-logs-cut-line", "AAAA" not in logs["cut.log"] and logs["cut.log"].endswith("\nend\n"),
+              logs["cut.log"][:60])
+        check("gate-logs-cut-key", "SSSS" not in logs["key.log"] and logs["key.log"].endswith("\nend\n"),
+              logs["key.log"][:90])
+        check("gate-logs-cut-output", "AAAA" not in saved((wt / "cut.log").read_text())["output.log"])
+
     with case("priority-no-taskpolicy"):  # as on Linux: no wrapper, and nothing else changes
         setup("priority-no-taskpolicy")
         probe = ("import sys, unittest.mock as m\nsys.path.insert(0, sys.argv[1])\nimport low_priority as l\n"

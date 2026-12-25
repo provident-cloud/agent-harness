@@ -23,6 +23,16 @@ FOLDER = "var/gate-logs"
 NAME = re.compile(r"\d{8}T\d{6}Z-[a-z]{1,10}-\d{1,10}-\d{1,3}", re.ASCII)
 
 
+def _end(raw: bytes, cut: bool = False) -> bytes:
+    """The end of raw. cut: its start is already gone. Without its first part a secret is not
+    known as one, so a cut also drops the rest of that line, and of a private key."""
+    if not cut and len(raw) <= MAX_BYTES:
+        return raw
+    raw = raw[-MAX_BYTES:].partition(b"\n")[2]
+    key = re.match(rb"(?:(?!-----BEGIN )[\s\S])*?-----END [A-Z ]*-----", raw)
+    return raw[key.end():] if key else raw
+
+
 def _tail(path: Path) -> bytes:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with open(fd, "rb") as fh:
@@ -30,7 +40,7 @@ def _tail(path: Path) -> bytes:
         if not stat.S_ISREG(info.st_mode):
             raise OSError("not a regular file")
         fh.seek(max(0, info.st_size - MAX_BYTES))
-        return fh.read(MAX_BYTES)
+        return _end(fh.read(MAX_BYTES), cut=info.st_size > MAX_BYTES)
 
 
 def _found(wt: Path, timeout: float) -> list[Path]:
@@ -63,8 +73,10 @@ def save(folder: Path, job: str, count: int, wt: Path, output: str, redact: Call
 
     def write(to: str, raw: bytes) -> None:
         text = redact(raw.decode("utf-8", errors="replace"))
+        while (target / to).exists():  # as an `output.log` in the worktree
+            to = "_" + to
         (target / to).write_bytes(text.encode("utf-8", errors="replace")[-MAX_BYTES:])
-    write("output.log", output.encode("utf-8", errors="replace")[-MAX_BYTES:])
+    write("output.log", _end(output.encode("utf-8", errors="replace")))
     try:
         for path in _found(wt, timeout):
             write("__".join(path.relative_to(wt.resolve()).parts)[-200:], _tail(path))
