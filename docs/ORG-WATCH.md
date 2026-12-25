@@ -354,7 +354,8 @@ It gets the same tools as for an issue, plus `git rm`, but not the gate. Before
 the gate, the worker checks that the result contains both sides and has no
 conflict markers. Then the worker runs the gate. If the gate is red, a second
 agent gets the end of its output and one chance to fix the merge, and the worker
-runs the gate once more. No gate slot is held while an agent works. The cost of
+runs the gate once more. If that agent changes nothing, the gate does not run again:
+`agent:needs-human` at once. No gate slot is held while an agent works. The cost of
 the run is the sum of both agents. The gate must pass. Then the worker pushes to the same PR, posts the `gate`
 status, and comments on the PR with the files and the agent's summary. It never
 forces a push. It merges the PR only when [auto-merge](#auto-merge) is on.
@@ -498,7 +499,9 @@ restart does not lose them. The worker looks at them on each tick.
 4. The gate is green. The round merges into `next`, and its branch is deleted.
 
 **Red round.** If the gate fails, one fix agent gets the log and the history of
-the round. Then the gate runs again. If the base branch moved during the red
+the round. Then the gate runs again. If the agent changes nothing (it found a flaky
+test, for example), the gate does not run again on the same code: a person must act at
+once. Remove the label to run it once more as it is. If the base branch moved during the red
 gate, the base can be the cause: the worker does not count that gate and starts
 no fix agent. The next run tests on the new base. This is free once for each
 counted red gate. After 3 counted red gates, the worker adds
@@ -576,8 +579,8 @@ to start, and a comment alone never starts a run. See
 
 Some stops do not use up the tries first: they add `agent:needs-human` at once,
 because a retry without new information gives the same result. These are: no
-new commit (the agent could not or would not do the issue), a change to the
-gate, and a gate that changes the tree. An agent error, a failed gate or a
+new commit (the agent could not or would not do the issue), a red gate for which
+the fix agent changed nothing, a change to the gate, and a gate that changes the tree. An agent error, a failed gate or a
 timeout gets another try.
 
 ### Issue comments

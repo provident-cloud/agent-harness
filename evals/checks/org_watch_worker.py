@@ -347,7 +347,8 @@ if mode in ("badjson", "crash"):
     print("not JSON")
     print("acme claude failed", file=sys.stderr)
     sys.exit(3 if mode == "crash" else 0)
-second = len((Path(os.environ["OUT"]) / "claude.jsonl").read_text().splitlines()) > 1
+count = len((Path(os.environ["OUT"]) / "claude.jsonl").read_text().splitlines())
+second = count > 1
 if mode in ("edit-gate", "edit-gate-dirty"):
     g = Path("scripts/gate.sh")
     g.write_text(g.read_text() + "# loosened\n")
@@ -359,8 +360,12 @@ if mode in ("commit", "commit-dirty", "edit-gate-dirty", "leak-commit", "slow-co
     Path("work.txt").write_text("acme red work\n" if mode == "red-fix" else "fixed the acme issue\n")
     if mode == "red-fix" and second:
         Path("work.txt").write_text("acme work, fixed\n")
+    elif mode == "commit" and second:  # each fix is a real change
+        Path("work.txt").write_text(f"fixed the acme issue\nagent {count}\n")
     git("add", "work.txt")
     git("commit", "-qm", "Fix the acme issue", "--allow-empty")
+if mode == "empty-fix":
+    git("commit", "-qm", "Acme says it is fixed", "--allow-empty")
 if mode == "amend":
     git("commit", "--amend", "-qm", "Acme history, changed")
 if mode == "own-gate-hang":  # as Claude Code: a shell in its own process group
@@ -517,7 +522,7 @@ ENDS = {name: [end] for end, names in {
     "merge: deferred/person_took_it": "merge-in-gate-label merge-in-gate-review",
     "round: merged/merged": "round-fixed round-base-moved round-due-size",
     "round: pr_open/person_must_merge": "round-trusted-path",
-    "round: gate_red/gate_failed": "round-pr-after-red-gates",
+    "round: gate_red/gate_failed": "round-pr-after-red-gates round-fix-nothing round-fix-empty-commit",
     "round: needs_person/round_conflict": "round-base-conflict",
     "round: needs_person/history_changed": "round-history-changed",
     "round: deferred/person_took_it": "round-person-merge-green round-person-squash-red round-person-close-red",
@@ -2439,7 +2444,7 @@ try:
             ("drop", "resolve-drop", {}, "does not contain the base branch", False, 1),
             ("no-commit", "nothing", {}, "agent did not finish the merge", True, 1),
             ("edit-gate", "resolve-edit-gate", {}, "gate edited", True, 1),
-            ("gate-fails", "resolve", {"TEST_GATE_FAIL": "1"}, "gate failed", False, 1),
+            ("gate-fails", "resolve", {"TEST_GATE_FAIL": "1"}, "the fix agent changed nothing", True, 1),
             ("gate-hangs", "resolve", {"TEST_GATE_HANG": "1", "AGENT_WORKER_GATE_TIMEOUT": "3"},
              "gate timed out", False, 1),
             ("agent-error", "is_error", {}, "agent failed", False, 1),
@@ -2455,7 +2460,7 @@ try:
                                  remove=("agent:running",)) and clean()
                   and cost() == (0.5 if name == "gate-fails" else 0.25)
                   and len(rows("claude")) == len(rows("gate")) + (name not in (
-                      "gate-fails", "gate-hangs", "merged-during"))
+                      "gate-hangs", "merged-during"))
                   and (name != "gate-hangs" or grandchild_dead()),
                   f"{p.stderr} {patches()[-1:]} {tries()}")
 
@@ -3000,6 +3005,15 @@ try:
         p = rounds()
         check("round-released", len(rows("gate")) == 4 and len(merges()) == 1
               and len(calls("pr", "create")) == 1, p.stdout + p.stderr)
+
+    for name, mode in (("nothing", "nothing"), ("empty-commit", "empty-fix")):
+        with case(f"round-fix-{name}"):  # the same tree: no second gate, and a person at once
+            head = filled(f"round-fix-{name}")
+            p = rounds(mode, TEST_GATE_FAIL="1")
+            check(f"round-fix-{name}", p.returncode == 0 and len(rows("gate")) == len(rows("claude")) == 1
+                  and human_label() and not merges() and git(BARE, "rev-parse", "round/one") == head
+                  and "the fix agent changed nothing" in posts()[-1] and "gate line 49" in posts()[-1]
+                  and "Cannot fix the acme issue." in posts()[-1] and len(posts()) == 1, p.stdout + p.stderr)
 
     def held(name: str, issues: list, **kw: object) -> str:
         """round/one is red and its PR waits for a person. Returns its head."""
