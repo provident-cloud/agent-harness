@@ -989,6 +989,19 @@ try:
         check("priority", p.returncode == 0 and pushed() and slow[1::2] == ["claude", "claude"]
               and len(rows("gate")) == 2, f"{slow} {p.stderr}")
 
+    with case("check-not-executable"):  # no red check: also under taskpolicy, the start fails
+        setup("check-not-executable", issues=[issue(1, body="Build round: one")])
+        git(REPO, "checkout", "-q", "next")
+        (REPO / "scripts/check.sh").chmod(0o644)
+        git(REPO, "commit", "-qam", "Acme check, not executable")
+        git(REPO, "push", "-q", "origin", "next")
+        git(REPO, "checkout", "-q", "main")
+        p = tick(gate="", quick="scripts/check.sh", HARNESS_POLICY=json.dumps({**POLICY, "worker": {
+            "kind": "standard", "gate": "scripts/gate.sh", "check": "scripts/check.sh", "rounds": "required"}}),
+            HARNESS_AUTO_MERGE=json.dumps({"gh": str(FAKEBIN / "gh"), "worker_script": "x", "enablement_file": "y"}))
+        check("check-not-executable", p.returncode == 1 and ends() == ["issue: infra_error/error"]
+              and len(rows("claude")) == 1, f"{ends()} {p.stdout + p.stderr}")
+
     with case("gate-logs-save"):
         setup("gate-logs-save", issues=[])
         import gate_logs

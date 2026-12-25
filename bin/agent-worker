@@ -1671,8 +1671,9 @@ def run_gate(job: Job, wt: Path, base_ref: str, script: str, deadline: float | N
                     threading.Thread(target=watch_round, daemon=True, args=(
                         over, gone, done, 0 if job.gate_wait_s >= ROUND_CHECK else ROUND_CHECK)).start()
                 # Only the full gate runs at the job's own priority. A check is short, and many
-                # lanes run one: it must not slow a gate.
-                slow = low_priority() if kind == "check" else []
+                # lanes run one: it must not slow a gate. A script that cannot start runs without
+                # the wrapper: that raises, but taskpolicy's exit code would look like a red check.
+                slow = low_priority() if kind == "check" and os.access(wt / script, os.X_OK) else []
                 try:
                     p = run_child(*slow, str(wt / script), cwd=wt, env=gate_env(wt),
                                   timeout=gate_timeout, combine_output=True, gone=gone)
