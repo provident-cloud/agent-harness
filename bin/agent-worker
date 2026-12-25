@@ -1191,6 +1191,11 @@ class Status:
                 break
 
 
+# On macOS killpg answers EPERM, not ESRCH, when a group has only processes that are dead but
+# not yet reaped (seen on a busy machine: each gate timeout then ended as an unknown error).
+GROUP_GONE = (ProcessLookupError, PermissionError)
+
+
 def stop_child(grace: float = 10) -> None:
     """TERM the child's whole group, wait up to grace seconds, then KILL it."""
     if live_child is None:
@@ -1198,7 +1203,7 @@ def stop_child(grace: float = 10) -> None:
     for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 5)):
         try:
             os.killpg(live_child.pid, sig)  # the group outlives its leader
-        except ProcessLookupError:
+        except GROUP_GONE:
             pass
         try:
             live_child.communicate(timeout=time_left(wait))
@@ -1207,7 +1212,7 @@ def stop_child(grace: float = 10) -> None:
                 break
         except subprocess.TimeoutExpired:
             pass
-        except ProcessLookupError:
+        except GROUP_GONE:
             break
 
 
@@ -1232,7 +1237,7 @@ def stop_old_gates(agent: int, script: str, kind: str, seen: dict[int, float]) -
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
                 os.killpg(group, sig)
-            except ProcessLookupError:
+            except GROUP_GONE:
                 break
             time.sleep(2)
 

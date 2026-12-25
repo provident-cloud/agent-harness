@@ -1404,6 +1404,22 @@ try:
               and "stopped a check run of the agent" in p.stderr and cost() == 0.25 and clean(),
               p.stderr)
 
+    with case("stop-child-dead-group"):  # macOS: EPERM for a group of dead, unreaped processes
+        setup("stop-child-dead-group")
+        probe = (
+            "import importlib.machinery, pathlib, subprocess, sys\n"
+            "w = importlib.machinery.SourceFileLoader('w', sys.argv[1]).load_module()\n"
+            "real = w.os.killpg\n"
+            "def killpg(group, sig):\n"
+            "    if sig == w.signal.SIGKILL: raise PermissionError(1, 'Operation not permitted')\n"
+            "    real(group, sig)\n"
+            "w.os.killpg = killpg\n"
+            "try: w.run_child('sleep', '60', cwd=pathlib.Path.cwd(), timeout=0.2)\n"
+            "except subprocess.TimeoutExpired: print('timeout')\n")
+        p = subprocess.run([WORKER_PYTHON, "-c", probe, str(TARGET / "bin/agent-worker")], cwd=REPO,
+                           env=GENV, capture_output=True, text=True, timeout=60)
+        check("stop-child-dead-group", p.stdout.strip() == "timeout", p.stdout + p.stderr)
+
     with case("check-red-then-fixed"):
         setup("check-red-then-fixed")
         p = tick("red-fix", **QUICK, TEST_GATE_FAIL_FILE="work.txt=red",
