@@ -32,10 +32,13 @@ FAILS: list[str] = []
 # "K/N" runs only every Nth case, from K (0 to N-1): start N processes to save time.
 # WORKER_CHECK_ONLY: a regular expression; runs only the cases whose name matches.
 ONLY = os.environ.get("WORKER_CHECK_ONLY", "")
+# A file with more cases, named land-*: then only those run. See org_watch_landing.py.
+EXTRA = os.environ.get("WORKER_CHECK_EXTRA", "")
 SHARD, SHARDS = (int(x) for x in os.environ.get("WORKER_CHECK_SHARD", "0/1").split("/"))
 CASES = 0
 TMP = Path(tempfile.mkdtemp()).resolve()
 FAKEBIN, SEED = TMP / "fakebin", TMP / "seed"
+OUT = TMP  # setup() sets it for each case; a case with no setup() has no records.
 GENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 GENV.pop("CARGO_TARGET_DIR", None)
 GENV.pop("HARNESS_BUILD_CACHE_DIR", None)
@@ -211,6 +214,9 @@ elif a[:2] == ["pr", "list"] and opt("--state") == "merged":
              and ("--base" not in a or p["baseRefName"] == opt("--base"))]
     print(json.dumps(found))
 elif a[:2] == ["issue", "view"]:
+    if opt("--json") == "state":  # the issue of an alert
+        print(json.dumps(fixture.get("states", {}).get(a[2], {"state": "OPEN"})))
+        sys.exit(0)
     if opt("--json") == "state,labels":
         now = next(i for i in fixture["issues"] if str(i["number"]) == a[2])
         print(json.dumps({"state": "OPEN", "labels": now["labels"], **fixture.get("issue_view", {})}))
@@ -234,6 +240,9 @@ elif a[:2] == ["pr", "list"] and opt("--state") == "all" and "isCrossRepository"
 elif a[:2] == ["pr", "list"] and "--head" in a:
     assert opt("--state") in ("all", "open")
     found = fixture["prs"] + (fixture.get("closed", []) if opt("--state") == "all" else [])
+    if opt("--head").startswith("landing/") and (out / "created.json").exists():
+        found = [{"number": 1, "labels": [], "isCrossRepository": False,
+                  **json.loads((out / "created.json").read_text())}]
     print(json.dumps([p for p in found if p["headRefName"] == opt("--head")
                       and ("--base" not in a or p["baseRefName"] == opt("--base"))]))
 elif a[:2] == ["pr", "list"] and "--base" in a:
@@ -271,6 +280,8 @@ elif a[:2] == ["pr", "view"]:
         (out / "raced").write_text("")
         subprocess.run([real, "push", "-q", "origin", f"origin/person:{ref}"],
                        check=True, capture_output=True)
+elif a[:2] == ["issue", "create"]:  # an alert
+    print("https://example.com/acme/app/issues/77")
 elif a[:2] == ["issue", "comment"]:
     print("commented")
 elif a[:2] == ["pr", "create"]:
@@ -443,6 +454,8 @@ with (Path(os.environ["OUT"]) / f"{Path(sys.argv[0]).stem}.jsonl").open("a") as 
                         "status": git("status", "--porcelain").stdout,
                         "pr_open": (Path(os.environ["OUT"]) / "created.json").exists(),
                         "head": git("rev-parse", "HEAD").stdout.strip()}) + "\n")
+runs = len((Path(os.environ["OUT"]) / f"{Path(sys.argv[0]).stem}.jsonl").read_text().splitlines())
+first = runs == 1
 person = os.environ.get("TEST_GATE_PERSON")  # what a person does to round/one during the gate
 if person == "merge":
     git("push", "-q", "origin", "origin/round/one:refs/heads/next").check_returncode()
@@ -452,6 +465,17 @@ elif person == "squash":  # and the branch is deleted
 elif person == "land":  # another change lands in the base
     new = git("commit-tree", "origin/next^{tree}", "-p", "origin/next", "-m", "Acme base fix").stdout.strip()
     git("push", "-q", "origin", f"{new}:refs/heads/next").check_returncode()
+elif person == "late":  # a worker PR merges into round/one
+    new = git("commit-tree", os.environ["TEST_LATE_TREE"], "-p", "origin/round/one", "-m",
+              "Merge pull request #8 from acme/agent/issue-8").stdout.strip()
+    git("push", "-q", "origin", f"{new}:refs/heads/round/one").check_returncode()
+elif person == "change" or person == "change-once" and first:  # the base gets a new file
+    git("fetch", "-q", "origin")
+    blob = git("rev-parse", "origin/next:work.txt").stdout.strip()
+    files = git("ls-tree", "origin/next").stdout + f"100644 blob {blob}\tperson{runs}.txt\n"
+    tree = subprocess.run(["git", "mktree"], input=files, capture_output=True, text=True).stdout.strip()
+    new = git("commit-tree", tree, "-p", "origin/next", "-m", "Acme person").stdout.strip()
+    git("push", "-q", "origin", f"{new}:refs/heads/next").check_returncode()
 elif person == "close":
     fixture = Path(os.environ["OUT"]) / "fixture.json"
     fixture.write_text(json.dumps({**json.loads(fixture.read_text()), "view": {"state": "CLOSED"}}))
@@ -460,7 +484,7 @@ if os.environ.get("TEST_GATE_LOG"):  # as a real gate: its tests' output, and wh
     Path("out/gate-test.log").write_text("x" * 1_100_000 + "\nacme test 7 failed ghp_" + "A" * 36 + "\n")
     Path("out/evil.log").symlink_to(Path(os.environ["OUT"]) / "token")
     print("gate starts", flush=True)
-if os.environ.get("TEST_GATE_HANG"):
+if os.environ.get("TEST_GATE_HANG") == "1" or os.environ.get("TEST_GATE_HANG") and first:
     import time
     child = subprocess.Popen(["sleep", "300"])
     (Path(os.environ["OUT"]) / "grandchild.pid").write_text(str(child.pid))
@@ -475,6 +499,12 @@ for n in range(0 if os.environ.get("TEST_GATE_SILENT") else 50):
 bad = os.environ.get("TEST_GATE_FAIL_FILE", "").split("=")  # "file=text": fail on that content
 if len(bad) == 2 and Path(bad[0]).exists() and bad[1] in Path(bad[0]).read_text():
     sys.exit(1)
+for files in os.environ.get("TEST_GATE_BAD", "").split():  # "a.txt+b.txt": red with all of these
+    if Path(sys.argv[0]).stem == "gate" and all(Path(f).exists() for f in files.split("+")):
+        sys.exit(1)
+if not os.environ.get("TEST_GATE_FAIL"):
+    with (Path(os.environ["OUT"]) / f"{Path(sys.argv[0]).stem}-green.txt").open("a") as f:
+        f.write(git("rev-parse", "HEAD^{tree}").stdout)
 sys.exit(1 if os.environ.get("TEST_GATE_FAIL") else 0)
 '''
 
@@ -623,7 +653,8 @@ def setup(name: str, issues: list | None = None, prs: list | None = None,
           running: list | None = None, merged: list | None = None,
           states: dict | None = None) -> None:
     global REPO, BARE, OUT, COST, TRIES, BEFORE, BASES, WORKTREES
-    if (CASES - 1) % SHARDS != SHARD or not re.search(ONLY, name):
+    if ((CASES - 1) % SHARDS != SHARD or not re.search(ONLY, name)
+            or name.startswith("land-") != bool(EXTRA)):
         raise OtherShard  # case() ends the case here, before it does any work
     case = TMP / name
     case.mkdir()
@@ -3311,6 +3342,9 @@ try:
         p = rounds()
         check("rounds-gates-again", len(rows("gate")) == 2 and len(merges()) == 1, p.stdout + p.stderr)
 
+    if EXTRA:
+        exec(compile(Path(EXTRA).read_text(), EXTRA, "exec"))  # It uses the helpers above.
+
     with case("rounds-old-start"):  # #7 is in next, but round two started before that
         setup("rounds-old-start", issues=[of(2, "two", "Depends on #7"), of(3, "two")],
               states={"7": {"state": "CLOSED", "stateReason": "COMPLETED"}})
@@ -3585,7 +3619,7 @@ try:
         check("tries-no-lost-update", codes == [0] * 4
               and data == {"_parked": ["9"], "w0": 60, "w1": 60, "w2": 60, "w3": 60}
               and not list(TRIES.parent.glob(".agent-tries.*.tmp")), str(data))
-    if SHARDS == 1 and not ONLY:  # killed/timeout is watch-tick's word: org_watch_tick.py
+    if SHARDS == 1 and not ONLY and not EXTRA:  # killed/timeout is watch-tick's word: org_watch_tick.py
         every = {(result, reason) for result, reasons in run_record.RESULTS.items() for reason in reasons}
         check("every-reason-is-reached", every - SEEN == {("killed", "timeout")}, str(sorted(every - SEEN)))
 except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as exc:

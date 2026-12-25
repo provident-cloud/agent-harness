@@ -158,6 +158,15 @@ checks:
       current base, a PR that a person holds, or a change to trusted files.
     timeout: 600
 
+  - id: org-watch-landing
+    run: python3 -I "$HARNESS_ROOT/evals/checks/org_watch_landing.py"
+    trap: >
+      With worker.land_hours, a tree that no full gate passed goes into the base
+      branch; a good round or a red base branch is blamed on the wrong round; a
+      red tree is gated again and again; or work that merges into a round during
+      a landing is lost with its branch.
+    timeout: 600
+
   - id: org-watch-off
     run: python3 -I "$HARNESS_ROOT/evals/checks/org_watch_off.py"
     trap: >
