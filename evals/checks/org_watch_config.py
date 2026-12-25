@@ -80,11 +80,13 @@ refused("script-absolute", {**ON, "worker": {"script": "/tmp/evil"}}, "org_watch
 refused("build-cache-config-bool", {**ON, "worker": {"shared_build_cache": "false"}},
         "org_watch.worker.shared_build_cache must be true or false")
 check("round-defaults", (off.worker_round_size, off.worker_round_lines, off.worker_round_hours) == (8, 5000, 4))
-for key in ("round_size", "round_lines", "round_hours"):
+check("land-hours", off.worker_land_hours == 0
+      and h.parse_org_watch({"worker": {"land_hours": 1.5}}).worker_land_hours == 1.5)
+for key in ("round_size", "round_lines", "round_hours", "land_hours"):
     disabled = h.parse_org_watch({"worker": {key: 0}})
     check(f"{key}-disabled", getattr(disabled, f"worker_{key}") == 0)
     invalid = [True, -1, "2", None]
-    invalid += [float("nan"), float("inf"), float("-inf")] if key == "round_hours" else [1.5]
+    invalid += [float("nan"), float("inf"), float("-inf")] if key.endswith("_hours") else [1.5]
     for value in invalid:
         refused(f"{key}-rejects-{value!r}", {"worker": {key: value}}, f"worker.{key}")
 refused("resolve-conflicts-config-bool", {**ON, "worker": {"resolve_conflicts": "yes"}},

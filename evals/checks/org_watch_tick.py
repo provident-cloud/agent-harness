@@ -1011,6 +1011,13 @@ if os.environ.get("TEST_END") == "term":
           f"{result} {err[-300:]}")
     check("standard-round-limits", result.get("round_limits") == {"size": 2, "lines": 0, "hours": 0.5,
                                                                    "active": 1})
+    text = (ROOT / "config" / "harness.yaml").read_text()
+    (ROOT / "config" / "harness.yaml").write_text(text.replace("{round_size: 2,", "{land_hours: 4, round_size: 2,"))
+    code, err = tick()
+    result = json.loads((OUT / "standard.json").read_text())
+    check("standard-land-hours", result["round_limits"] == {"size": 2, "lines": 0, "hours": 0.5, "active": 1,
+                                                            "land": 4}, f"{result} {err[-300:]}")
+    (ROOT / "config" / "harness.yaml").write_text(text)
     (REPO / ".agent").mkdir(exist_ok=True)
     enable = REPO / ".agent" / "autonomy.yaml"
     enable.write_text("enabled: true\n")
