@@ -16,6 +16,8 @@ import stat
 from pathlib import Path
 from typing import Any, Callable
 
+import gate_logs
+
 RESULTS = {
     "merged": ("merged",),
     "pr_open": ("opened", "recovered", "conflicts_resolved", "merge_waits", "person_must_merge"),
@@ -36,8 +38,10 @@ PHASES = ("select", "setup", "agent", "gate_wait", "gate", "push", "merge", "fin
 TOKENS = ("input", "output", "cache_read", "cache_write")
 # A plain model name, with a `:0`, `@20250101` or `[1m]` end. No path and no account number.
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:@\d{8}|:\d{1,3})?(?:\[\w{1,8}\])?", re.ASCII)
+LOGS = re.compile(re.escape(gate_logs.FOLDER + "/") + gate_logs.NAME.pattern, re.ASCII)
 MAX_BYTES = 4096
 MAX_MODELS = 8
+MAX_LOGS = 4  # A run has two or three gates that are not green, at most.
 MAX_ID = 10 ** 9
 MAX_AGENTS = 100
 MAX_TOKENS = 10 ** 12
@@ -77,9 +81,12 @@ FIELDS: dict[str, Callable[[Any], bool]] = {
     "asked": lambda v: isinstance(v, bool),
     "tokens": lambda v: v is None or (isinstance(v, dict) and set(v) == set(TOKENS)
                                       and all(is_int(n, 0, MAX_TOKENS) for n in v.values())),
+    "gate_logs": lambda v: (isinstance(v, list) and len(v) <= MAX_LOGS
+                            and all(isinstance(p, str) and LOGS.fullmatch(p) for p in v)),
     "phases": lambda v: (isinstance(v, dict) and set(v) <= set(PHASES)
                          and all(_seconds(s) for s in v.values())),
 }
+OPTIONAL = {"gate_logs"}  # Absent is normal: the run had no gate that was not green.
 
 
 def read(path: Path) -> dict:
@@ -125,6 +132,8 @@ def load(path: Path, now: float, duration: float, killed: str = "") -> tuple[dic
         problems.append("the worker ended without a result")
     out: dict[str, Any] = {"v": 1, "result": result, "reason": reason}
     for key, good in FIELDS.items():
+        if key in OPTIONAL and key not in work:
+            continue
         if key in work and good(work[key]):
             out[key] = work[key]
         else:

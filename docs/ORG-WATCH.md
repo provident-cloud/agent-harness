@@ -643,6 +643,13 @@ The worker finds the gate among the agent's processes and stops its whole proces
 group, so no build or test process stays. The agent then continues and sees that
 the gate was stopped.
 
+When a full gate is not green (red, timed out or stopped), the worker keeps its logs in
+`var/gate-logs/<time>-<job>-<pid>-<n>/` under the harness root: `output.log`, and the end
+of the newest `*.log` files that the gate wrote in the worktree. The `ran` row in
+`var/org-watch/runs.jsonl` names the folder in `work.gate_logs`, and so does the report
+on GitHub. It keeps the last 30 folders, with at most 8 files of 1 MB in each. A
+`check` has no such folder: its report shows the end of its output.
+
 The worker resets the worktree to HEAD and removes all uncommitted files before
 the gate runs. The gate runs PR code, like CI. Its environment has no App token
 or token file path, and git has no credential helper. It still runs as the same macOS

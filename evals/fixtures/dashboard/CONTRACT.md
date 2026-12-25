@@ -16,7 +16,7 @@ the code. All names in the fixtures are fictional.
 
 `bin/agent-worker` writes it, `bin/watch-tick` validates it and stores it in
 `var/org-watch/runs.jsonl`. It is absent on old rows and for a repo's own poll script.
-The budget never reads it. It holds numbers and fixed words only.
+The budget never reads it. It holds numbers, fixed words and the names of log folders only.
 
 ```json
 {"v": 1, "job": "issue", "result": "pr_open", "reason": "opened", "issue": 21, "pr": 32,
@@ -33,6 +33,8 @@ The budget never reads it. It holds numbers and fixed words only.
 - `phases`: seconds in each phase of `agent_sessions.PHASES`. A phase that did not run is absent.
 - `first_gate`: `pass`, `fail` or null (no gate gave a result). Only the first gate or check of the run.
 - `gate_kind`: `gate`, `check` or null.
+- `gate_logs`: the folders under the harness root with the logs of full gates that were not green
+  (`var/gate-logs/<time>-<job>-<pid>-<n>`). Absent when there is none.
 - `asked`: true when this run put the needs-human label on its issue or PR. A run that was
   KILLed cannot do it; a later tick adds that label, and no row says so.
 - `no_gate_time`: no time was left to run the gate, so it did not run.

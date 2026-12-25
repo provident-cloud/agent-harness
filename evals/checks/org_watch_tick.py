@@ -239,7 +239,8 @@ try:
     deadline = dict(line.split("=", 1) for line in env.splitlines() if "=" in line).get(
         "HARNESS_WORKER_DEADLINE", "0")
     check("env-has-gate-slots", "HARNESS_GATE_SLOTS=2" in env.splitlines()
-          and f"HARNESS_GATE_SLOTS_DIR={ROOT}/var/gate-slots" in env.splitlines())
+          and f"HARNESS_GATE_SLOTS_DIR={ROOT}/var/gate-slots" in env.splitlines()
+          and f"HARNESS_GATE_LOGS_DIR={ROOT}/var/gate-logs" in env.splitlines())
     check("script-worker-low-priority", (OUT / "taskpolicy.txt").exists()
           and (OUT / "taskpolicy.txt").read_text().split() == [str(poll)])
     check("env-has-deadline", before + 90 <= float(deadline) <= after + 90, deadline)

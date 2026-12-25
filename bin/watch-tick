@@ -986,6 +986,7 @@ def main(argv: list[str]) -> int:
             env["HARNESS_WORKER_DEADLINE"] = str(time.time() + timeout)
             env["HARNESS_GATE_SLOTS"] = str(settings.limits.max_concurrent_gates)
             env["HARNESS_GATE_SLOTS_DIR"] = str(h.harness_root() / "var" / "gate-slots")
+            env["HARNESS_GATE_LOGS_DIR"] = str(h.harness_root() / "var" / "gate-logs")
             env["HARNESS_BASE_BRANCH"] = base
             env["HARNESS_WORKER_LANE"] = str(LANE)
             env.pop("HARNESS_RUN_STATUS_FILE", None)

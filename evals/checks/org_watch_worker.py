@@ -455,6 +455,11 @@ elif person == "land":  # another change lands in the base
 elif person == "close":
     fixture = Path(os.environ["OUT"]) / "fixture.json"
     fixture.write_text(json.dumps({**json.loads(fixture.read_text()), "view": {"state": "CLOSED"}}))
+if os.environ.get("TEST_GATE_LOG"):  # as a real gate: its tests' output, and what a bad PR could add
+    Path("out").mkdir(exist_ok=True)
+    Path("out/gate-test.log").write_text("x" * 1_100_000 + "\nacme test 7 failed ghp_" + "A" * 36 + "\n")
+    Path("out/evil.log").symlink_to(Path(os.environ["OUT"]) / "token")
+    print("gate starts", flush=True)
 if os.environ.get("TEST_GATE_HANG"):
     import time
     child = subprocess.Popen(["sleep", "300"])
@@ -3093,6 +3098,29 @@ try:
         check("round-timeout-comment", "do not merge it by hand" in posts()[0]
               and "merge this PR yourself" not in posts()[0] and "remove `agent:needs-human`" in posts()[0]
               and "do not merge it by hand" in option(calls("pr", "create")[0], "--body"), str(posts()))
+
+    for name, env, count in (("red", {"TEST_GATE_FAIL": "1"}, 3),
+                             ("timeout", {"TEST_GATE_HANG": "1", "AGENT_WORKER_GATE_TIMEOUT": "8"}, 1),
+                             ("green", {}, 0)):
+        with case(f"round-logs-{name}"):
+            filled(f"round-logs-{name}")
+            logs = OUT / "var/gate-logs"
+            old = [logs / f"20200101T0000{k:02d}Z-round-1-1" for k in range(30)] + [logs / "acme"]
+            for folder in old:
+                folder.mkdir(parents=True)
+            p = rounds(HARNESS_GATE_LOGS_DIR=str(logs), **({"TEST_GATE_LOG": "1"} if count else {}), **env)
+            new = sorted(set(logs.iterdir()) - set(old))
+            said = [f"var/gate-logs/{folder.name}" for folder in new]
+            check(f"round-logs-{name}", p.returncode == 0 and len(new) == count
+                  and WORKS[-1].get("gate_logs", []) == said and len(list(logs.iterdir())) == 31
+                  and (logs / "acme").exists(), f"{WORKS} {new} {p.stdout + p.stderr}")
+            for folder in new:
+                text = (folder / "out__gate-test.log").read_text()
+                check(f"round-logs-{name}-files", sorted(f.name for f in folder.iterdir())
+                      == ["out__gate-test.log", "output.log"] and "gate starts" in (folder / "output.log").read_text()
+                      and len(text) <= 1_000_000 and "acme test 7 failed [redacted]" in text, text[-200:])
+            if name == "red":
+                check("round-logs-comment", said and said[-1] in posts()[-1], str(posts()))
 
     with case("round-red-on-old-base"):  # the base moved: no fix agent and no try, then a new gate
         filled("round-red-on-old-base")
