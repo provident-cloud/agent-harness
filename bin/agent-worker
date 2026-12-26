@@ -1951,21 +1951,29 @@ def resolve_conflict(job: Job, issue: dict, pr: dict, target: str, base: str, ga
         return 0
     job.outcome = "push failed"
     status.local("push")
-    now = view_pr(number)
-    if now["state"] != "OPEN":  # A push would create the branch again after a merge.
-        status.give_back()
-        job.outcome = f"PR #{number} is not open now; nothing pushed"
-        did.end("deferred", "pr_changed")
-        return 0
     try:
-        if now["headRefOid"] == old:
-            # Never force: git refuses this push if someone else pushed first.
-            run("git", "push", "origin", f"{head}:refs/heads/{branch}", cwd=wt, timeout=300)
-    except subprocess.CalledProcessError:
+        opening = change_prs(common, base)
+    except RoundsLand as exc:
+        status.give_back()
+        job.outcome = f"nothing pushed: {exc}"
+        did.end("deferred", "merge_busy")
+        return 0
+    with opening:  # Only for the push: merge_after_push takes a merge lock.
         now = view_pr(number)
-        if now["headRefOid"] == old:
-            did.on_error = ("infra_error", "push_failed")
-            raise
+        if now["state"] != "OPEN":  # A push would create the branch again after a merge.
+            status.give_back()
+            job.outcome = f"PR #{number} is not open now; nothing pushed"
+            did.end("deferred", "pr_changed")
+            return 0
+        try:
+            if now["headRefOid"] == old:
+                # Never force: git refuses this push if someone else pushed first.
+                run("git", "push", "origin", f"{head}:refs/heads/{branch}", cwd=wt, timeout=300)
+        except subprocess.CalledProcessError:
+            now = view_pr(number)
+            if now["headRefOid"] == old:
+                did.on_error = ("infra_error", "push_failed")
+                raise
     if now["headRefOid"] != old:
         status.give_back()
         job.outcome = f"PR #{number} got a new commit during the run; nothing pushed"
@@ -2252,17 +2260,28 @@ def wait_lock(take: Callable):
 
 
 def open_lock(common: Path):
-    """Held while a worker PR into a round opens, and from the last look at those PRs until the
+    """Held while a worker PR into a round opens or gets a push, and from the last look at those PRs until the
     round is merged. Not the round's merge_lock: a run holds that one for a whole gate. Take it
     after a merge lock, never before."""
     return try_lock(common / "agent-open-pr.lock")
 
 
+class RoundsLand(OSError):
+    pass
+
+
+def change_prs(common: Path, base: str):
+    """Use `with` it to open a PR into base, or to push to one: open_lock when base is a round."""
+    if not base.startswith(ROUND):
+        return nullcontext()
+    lock = wait_lock(lambda: open_lock(common))
+    if lock is None:
+        raise RoundsLand("another run merges rounds")
+    return lock
+
+
 def create_pr(common: Path, base: str, *args: str) -> str:
-    lock = wait_lock(lambda: open_lock(common)) if base.startswith(ROUND) else None
-    if lock is None and base.startswith(ROUND):
-        raise OSError("another run merges rounds")  # The branch is pushed: a later tick opens the PR.
-    with lock or nullcontext():
+    with change_prs(common, base):  # If it raises, a later tick opens the PR: the branch is pushed.
         return run("gh", "pr", "create", "--base", base, *args).stdout
 
 
@@ -2399,8 +2418,9 @@ def merge_pr(job: Job, n: str, pr: dict, target: str, base: str, gate: str,
         job.outcome = "push failed"
         status.local("push")
         did.on_error = ("infra_error", "push_failed")
-        # Never force: git refuses this push if someone else pushed first.
-        run("git", "push", "origin", f"{head}:refs/heads/{branch}", cwd=wt, timeout=300)
+        with change_prs(common, base):
+            # Never force: git refuses this push if someone else pushed first.
+            run("git", "push", "origin", f"{head}:refs/heads/{branch}", cwd=wt, timeout=300)
         did.on_error = None
         remember_merge(n, head, target, tries, job.kind)
         report_gate_status(job, head, gate, wt)

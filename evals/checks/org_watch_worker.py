@@ -3624,6 +3624,19 @@ try:
         p = rounds(limits={"active": 1})
         check("blocked-conflict-off", agent_branches() == ["agent/issue-4"] and not rows("gate"), p.stdout + p.stderr)
 
+    with case("blocked-push-lock"):  # a run merges a round now: no push to a PR into a round
+        head = conflict_into_round("blocked-push-lock")
+        (OUT / "token").write_text("acme-app-token")
+        env = tick_env("resolve", **{"HARNESS_POLICY": json.dumps({**POLICY, "worker": {
+            "kind": "standard", "gate": "scripts/gate.sh", "check": "scripts/check.sh",
+            "rounds": "required"}}), "HARNESS_AUTO_MERGE": AUTO, "HARNESS_WORKER_RESOLVE_CONFLICTS": "1"})
+        with (TRIES.parent / "agent-open-pr.lock").open("a") as held_lock:
+            fcntl.flock(held_lock, fcntl.LOCK_EX)
+            p = run_patched("w.LAND_WAIT = 1", env)
+        take_works()
+        check("blocked-push-lock", len(rows("claude")) == 1 and git(BARE, "rev-parse", "agent/issue-2") == head
+              and ends() == ["conflict: deferred/merge_busy"] and tries()["_conflicts"].get("2", 0) == 0, p.stdout + p.stderr)
+
     with case("blocked-opens-late"):  # after the tick's list of PRs, before the gate
         filled("blocked-opens-late")
         fixture(late_prs=[pr_into("one")])

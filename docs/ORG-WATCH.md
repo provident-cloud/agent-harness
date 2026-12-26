@@ -527,7 +527,8 @@ its gate and does not land, also when the round is due or old. So the work does 
   answer, or the list is not complete (5000 open PRs or more), nothing lands and a later tick looks again.
   If the files of one PR cannot be read for an hour, the worker asks a person on that PR.
 - Limit: if a person opens or reopens such a PR in the seconds between the last look and the merge, the
-  round can land without it. PRs that the worker opens wait for that merge.
+  round can land without it. The worker opens no PR into a round and pushes to none in that time. GitHub
+  can also show a new PR or a push some seconds late in its list.
 
 **Red round.** If the gate fails, one fix agent gets the log and the history of
 the round. Then the gate runs again. If the agent changes nothing (it found a flaky
