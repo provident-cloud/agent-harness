@@ -19,18 +19,20 @@ from typing import Callable
 KEEP = 30  # folders; the oldest go first
 MAX_FILES = 8  # with output.log
 MAX_BYTES = 1_000_000  # the end of each file: so at most 8 MB a gate, 240 MB in all
+NO_LINE = b"(Too long, and no line break near the end: not kept, because it can have a part of a secret.)\n"
 FOLDER = "var/gate-logs"
 NAME = re.compile(r"\d{8}T\d{6}Z-[a-z]{1,10}-\d{1,10}-\d{1,3}", re.ASCII)
 
 
 def _end(raw: bytes, cut: bool = False) -> bytes:
     """The end of raw. cut: its start is already gone. Without its first part a secret is not
-    known as one, so a cut also drops the rest of that line, and of a private key."""
+    known as one, so a cut also drops the rest of that line, and of a private key. When nothing
+    is left, a note says so."""
     if not cut and len(raw) <= MAX_BYTES:
         return raw
     raw = raw[-MAX_BYTES:].partition(b"\n")[2]
     key = re.match(rb"(?:(?!-----BEGIN )[\s\S])*?-----END [A-Z ]*-----", raw)
-    return raw[key.end():] if key else raw
+    return (raw[key.end():] if key else raw) or NO_LINE
 
 
 def _tail(path: Path) -> bytes:

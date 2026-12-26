@@ -1025,6 +1025,9 @@ try:
               logs["cut.log"][:60])
         check("gate-logs-cut-key", "SSSS" not in logs["key.log"] and logs["key.log"].endswith("\nend\n"),
               logs["key.log"][:90])
+        (wt / "line.log").write_text("d" * (limit + 9) + "\n")
+        check("gate-logs-no-line", all("no line break" in text for text in (
+            saved("e" * (limit + 9))["output.log"], saved("")["line.log"])))
         check("gate-logs-cut-output", "AAAA" not in saved((wt / "cut.log").read_text())["output.log"])
 
     with case("priority-no-taskpolicy"):  # as on Linux: no wrapper, and nothing else changes
