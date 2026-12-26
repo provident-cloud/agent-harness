@@ -3637,6 +3637,30 @@ try:
         check("blocked-push-lock", len(rows("claude")) == 1 and git(BARE, "rev-parse", "agent/issue-2") == head
               and ends() == ["conflict: deferred/merge_busy"] and tries()["_conflicts"].get("2", 0) == 0, p.stdout + p.stderr)
 
+    with case("blocked-file-name"):  # a name that is not UTF-8: only its round waits
+        filled("blocked-file-name", when="2026-01-01T00:00:00Z")
+        change("round/two", "origin/next", "two.txt")
+        blob = git(BARE, "rev-parse", "next:work.txt")
+        tree = subprocess.run([REAL_GIT, "mktree", "-z"], cwd=BARE, env=GENV, check=True, capture_output=True,
+                              input=f"100644 blob {blob}\t".encode() + b"bad\xff.txt\0").stdout.decode().strip()
+        head = git(BARE, "commit-tree", tree, "-p", "round/one", "-m", "Acme name")
+        git(BARE, "update-ref", "refs/heads/agent/issue-2", head)
+        fixture(prs=[pr_into("one", 3, 21, "plain.txt"),
+                     {"number": 20, "state": "OPEN", "headRefName": "agent/issue-2", "baseRefName": "round/one",
+                      "headRefOid": head, "mergeable": "MERGEABLE", "isDraft": False, "isCrossRepository": False}])
+        p = rounds(limits={"active": 2})
+        check("blocked-file-name", p.returncode == 0 and tries()["_blocked"] == {"one": [20]} and has_round()
+              and not has_round("two") and list(tries()["_unread"]) == ["20"], p.stdout + p.stderr)
+
+    with case("blocked-long-list"):  # the PR is not in the first 1000: its round takes no other round's place
+        filled("blocked-long-list", when="2026-01-01T00:00:00Z")
+        change("round/two", "origin/next", "two.txt")
+        other = {"state": "OPEN", "headRefName": "acme", "baseRefName": "main", "headRefOid": "", "mergeable": "UNKNOWN",
+                 "isDraft": False, "isCrossRepository": False}
+        fixture(prs=[*({**other, "number": 100 + k} for k in range(1000)), pr_into("one")])
+        p = rounds(limits={"active": 1})
+        check("blocked-long-list", has_round() and not has_round("two") and len(merges()) == 1, p.stdout + p.stderr)
+
     with case("blocked-opens-late"):  # after the tick's list of PRs, before the gate
         filled("blocked-opens-late")
         fixture(late_prs=[pr_into("one")])

@@ -2525,7 +2525,8 @@ class Rounds:
                 if not files:
                     continue
                 ask_person(number, person_must_merge(files, base), view)
-            except (OSError, subprocess.SubprocessError) as exc:  # It can be such a PR: hold the round.
+            # ValueError: a file name that is not UTF-8. It can be such a PR: hold the round.
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 print(f"agent-worker: could not read the files of PR #{number} ({type(exc).__name__})",
                       file=sys.stderr)
                 unread.append(str(number))
@@ -3892,7 +3893,8 @@ def main() -> int:
                     record, {n: v for n, v in t.get(record, {}).items() if n in listed}))
         dep_states: dict[int, str] = {}
         resolve = os.environ.get("HARNESS_WORKER_RESOLVE_CONFLICTS") == "1"
-        prs = gh("pr", "list", "--state", "open", "--limit", "1000",
+        # A round whose PR is missing here takes the place of the others: see Rounds.look.
+        prs = gh("pr", "list", "--state", "open", "--limit", str(PR_LIMIT) if rounds_on else "1000",
                  "--json", (PR_FIELDS + ",labels" if rounds_on else PR_FIELDS)
                  if resolve or auto else "headRefName")
         if auto:
