@@ -2130,7 +2130,10 @@ def deliver_asks(common: Path, tries: Tries) -> None:
                 tries.update(lambda t: t["_asks"][number].update(fields))
                 rec.update(fields)
             try:
-                if view_pr(int(number))["state"] == "OPEN":
+                state = view_pr(int(number))["state"]
+                if state == "CLOSED":
+                    continue  # A person can open it again.
+                if state == "OPEN":
                     ensure_labels()
                     if not rec.get("label") and label_pr(number, NEEDS_HUMAN):
                         save(label=True)

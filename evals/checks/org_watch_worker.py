@@ -2825,6 +2825,18 @@ try:
             check(f"ask-{name}", first == 1 and len(asks()[0]) == sends and asks()[1] == 1
                   and "done" in tries()["_asks"]["1"], p.stdout + p.stderr)
 
+    with case("ask-reopened"):  # not told before a person closed it: told when it opens again
+        setup("ask-reopened")
+        merging(HARNESS_AUTO_MERGE=TRUSTED, TEST_COMMENT_FAIL="1")
+        path = OUT / "fixture.json"
+        data = json.loads(path.read_text())
+        early = []
+        for view in ({"state": "CLOSED"}, {}):
+            path.write_text(json.dumps({**data, "issues": [], "view": view}))
+            p = merging(HARNESS_AUTO_MERGE=TRUSTED)
+            early.append(len(asks()[0]))
+        check("ask-reopened", early == [1, 2] and "done" in tries()["_asks"]["1"], f"{early} {p.stdout + p.stderr}")
+
     with case("ask-quoted"):  # the first try failed, and a person's comment has the same text
         setup("ask-quoted")
         merging(HARNESS_AUTO_MERGE=TRUSTED, TEST_COMMENT_FAIL="1")
