@@ -16,7 +16,7 @@ the code. All names in the fixtures are fictional.
 
 `bin/agent-worker` writes it, `bin/watch-tick` validates it and stores it in
 `var/org-watch/runs.jsonl`. It is absent on old rows and for a repo's own poll script.
-The budget never reads it. It holds numbers and fixed words only.
+The budget never reads it. It holds numbers, fixed words and the names of log folders only.
 
 ```json
 {"v": 1, "job": "issue", "result": "pr_open", "reason": "opened", "issue": 21, "pr": 32,
@@ -31,11 +31,15 @@ The budget never reads it. It holds numbers and fixed words only.
 - `agents`: how many agents the run launched.
 - `tokens`: the sum over those agents. Null when one of them gave no token data. All 0 with no agent.
 - `phases`: seconds in each phase of `agent_sessions.PHASES`. A phase that did not run is absent.
-- `first_gate`: `pass`, `fail` or null (no gate ran). Only the first gate or check of the run.
+- `first_gate`: `pass`, `fail` or null (no gate gave a result). Only the first gate or check of the run.
 - `gate_kind`: `gate`, `check` or null.
+- `gate_logs`: the folders under the harness root with the logs of full gates that were not green
+  (`var/gate-logs/<time>-<job>-<pid>-<n>`). Absent when there is none.
 - `asked`: true when this run put the needs-human label on its issue or PR. A run that was
   KILLed cannot do it; a later tick adds that label, and no row says so.
 - `no_gate_time`: no time was left to run the gate, so it did not run.
+- `gate_timeout`: the gate was stopped with no result. Older rows have it under
+  `gate_red`.
 - `unknown_exit`: the worker gave no result. It died, or its code has a way out that sets none.
 - `killed`: watch-tick ended the run. It wins over the worker's own result, also when the PR was
   already merged: `merged` on the row says so.
@@ -46,11 +50,11 @@ The budget never reads it. It holds numbers and fixed words only.
 |---|---|---|
 | `merged` | yes | `merged` |
 | `pr_open` | yes | `opened`, `recovered`, `conflicts_resolved`, `merge_waits`, `person_must_merge` |
-| `gate_red` | yes | `gate_failed`, `gate_timeout` |
+| `gate_red` | yes | `gate_failed` |
 | `base_red` | yes | `base_failed` |
 | `needs_person` | yes | `no_change`, `gate_edited`, `gate_changed_tree`, `merge_unfinished`, `merge_rejected`, `round_conflict`, `history_changed`, `time_too_short` |
 | `agent_error` | yes | `agent_failed`, `agent_timeout`, `unreadable_result` |
-| `infra_error` | yes | `setup`, `push_failed`, `pr_failed`, `merge_call_failed`, `github_refused`, `no_gate_time`, `unknown_exit`, `error` |
+| `infra_error` | yes | `setup`, `push_failed`, `pr_failed`, `merge_call_failed`, `github_refused`, `no_gate_time`, `gate_timeout`, `unknown_exit`, `error` |
 | `killed` | yes | `timeout`, `stopped` |
 | `no_slot` | yes | `no_gate_slot` |
 | `deferred` | no | `usage_limit`, `base_moved`, `pr_changed`, `merge_busy`, `person_took_it` |

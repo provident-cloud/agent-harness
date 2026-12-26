@@ -47,6 +47,7 @@ GENV.pop("HARNESS_GATE_SLOTS_DIR", None)
 GENV.pop("HARNESS_WORKER_DEADLINE", None)
 GENV.pop("AGENT_WORKER_CLAUDE_TIMEOUT", None)
 GENV.pop("AGENT_WORKER_GATE_TIMEOUT", None)
+GENV.pop("AGENT_WORKER_ROUND_CHECK", None)
 GENV.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
             UV_CACHE_DIR=str(TMP / "uv-cache"),
             GIT_AUTHOR_NAME="acme", GIT_AUTHOR_EMAIL="acme@example.com",
@@ -296,6 +297,14 @@ if a[:2] == ["worktree", "remove"]:
 os.execv(os.environ["TEST_REAL_GIT"], [os.environ["TEST_REAL_GIT"], *a])
 '''
 
+# macOS's taskpolicy, also on Linux: writes down what it starts, then becomes that program.
+FAKE_TASKPOLICY = r'''#!/bin/sh
+[ "$1 $2" = "-c utility" ] || exit 64
+shift 2
+echo "$$ ${1##*/}" >> "$OUT/taskpolicy.txt"
+exec "$@"
+'''
+
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, subprocess, sys, time
 from pathlib import Path
@@ -339,7 +348,8 @@ if mode in ("badjson", "crash"):
     print("not JSON")
     print("acme claude failed", file=sys.stderr)
     sys.exit(3 if mode == "crash" else 0)
-second = len((Path(os.environ["OUT"]) / "claude.jsonl").read_text().splitlines()) > 1
+count = len((Path(os.environ["OUT"]) / "claude.jsonl").read_text().splitlines())
+second = count > 1
 if mode in ("edit-gate", "edit-gate-dirty"):
     g = Path("scripts/gate.sh")
     g.write_text(g.read_text() + "# loosened\n")
@@ -351,8 +361,12 @@ if mode in ("commit", "commit-dirty", "edit-gate-dirty", "leak-commit", "slow-co
     Path("work.txt").write_text("acme red work\n" if mode == "red-fix" else "fixed the acme issue\n")
     if mode == "red-fix" and second:
         Path("work.txt").write_text("acme work, fixed\n")
+    elif mode == "commit" and second:  # each fix is a real change
+        Path("work.txt").write_text(f"fixed the acme issue\nagent {count}\n")
     git("add", "work.txt")
     git("commit", "-qm", "Fix the acme issue", "--allow-empty")
+if mode == "empty-fix":
+    git("commit", "-qm", "Acme says it is fixed", "--allow-empty")
 if mode == "amend":
     git("commit", "--amend", "-qm", "Acme history, changed")
 if mode == "own-gate-hang":  # as Claude Code: a shell in its own process group
@@ -441,6 +455,11 @@ elif person == "land":  # another change lands in the base
 elif person == "close":
     fixture = Path(os.environ["OUT"]) / "fixture.json"
     fixture.write_text(json.dumps({**json.loads(fixture.read_text()), "view": {"state": "CLOSED"}}))
+if os.environ.get("TEST_GATE_LOG"):  # as a real gate: its tests' output, and what a bad PR could add
+    Path("out").mkdir(exist_ok=True)
+    Path("out/gate-test.log").write_text("x" * 1_100_000 + "\nacme test 7 failed ghp_" + "A" * 36 + "\n")
+    Path("out/evil.log").symlink_to(Path(os.environ["OUT"]) / "token")
+    print("gate starts", flush=True)
 if os.environ.get("TEST_GATE_HANG"):
     import time
     child = subprocess.Popen(["sleep", "300"])
@@ -494,7 +513,7 @@ ENDS = {name: [end] for end, names in {
     "conflict: pr_open/conflicts_resolved": "conflict-resolved conflict-check merge-resolved-person",
     "conflict: merged/merged": "merge-resolved-recorded",
     "conflict: gate_red/gate_failed": "conflict-gate-fails conflict-red-short-time",
-    "conflict: gate_red/gate_timeout": "conflict-gate-hangs",
+    "conflict: infra_error/gate_timeout": "conflict-gate-hangs",
     "conflict: needs_person/merge_unfinished": "conflict-no-commit",
     "conflict: needs_person/merge_rejected": "conflict-markers conflict-drop",
     "conflict: deferred/pr_changed": "conflict-merged-during conflict-race-agent conflict-race-push",
@@ -509,10 +528,12 @@ ENDS = {name: [end] for end, names in {
     "merge: deferred/person_took_it": "merge-in-gate-label merge-in-gate-review",
     "round: merged/merged": "round-fixed round-base-moved round-due-size",
     "round: pr_open/person_must_merge": "round-trusted-path",
-    "round: gate_red/gate_failed": "round-pr-after-red-gates",
+    "round: gate_red/gate_failed": "round-pr-after-red-gates round-fix-nothing round-fix-empty-commit",
     "round: needs_person/round_conflict": "round-base-conflict",
     "round: needs_person/history_changed": "round-history-changed",
-    "round: deferred/person_took_it": "round-person-merge-green round-person-squash-red round-person-close-red",
+    "round: deferred/person_took_it": "round-person-merge-green round-person-squash-red round-person-close-red "
+                                      "round-person-merge-stops-gate round-person-squash-stops-gate "
+                                      "round-person-close-stops-gate",
     "round: deferred/merge_busy": "round-land-busy",
     "round: killed/stopped": "round-testing-label-term",
 }.items() for name in names.split()}
@@ -523,6 +544,7 @@ MORE_ENDS = {
     "round-merge-refused": ["round: infra_error/github_refused"] * 3,
     "round-push-refused": ["round: infra_error/push_failed"] * 3,
     "round-red": ["round: gate_red/gate_failed", "None: no_work/held", "round: merged/merged"],
+    "round-gate-timeouts": ["round: infra_error/gate_timeout"] * 3,
     "round-red-on-old-base": ["round: deferred/base_moved", "round: merged/merged"],
     "rounds-base-moves-in-gate": ["round: deferred/base_moved", "round: merged/merged"],
 }
@@ -546,7 +568,7 @@ BAD_WORKS: list[str] = []
 
 # How many runs of a case put the needs-human label on their issue or PR.
 ASKED = {"needs-human-gate-last-try": 1, "needs-human-no-change": 1, "no-needs-human-first-try": 0,
-         "merge-tries-used": 1, "round-red": 1, "round-trusted-path": 1, "round-fixed": 0}
+         "merge-tries-used": 1, "round-red": 1, "round-gate-timeouts": 1, "round-trusted-path": 1, "round-fixed": 0}
 
 
 def take_works() -> None:
@@ -832,7 +854,8 @@ def wait_for(predicate, timeout: float = 10) -> None:
 
 try:
     FAKEBIN.mkdir()
-    for name, body in (("gh", FAKE_GH), ("claude", FAKE_CLAUDE), ("git", FAKE_GIT)):
+    for name, body in (("gh", FAKE_GH), ("claude", FAKE_CLAUDE), ("git", FAKE_GIT),
+                       ("taskpolicy", FAKE_TASKPOLICY)):
         path = FAKEBIN / name
         path.write_text(body)
         path.chmod(0o755)
@@ -908,6 +931,20 @@ try:
             built = {"older-build"} | ({"claude-built", "gate-built"} if used == "link" else set())
             if enabled:
                 check(f"{name}-kept", {f.name for f in cache.iterdir()} == built)
+
+    with case("priority"):  # agents and checks step down; the full gate does not
+        setup("priority")
+        p = tick("red-fix", gate="scripts/gate.sh", quick="scripts/check.sh", TEST_GATE_FAIL_FILE="work.txt=red")
+        slow = (OUT / "taskpolicy.txt").read_text().split()
+        check("priority", p.returncode == 0 and pushed() and slow[1::2] == ["claude", "claude"]
+              and len(rows("gate")) == 2, f"{slow} {p.stderr}")
+
+    with case("priority-no-taskpolicy"):  # as on Linux: no wrapper, and nothing else changes
+        setup("priority-no-taskpolicy")
+        probe = ("import sys, unittest.mock as m\nsys.path.insert(0, sys.argv[1])\nimport low_priority as l\n"
+                 "with m.patch.object(l.shutil, 'which', return_value=None): print(l.low_priority())\n")
+        p = subprocess.run([WORKER_PYTHON, "-c", probe, str(TARGET / "lib")], capture_output=True, text=True)
+        check("priority-no-taskpolicy", p.stdout.strip() == "[]", p.stderr)
 
     with case("build-cache-link-states"):
         setup("build-cache-link-states")
@@ -1381,6 +1418,22 @@ try:
               and "stopped a check run of the agent" in p.stderr and cost() == 0.25 and clean(),
               p.stderr)
 
+    with case("stop-child-dead-group"):  # macOS: EPERM for a group of dead, unreaped processes
+        setup("stop-child-dead-group")
+        probe = (
+            "import importlib.machinery, pathlib, subprocess, sys\n"
+            "w = importlib.machinery.SourceFileLoader('w', sys.argv[1]).load_module()\n"
+            "real = w.os.killpg\n"
+            "def killpg(group, sig):\n"
+            "    if sig == w.signal.SIGKILL: raise PermissionError(1, 'Operation not permitted')\n"
+            "    real(group, sig)\n"
+            "w.os.killpg = killpg\n"
+            "try: w.run_child('sleep', '60', cwd=pathlib.Path.cwd(), timeout=0.2)\n"
+            "except subprocess.TimeoutExpired: print('timeout')\n")
+        p = subprocess.run([WORKER_PYTHON, "-c", probe, str(TARGET / "bin/agent-worker")], cwd=REPO,
+                           env=GENV, capture_output=True, text=True, timeout=60)
+        check("stop-child-dead-group", p.stdout.strip() == "timeout", p.stdout + p.stderr)
+
     with case("check-red-then-fixed"):
         setup("check-red-then-fixed")
         p = tick("red-fix", **QUICK, TEST_GATE_FAIL_FILE="work.txt=red",
@@ -1456,7 +1509,7 @@ try:
                     cwd=REPO, env=tick_env(HARNESS_GATE_SLOTS_DIR=str(OUT), HARNESS_GATE_SLOTS="1", **env),
                     capture_output=True, text=True, timeout=90)
             head, ended, log, person, starts = json.loads(p.stdout.splitlines()[-1])
-            phase = {"passes": "passed", "red": "failed", "hangs": "failed", "dirty": "passed"}.get(name)
+            phase = {"passes": "passed", "red": "failed", "hangs": "timed out", "dirty": "passed"}.get(name)
             check(f"run-check-{name}", (head == git(BARE, "rev-parse", "next") if outcome is None
                                         else head is None and ended == outcome)
                   and person == stops and bool(log) == (name == "red")
@@ -2399,7 +2452,7 @@ try:
             ("drop", "resolve-drop", {}, "does not contain the base branch", False, 1),
             ("no-commit", "nothing", {}, "agent did not finish the merge", True, 1),
             ("edit-gate", "resolve-edit-gate", {}, "gate edited", True, 1),
-            ("gate-fails", "resolve", {"TEST_GATE_FAIL": "1"}, "gate failed", False, 1),
+            ("gate-fails", "resolve", {"TEST_GATE_FAIL": "1"}, "the fix agent changed nothing", True, 1),
             ("gate-hangs", "resolve", {"TEST_GATE_HANG": "1", "AGENT_WORKER_GATE_TIMEOUT": "3"},
              "gate timed out", False, 1),
             ("agent-error", "is_error", {}, "agent failed", False, 1),
@@ -2415,7 +2468,7 @@ try:
                                  remove=("agent:running",)) and clean()
                   and cost() == (0.5 if name == "gate-fails" else 0.25)
                   and len(rows("claude")) == len(rows("gate")) + (name not in (
-                      "gate-fails", "gate-hangs", "merged-during"))
+                      "gate-hangs", "merged-during"))
                   and (name != "gate-hangs" or grandchild_dead()),
                   f"{p.stderr} {patches()[-1:]} {tries()}")
 
@@ -2798,6 +2851,7 @@ try:
               and option(calls("pr", "create")[0], "--base") == "round/one" and merges() == [head]
               and git(BARE, "log", "-1", "--format=%P", "round/one").split() == [base, head]
               and git(BARE, "rev-parse", "next") == base and not has_round("two"), p.stdout + p.stderr)
+        check("round-check-priority", (OUT / "taskpolicy.txt").read_text().split()[1::2] == ["claude", "check.sh"])
         check("round-no-gate", not rows("gate") and len(rows("check")) == 1 and not commit_statuses()
               and agent_tools() == [(False, True)], str(agent_tools()))
         check("round-prompt", "Do not run the gate" not in option(rows("claude")[0]["argv"], "-p"))
@@ -2960,6 +3014,15 @@ try:
         check("round-released", len(rows("gate")) == 4 and len(merges()) == 1
               and len(calls("pr", "create")) == 1, p.stdout + p.stderr)
 
+    for name, mode in (("nothing", "nothing"), ("empty-commit", "empty-fix")):
+        with case(f"round-fix-{name}"):  # the same tree: no second gate, and a person at once
+            head = filled(f"round-fix-{name}")
+            p = rounds(mode, TEST_GATE_FAIL="1")
+            check(f"round-fix-{name}", p.returncode == 0 and len(rows("gate")) == len(rows("claude")) == 1
+                  and human_label() and not merges() and git(BARE, "rev-parse", "round/one") == head
+                  and "the fix agent changed nothing" in posts()[-1] and "gate line 49" in posts()[-1]
+                  and "Cannot fix the acme issue." in posts()[-1] and len(posts()) == 1, p.stdout + p.stderr)
+
     def held(name: str, issues: list, **kw: object) -> str:
         """round/one is red and its PR waits for a person. Returns its head."""
         head = filled(name, issues=issues, prs=[{
@@ -3021,6 +3084,44 @@ try:
         check("round-testing-label-term", testing_label() == ["+9", "-9"] and not merges()
               and not human_label(), said)
 
+    with case("round-gate-timeouts"):  # no result: no red try, no fix agent, and not for ever
+        filled("round-gate-timeouts")
+        TRIES.write_text(json.dumps({"_rounds": {"one": {"tries": 1}}}))
+        seen = []
+        for _ in range(3):
+            p = rounds(TEST_GATE_HANG="1", AGENT_WORKER_GATE_TIMEOUT="6")
+            seen.append((tries()["_rounds"]["one"], human_label(), len(posts())))
+        check("round-gate-timeouts", p.returncode == 0 and len(rows("gate")) == 3 and not rows("claude")
+              and seen == [({"tries": 1, "timeouts": 1}, False, 0), ({"tries": 1, "timeouts": 2}, False, 0),
+                           ({"tries": 0}, True, 1)] and grandchild_dead() and not merges(),
+              f"{seen} {p.stdout + p.stderr}")
+        check("round-timeout-comment", "do not merge it by hand" in posts()[0]
+              and "merge this PR yourself" not in posts()[0] and "remove `agent:needs-human`" in posts()[0]
+              and "do not merge it by hand" in option(calls("pr", "create")[0], "--body"), str(posts()))
+
+    for name, env, count in (("red", {"TEST_GATE_FAIL": "1"}, 3),
+                             ("timeout", {"TEST_GATE_HANG": "1", "AGENT_WORKER_GATE_TIMEOUT": "8"}, 1),
+                             ("green", {}, 0)):
+        with case(f"round-logs-{name}"):
+            filled(f"round-logs-{name}")
+            logs = OUT / "var/gate-logs"
+            old = [logs / f"20200101T0000{k:02d}Z-round-1-1" for k in range(30)] + [logs / "acme"]
+            for folder in old:
+                folder.mkdir(parents=True)
+            p = rounds(HARNESS_GATE_LOGS_DIR=str(logs), **({"TEST_GATE_LOG": "1"} if count else {}), **env)
+            new = sorted(set(logs.iterdir()) - set(old))
+            said = [f"var/gate-logs/{folder.name}" for folder in new]
+            check(f"round-logs-{name}", p.returncode == 0 and len(new) == count
+                  and WORKS[-1].get("gate_logs", []) == said and len(list(logs.iterdir())) == 31
+                  and (logs / "acme").exists(), f"{WORKS} {new} {p.stdout + p.stderr}")
+            for folder in new:
+                text = (folder / "out__gate-test.log").read_text()
+                check(f"round-logs-{name}-files", sorted(f.name for f in folder.iterdir())
+                      == ["out__gate-test.log", "output.log"] and "gate starts" in (folder / "output.log").read_text()
+                      and len(text) <= 1_000_000 and "acme test 7 failed [redacted]" in text, text[-200:])
+            if name == "red":
+                check("round-logs-comment", said and said[-1] in posts()[-1], str(posts()))
+
     with case("round-red-on-old-base"):  # the base moved: no fix agent and no try, then a new gate
         filled("round-red-on-old-base")
         p = rounds(TEST_GATE_PERSON="land", TEST_GATE_FAIL="1")
@@ -3055,6 +3156,36 @@ try:
                       and not any("labels[]=agent:needs-human" in a for a in calls("api", "--method", "POST"))
                       and tries().get("_rounds", {}).get("one", {}).get("tries", 0) == 0,
                       p.stdout + p.stderr)
+
+    for person in ("merge", "squash", "close"):
+        with case(f"round-person-{person}-stops-gate"):  # the gate would hang: only the look ends it
+            (reopened if person == "close" else filled)(f"round-person-{person}-stops-gate")
+            p = rounds(TEST_GATE_PERSON=person, TEST_GATE_HANG="1", AGENT_WORKER_ROUND_CHECK="0.5",
+                       AGENT_WORKER_GATE_TIMEOUT="80", HARNESS_GATE_SLOTS_DIR=str(OUT), HARNESS_GATE_SLOTS="1")
+            with (OUT / "gate-0.lock").open("a") as slot:
+                fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)  # raises when it is not free
+            check(f"round-person-{person}-stops-gate", p.returncode == 0 and grandchild_dead()
+                  and "a person merged or closed it during the run (gate stopped)" in p.stdout
+                  and len(rows("gate")) == 1 and not rows("claude") and not merges() and not posts()
+                  and not human_label() and tries().get("_rounds", {}).get("one", {}) in ({}, {"tries": 0}), p.stdout + p.stderr)
+
+    with case("round-look-fails"):  # GitHub does not answer: the gate goes on, and says so
+        setup("round-look-fails")
+        probe = (
+            "import importlib.machinery, sys, threading\n"
+            "w = importlib.machinery.SourceFileLoader('w', sys.argv[1]).load_module()\n"
+            "w.ROUND_CHECK = 0.01\n"
+            "gone, done, looks = threading.Event(), threading.Event(), []\n"
+            "def over():\n"
+            "    looks.append(1)\n"
+            "    if len(looks) < 3: raise w.subprocess.CalledProcessError(1, 'gh')\n"
+            "    return len(looks) == 5\n"
+            "w.watch_round(over, gone, done, 0)\n"
+            "print(len(looks), gone.is_set())\n")
+        p = subprocess.run([WORKER_PYTHON, "-c", probe, str(TARGET / "bin/agent-worker")], cwd=REPO,
+                           env=GENV, capture_output=True, text=True, timeout=60)
+        check("round-look-fails", p.stdout.split() == ["5", "True"]
+              and p.stderr.count("could not look if the round is still open") == 2, p.stdout + p.stderr)
 
     with case("round-held-others-go-on"):
         head = held("round-held-others-go-on", [of(1), of(2, "two")])

@@ -224,7 +224,8 @@ try:
     f = AGENTS / "local.agent-harness.watch.plain.plist"
     args = program_args(f)
     check("plain-install-unchanged", p.returncode == 0
-          and args == [str(plain / ".claude/dev-loop/poll")], f"{args} {p.stderr[-300:]}")
+          and args == [str(plain / ".claude/dev-loop/poll")] and "ProcessType" not in plist(f),
+          f"{args} {p.stderr[-300:]}")
     p = run(str(ROOT / "bin" / "issue-watch"), "install", "--repo", str(plain),
             "--managed-by", "someone")
     check("managed-by-other-refused", p.returncode != 0 and "only: org-watch" in p.stderr)
@@ -232,7 +233,8 @@ try:
             "--managed-by", "org-watch")
     args = program_args(f)
     check("managed-install-runs-watch-tick", p.returncode == 0
-          and args == [str(ROOT / "bin" / "watch-tick"), str(plain), ".claude/dev-loop/poll"],
+          and args == [str(ROOT / "bin" / "watch-tick"), str(plain), ".claude/dev-loop/poll"]
+          and plist(f).get("ProcessType") == "Interactive",
           f"{args} {p.stderr[-300:]}")
     run(str(ROOT / "bin" / "issue-watch"), "uninstall", "--name", "plain")
 
@@ -255,6 +257,7 @@ try:
     check("lane-install", p.returncode == 0 and data.get("Label") == "local.agent-harness.watch.standard+lane2"
           and data.get("EnvironmentVariables", {}).get("HARNESS_WORKER_LANE") == "2"
           and data.get("StandardOutPath", "").endswith("/log/launchd.lane2.log")
+          and data.get("ProcessType") == "Interactive"
           and program_args(lane) == [str(ROOT / "bin/watch-tick"), str(standard_repo)]
           and "HARNESS_WORKER_LANE" not in plist(f).get("EnvironmentVariables", {}),
           f"{data} {p.stderr[-300:]}")

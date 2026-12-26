@@ -313,7 +313,8 @@ runs without these variables skip the semaphore.
 When all gate slots are busy, the status shows `waiting for a gate slot`.
 The worker tries once at once, then every five seconds while at least five
 minutes of gate time is left (after five minutes for final reporting). With a
-slot, the gate gets the time that is left. With no slot in time, it reports
+slot, the gate gets the time that is left. The gate of a build round waits only while a
+full gate run (30 minutes) still fits: a later tick can start it again at no cost. With no slot in time, it reports
 `no gate slot free in time`, does not push, and rolls back the try. The agent
 cost still counts.
 The cost file and the tick's `ran` row include `gate_wait_s`, the wait in
@@ -353,7 +354,8 @@ It gets the same tools as for an issue, plus `git rm`, but not the gate. Before
 the gate, the worker checks that the result contains both sides and has no
 conflict markers. Then the worker runs the gate. If the gate is red, a second
 agent gets the end of its output and one chance to fix the merge, and the worker
-runs the gate once more. No gate slot is held while an agent works. The cost of
+runs the gate once more. If that agent changes nothing, the gate does not run again:
+`agent:needs-human` at once. No gate slot is held while an agent works. The cost of
 the run is the sum of both agents. The gate must pass. Then the worker pushes to the same PR, posts the `gate`
 status, and comments on the PR with the files and the agent's summary. It never
 forces a push. It merges the PR only when [auto-merge](#auto-merge) is on.
@@ -467,7 +469,9 @@ issue waits.
    The worker opens this PR only when the gate is green, or when a person must
    act: GitHub shows an open PR as ready to merge, also while the gate runs. If
    the PR is there from an earlier run, it has the label `agent:testing` during
-   the gate. Do not merge it then. If a person does, the worker stops that run.
+   the gate. Do not merge it then. If a person merges the round, closes its PR or
+   deletes its branch, the worker sees it in about a minute, stops the gate and
+   frees the gate slot.
    After a green gate the worker merges the PR and deletes the round branch. It
    keeps the branch while an open PR targets it. If
    issues with that name are left, the same name starts again from the new base.
@@ -497,7 +501,9 @@ restart does not lose them. The worker looks at them on each tick.
 4. The gate is green. The round merges into `next`, and its branch is deleted.
 
 **Red round.** If the gate fails, one fix agent gets the log and the history of
-the round. Then the gate runs again. If the base branch moved during the red
+the round. Then the gate runs again. If the agent changes nothing (it found a flaky
+test, for example), the gate does not run again on the same code: a person must act at
+once. Remove the label to run it once more as it is. If the base branch moved during the red
 gate, the base can be the cause: the worker does not count that gate and starts
 no fix agent. The next run tests on the new base. This is free once for each
 counted red gate. After 3 counted red gates, the worker adds
@@ -511,6 +517,12 @@ Remove the label to let the
 worker try again, or merge the PR yourself. The same stop occurs when the base
 branch does not merge cleanly into the round, and when three pushes or merges of
 the round are refused.
+
+**Gate timeout.** A gate that is stopped at its time limit gave no result. It is an
+infrastructure error, not a red gate: no fix agent starts, and it uses none of the 3
+red tries. A later tick runs the gate again. After 3 such gates the worker adds
+`agent:needs-human` and comments, as for a red round. Do not merge the PR by hand
+then: nothing tested it. Find out why the gate is slow or hangs, then remove the label.
 
 **When a person must act.**
 
@@ -569,8 +581,8 @@ to start, and a comment alone never starts a run. See
 
 Some stops do not use up the tries first: they add `agent:needs-human` at once,
 because a retry without new information gives the same result. These are: no
-new commit (the agent could not or would not do the issue), a change to the
-gate, and a gate that changes the tree. An agent error, a failed gate or a
+new commit (the agent could not or would not do the issue), a red gate for which
+the fix agent changed nothing, a change to the gate, and a gate that changes the tree. An agent error, a failed gate or a
 timeout gets another try.
 
 ### Issue comments
@@ -618,10 +630,25 @@ at most 90 minutes and the gate for at most 30. The default `worker.timeout` (1 
 gives the agent less: set 10800 for the full time and a wait for a gate slot. If fewer than five minutes remain for the agent, the worker
 does not start it: it comments and adds `agent:needs-human`, with no try used.
 
+On macOS the worker's gate runs at normal CPU priority. Agents (with each gate or
+build that they start), `check` runs and a repo's own poll script run lower, through
+`taskpolicy -c utility`. For this, the launchd job of a managed watch has
+`ProcessType` `Interactive`: with no `ProcessType`, macOS runs the job and all its
+children at the lower priority, and no child can raise itself. A watch that was
+installed before this change must be installed again. Without `taskpolicy` (Linux),
+all of them run at the same priority.
+
 A gate run that the agent starts on a new issue has the same 30-minute limit.
 The worker finds the gate among the agent's processes and stops its whole process
 group, so no build or test process stays. The agent then continues and sees that
 the gate was stopped.
+
+When a full gate is not green (red, timed out or stopped), the worker keeps its logs in
+`var/gate-logs/<time>-<job>-<pid>-<n>/` under the harness root: `output.log`, and the end
+of the newest `*.log` files that the gate wrote in the worktree. The `ran` row in
+`var/org-watch/runs.jsonl` names the folder in `work.gate_logs`, and so does the report
+on GitHub. It keeps the last 30 folders, with at most 8 files of 1 MB in each. A
+`check` has no such folder: its report shows the end of its output.
 
 The worker resets the worktree to HEAD and removes all uncommitted files before
 the gate runs. The gate runs PR code, like CI. Its environment has no App token

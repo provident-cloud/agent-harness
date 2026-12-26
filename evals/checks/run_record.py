@@ -46,7 +46,8 @@ WORK = {"v": 1, "job": "issue", "result": "pr_open", "reason": "opened", "issue"
         "agents": 2, "models": ["acme-large-1", "acme.small-1:0", "acme-2@20310101", "acme-3[1m]"],
         "first_gate": "fail", "gate_kind": "gate", "asked": True,
         "tokens": {"input": 200, "output": 2000, "cache_read": 70000, "cache_write": 3000},
-        "phases": {"setup": 5, "agent": 900.5, "gate_wait": 60, "gate": 300, "push": 4}}
+        "phases": {"setup": 5, "agent": 900.5, "gate_wait": 60, "gate": 300, "push": 4},
+        "gate_logs": ["var/gate-logs/20310115T190231Z-issue-4242-1"]}
 
 
 def load(work: object = None, killed: str = "", duration: float = 2000, **top: object):
@@ -94,6 +95,7 @@ try:
 
     # ------------------------------------------------------------ 2. good
     check("whole", load(WORK) == (WORK, []), load(WORK))
+    check("no-logs-is-normal", load(without("gate_logs")) == (without("gate_logs"), []))
     nulls = {**WORK, "job": None, "issue": None, "pr": None, "tokens": None, "first_gate": None,
              "gate_kind": None, "models": [], "agents": 0, "phases": {}}
     check("nulls", load(nulls) == (nulls, []), load(nulls))
@@ -137,6 +139,9 @@ try:
                    {**WORK["tokens"], "input": 1.5}, {**WORK["tokens"], "input": -1},
                    {**WORK["tokens"], "input": nan}, {**WORK["tokens"], "input": 10 ** 13},
                    {**WORK["tokens"], "input": None}, {**WORK["tokens"], "input": "1"}],
+        "gate_logs": [None, "var/gate-logs/20310115T190231Z-issue-4242-1", [1], ["acme text"], ["/etc/acme"],
+                      ["var/gate-logs/../acme"], [WORK["gate_logs"][0] + "/.."], [WORK["gate_logs"][0] + "\n"],
+                      WORK["gate_logs"] * 5],
         "phases": [None, [], 5, {"lunch": 5}, {"agent": True}, {"agent": "5"}, {"agent": -1}, {"agent": nan},
                    {"agent": inf}, {"agent": 10 ** 400}, {"agent": 8 * 86400}, {"agent": None}, {"agent": [5]}],
     }
@@ -194,7 +199,8 @@ try:
     FILE.write_text(good + " " * (rr.MAX_BYTES - len(good)))
     check("file-4kb-is-read", load() == (WORK, []), load())
     full = {**WORK, "issue": rr.MAX_ID, "pr": rr.MAX_ID, "models": ["a" * 64 + "@20310101"] * rr.MAX_MODELS,
-            "tokens": dict.fromkeys(rr.TOKENS, rr.MAX_TOKENS), "phases": dict.fromkeys(rr.PHASES, rr.MAX_SECONDS)}
+            "tokens": dict.fromkeys(rr.TOKENS, rr.MAX_TOKENS), "phases": dict.fromkeys(rr.PHASES, rr.MAX_SECONDS),
+            "gate_logs": ["var/gate-logs/20310115T190231Z-conflict-4194304000-999"] * rr.MAX_LOGS}
     check("largest-record-fits", load(full, issue=rr.MAX_ID, pr=rr.MAX_ID) == (full, []), load(full))
 
     # ------------------------------------------------------------ 5. worker

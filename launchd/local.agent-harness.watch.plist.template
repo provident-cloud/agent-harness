@@ -97,9 +97,17 @@
   <key>ThrottleInterval</key>
   <integer>60</integer>
 
-  <!-- ProcessType is deliberately UNSET (= Standard). "Background" applies the
-       Darwin background classification, which throttles CPU and I/O and is
-       INHERITED BY CHILD PROCESSES — the ~60s cold `swift build` this job's
-       grandchildren run would stretch into minutes. -->
+  <!-- ProcessType: never "Background". It applies the Darwin background
+       classification, which throttles CPU and I/O and is INHERITED BY CHILD
+       PROCESSES — the ~60s cold `swift build` this job's grandchildren run
+       would stretch into minutes.
+       Unset (= Standard) is not neutral, as this comment once assumed: the job
+       and all its children run at priority 20, not 31 as in a terminal, and no
+       child can raise itself (measured 2026-12-25; numbers in
+       lib/low_priority.py). On a busy machine the full gate gets much less CPU.
+       So a watch that runs bin/watch-tick is Interactive, and watch-tick and
+       the worker start all but the full gate at the old, lower priority. A
+       plain watch runs a repo's own script: it stays unset, as before. -->
+  __PROCESS_TYPE__
 </dict>
 </plist>
