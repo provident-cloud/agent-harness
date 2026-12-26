@@ -291,6 +291,13 @@ repos), passes the same budget check, and writes its own journal row with
 against `max_managed_watches`. `bin/org-watch status` shows `lanes 0,1` and one
 `RUNNING` entry for each lane that runs.
 
+To remove a lane job stops its run. So a lane of a trusted repo that is above the
+limit stays until its run ends; a later tick removes it. A run that starts in the
+same second as the removal can still be stopped. If the repo's own watch is missing
+and its install fails, its lanes stay as they are, the repo keeps its place under
+`max_managed_watches`, and the next tick tries the install again. A repo that is no
+longer trusted loses its watch and all lanes at once, also lanes that run.
+
 Every lane polls GitHub, also when it is idle, and an idle poll holds a slot for
 some seconds. With many lanes, raise `worker.interval` and set
 `max_concurrent_ticks` above the number of workers you want. The App has an
@@ -925,7 +932,8 @@ Checkouts and worktrees stay for review.
 | `agent:running` stays after a worker stops | The final label edit may have failed. | The next tick checks whether the run finished. See [What the issue shows](#what-the-issue-shows). |
 | The status comment says the commit status `gate` was not posted (HTTP 403). | The App has no Commit statuses permission, so approve to merge does not fire. | Give the App Commit statuses read and write. Accept the change on the installation. |
 | `another worker is running` | Another run of the same lane holds its lock (`agent-worker.lock`, or `agent-worker-laneN.lock`) in git's common directory. | Wait for that run to end. |
-| Ticks defer with `lane N is off` | The lane's job exists, but the repo has fewer lanes now. | Nothing: the next `bin/org-watch` tick removes the job. |
+| Ticks defer with `lane N is off` | The lane's job exists, but the repo has fewer lanes now. | Nothing: a `bin/org-watch` tick removes the job when no run is active in it. |
+| `watch install failed` in each tick | The text after it is the end of the error, for example of the claude probe. | Fix that cause. The lanes work on, and each tick tries again. |
 | `issue #N: skipped; another worker has it` | A run in another lane holds the claim on that issue. | Nothing: this run takes the next issue. |
 
 ## Limits

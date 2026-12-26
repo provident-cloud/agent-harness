@@ -1393,7 +1393,9 @@ def reconcile_watches(settings: h.OrgWatchSettings, state: dict[str, Any],
                                      "its watch (no longer trusted)")
             h.log_usage(tool="org-watch", event="unwatch", repo=name, ok=ok,
                         detail=(p.stderr or "")[-300:])
-    count = len([n for n in have if n in want])
+    # A repo with lanes and no main watch (its last install failed) keeps its place under the cap.
+    placed = {n for n in want if n in have or any(split_lane(w)[0] == n for w in lanes_have)}
+    count = len(placed)
     for name, rec in sorted(want.items()):
         try:
             worker = h.worker_of((rec.get("key1") or {}).get("policy") or {})
@@ -1403,7 +1405,7 @@ def reconcile_watches(settings: h.OrgWatchSettings, state: dict[str, Any],
             continue
         if name in have:
             continue
-        if count >= settings.limits.max_managed_watches:
+        if name not in placed and count >= settings.limits.max_managed_watches:
             out[name] = "capped"
             h.warn(f"{name}: trusted, but max_managed_watches "
                    f"({settings.limits.max_managed_watches}) is reached; no watch")
@@ -1422,22 +1424,29 @@ def reconcile_watches(settings: h.OrgWatchSettings, state: dict[str, Any],
                            capture_output=True, text=True, timeout=300)
         ok = p.returncode == 0
         out[name] = "installed" if ok else "install-failed"
-        count += ok
+        count += ok and name not in placed
         (h.ok if ok else h.warn)(f"{name}: {'watch installed' if ok else 'watch install failed'}"
                                  + ("" if ok else f" -- {(p.stderr or '').strip()[-300:]}"))
         h.log_usage(tool="org-watch", event="watch", repo=name, ok=ok,
                     detail=(p.stderr or "")[-300:])
     out.update(reconcile_lanes(settings, want, set(have) | {n for n, v in out.items()
                                                            if v == "installed"},
-                               lanes_have, dry_run))
+                               lanes_have, dry_run,
+                               {n for n, v in out.items() if v in ("install-failed", "would-install")}))
     return out
 
 
 def reconcile_lanes(settings: h.OrgWatchSettings, want: dict[str, dict[str, Any]],
-                    watched: set[str], lanes_have: set[str], dry_run: bool) -> dict[str, str]:
-    """Lane N (1-3) of a repo exists while the repo has a watch, runs the standard
+                    watched: set[str], lanes_have: set[str], dry_run: bool,
+                    failed: set[str]) -> dict[str, str]:
+    """Lane N (1-7) of a repo exists while the repo has a watch, runs the standard
     worker, and N < h.worker_lanes. Every other lane job is removed. Lanes do not
-    count against max_managed_watches: max_concurrent_ticks bounds the runs."""
+    count against max_managed_watches: max_concurrent_ticks bounds the runs.
+
+    failed: repos whose watch could not be installed in this tick. Their lanes stay as they
+    are. To remove a lane job stops its run, so a busy lane of a repo in `want` stays until it
+    is idle (watch-tick starts no new run above the limit). A repo that is not in `want` loses
+    its lanes at once. Limit: a run that starts between this look and the removal is stopped."""
     out: dict[str, str] = {}
     issue_watch = str(h.harness_root() / "bin" / "issue-watch")
     wanted: dict[str, tuple[dict[str, Any], int]] = {}
@@ -1453,7 +1462,15 @@ def reconcile_lanes(settings: h.OrgWatchSettings, want: dict[str, dict[str, Any]
             continue
         for lane in range(1, h.worker_lanes(settings, policy)):
             wanted[f"{name}+lane{lane}"] = (rec, lane)
+    busy = {(rec.get("repo"), rec.get("lane")) for _, rec, alive in running_workers() if alive}
     for watch in sorted(lanes_have - set(wanted)):
+        name = split_lane(watch)[0]
+        if name in failed:
+            continue
+        if name in want and split_lane(watch) in busy:
+            out[watch] = "busy"
+            h.warn(f"{watch}: the lane is not wanted now, but a run is active; it stays until that ends")
+            continue
         out[watch] = "would-remove" if dry_run else "removed"
         if dry_run:
             continue
