@@ -19,8 +19,20 @@ from typing import Callable
 KEEP = 30  # folders; the oldest go first
 MAX_FILES = 8  # with output.log
 MAX_BYTES = 1_000_000  # the end of each file: so at most 8 MB a gate, 240 MB in all
+NO_LINE = b"(Too long, and no line break near the end: not kept, because it can have a part of a secret.)\n"
 FOLDER = "var/gate-logs"
 NAME = re.compile(r"\d{8}T\d{6}Z-[a-z]{1,10}-\d{1,10}-\d{1,3}", re.ASCII)
+
+
+def _end(raw: bytes, cut: bool = False) -> bytes:
+    """The end of raw. cut: its start is already gone. Without its first part a secret is not
+    known as one, so a cut also drops the rest of that line, and of a private key. When nothing
+    is left, a note says so."""
+    if not cut and len(raw) <= MAX_BYTES:
+        return raw
+    raw = raw[-MAX_BYTES:].partition(b"\n")[2]
+    key = re.match(rb"(?:(?!-----BEGIN )[\s\S])*?-----END [A-Z ]*-----", raw)
+    return (raw[key.end():] if key else raw) or NO_LINE
 
 
 def _tail(path: Path) -> bytes:
@@ -30,7 +42,7 @@ def _tail(path: Path) -> bytes:
         if not stat.S_ISREG(info.st_mode):
             raise OSError("not a regular file")
         fh.seek(max(0, info.st_size - MAX_BYTES))
-        return fh.read(MAX_BYTES)
+        return _end(fh.read(MAX_BYTES), cut=info.st_size > MAX_BYTES)
 
 
 def _found(wt: Path, timeout: float) -> list[Path]:
@@ -63,8 +75,10 @@ def save(folder: Path, job: str, count: int, wt: Path, output: str, redact: Call
 
     def write(to: str, raw: bytes) -> None:
         text = redact(raw.decode("utf-8", errors="replace"))
+        while (target / to).exists():  # as an `output.log` in the worktree
+            to = "_" + to
         (target / to).write_bytes(text.encode("utf-8", errors="replace")[-MAX_BYTES:])
-    write("output.log", output.encode("utf-8", errors="replace")[-MAX_BYTES:])
+    write("output.log", _end(output.encode("utf-8", errors="replace")))
     try:
         for path in _found(wt, timeout):
             write("__".join(path.relative_to(wt.resolve()).parts)[-200:], _tail(path))

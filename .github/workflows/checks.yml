@@ -15,6 +15,10 @@ jobs:
   self-checks:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:  # bin/eval runs its checks one by one. The worker-shards check looks for one that no filter has.
+        filter: ["^(?!org-watch-worker-).", "^org-watch-worker-0", "^org-watch-worker-1", "^org-watch-worker-2"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -25,4 +29,5 @@ jobs:
       - name: bin/eval --checks-only --strict
         env:
           HARNESS_ROOT: ${{ github.workspace }}
-        run: bin/eval --checks-only --strict
+          FILTER: ${{ matrix.filter }}
+        run: bin/eval --checks-only --strict --filter "$FILTER"

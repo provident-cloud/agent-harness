@@ -44,6 +44,8 @@ Build round: rate-limits
 - The full gate runs once on the round. When it is green, the round merges into
   the base branch.
 - One round is active at a time: the round of the oldest ready issue.
+- If the harness sets `land_hours`, all complete rounds merge together, in one PR
+  from a `landing/` branch, after one full gate on all of them.
 - An issue with `agent:needs-human` does not hold its round. It goes into a later
   run of the same round name.
 
