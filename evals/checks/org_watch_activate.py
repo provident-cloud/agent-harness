@@ -391,6 +391,26 @@ try:
     with patch.dict(os.environ, env()):  # no longer trusted: all watches go, also a busy lane
         w = ow.reconcile_watches(ow.h.org_watch_settings(), {"repos": {"1": {**alpha, "state": "pending"}}}, True)
     check("untrusted-loses-busy-lane", w == {"alpha": "would-remove", "alpha+lane1": "would-remove"}, str(w))
+    # An install that does not answer: the watches of an untrusted repo are gone before it, the
+    # plist it left is removed, and the next repo gets its turn.
+    real, order = subprocess.run, []
+    def slow(argv, **kw):
+        if "issue-watch" in str(argv[0]):
+            order.append((argv[1], argv[argv.index("--name") + 1]))
+            if order[-1] == ("install", "new1"):
+                (AGENTS / "local.agent-harness.watch.new1.plist").write_text("watch-tick")
+                raise subprocess.TimeoutExpired(argv, 300)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return real(argv, **kw)
+    cfg.write_text(plain_cfg.replace("max_managed_watches: 1", "max_managed_watches: 3"))
+    with patch.dict(os.environ, env()), patch.object(ow.subprocess, "run", slow):
+        w = ow.reconcile_watches(ow.h.org_watch_settings(), {"repos": {
+            "1": {**alpha, "state": "pending"}, "2": {**alpha, "name": "new1"}, "3": {**alpha, "name": "new2"}}}, False)
+    cfg.write_text(plain_cfg)
+    check("install-timeout", order == [("uninstall", "alpha"), ("uninstall", "alpha+lane1"), ("install", "new1"),
+                                       ("install", "new2")] and w.get("new1") == "install-failed"
+          and w.get("new2") == "installed" and not (AGENTS / "local.agent-harness.watch.new1.plist").exists(),
+          f"{order} {w}")
     record.unlink()
     p = run(str(ROOT / "bin" / "org-watch"), "tick", "--json")
     w = json.loads(p.stdout or "{}").get("watches", {})
