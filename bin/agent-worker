@@ -663,7 +663,7 @@ ROUND_LINE = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*\s*build\s+round\b\s*[*_:]*\s*(.
 ROUND_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 ROUND = "round/"  # The branch of round NAME is round/NAME.
 rounds_on = False  # worker.rounds is "required"; set once in main().
-notify: list[str] = []  # GitHub logins to mention when a round stops; set once in main().
+notify: list[str] = []  # GitHub logins to mention when a person must act; set once in main().
 NO_DEPS = {"", "#", "none", "-"}
 CLOSE_CAP = 10  # Most issues closed in one tick.
 QUEUED_CAP = 10  # Most "queued" comments in one tick.
@@ -2082,15 +2082,80 @@ def trusted_files(changes: str, auto: dict, *more: str) -> list[str]:
         or trusted_path(f, auto["worker_script"], auto["enablement_file"]))]
 
 
-def for_a_person(n: str, number: int, target: str, head: str, tries: Tries, auto: dict) -> bool:
-    """True, with a comment on the PR, when it changes files that only a person may merge."""
+def ask_person(number: int, text: str, tries: Tries, again: bool = False) -> None:
+    """Queue one request for a person on PR number, in `_asks`: the label, and a comment that
+    mentions `notify`. again: also when an earlier request on this PR is done."""
+    def change(t: dict) -> None:
+        rec = t.setdefault("_asks", {}).get(str(number))
+        if rec is None or (again and "done" in rec):
+            t["_asks"][str(number)] = {"text": text}
+    rec = tries.get("_asks", {}).get(str(number))
+    if rec is None or again:
+        tries.update(change)
+
+
+def deliver_asks(common: Path, tries: Tries) -> None:
+    """Send what is queued in `_asks`. What fails stays there, and a later tick tries it again."""
+    # Its own view, for the reason in note_needs_human.
+    tries = Tries(tries.path)
+    if all("done" in rec for rec in tries.get("_asks", {}).values()):
+        return
+    lock = try_lock(common / "agent-asks.lock")
+    if lock is None:
+        return  # Another lane does it, or the next tick.
+    with lock:
+        tries.reload()
+        mention = " ".join(f"@{login}" for login in notify)
+        for number, rec in list(tries.get("_asks", {}).items()):
+            if "done" in rec:
+                continue
+            def save(number: str = number, rec: dict = rec, **fields: object) -> None:
+                tries.update(lambda t: t["_asks"][number].update(fields))
+                rec.update(fields)
+            try:
+                if view_pr(int(number))["state"] == "OPEN":
+                    ensure_labels()
+                    if not rec.get("label") and label_pr(number, NEEDS_HUMAN):
+                        save(label=True)
+                    # A call with no answer can have made the comment: look, so that nobody gets two.
+                    if not rec.get("told") and rec.get("sent") and commented(number, rec["text"]):
+                        save(told=True)
+                    if not rec.get("told"):
+                        save(sent=True)
+                        if comment(number, (f"{mention} " if mention else "") + rec["text"]) is not None:
+                            save(told=True)
+                    if not (rec.get("label") and rec.get("told")):
+                        continue
+                tries.update(lambda t, number=number: t["_asks"].__setitem__(number, {"done": int(time.time())}))
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                print(f"agent-worker: PR #{number}: could not ask a person yet ({type(exc).__name__})",
+                      file=sys.stderr)
+
+
+def commented(number: str, text: str) -> bool:
+    bodies = run("gh", "api", "--paginate", f"repos/{{owner}}/{{repo}}/issues/{number}/comments?per_page=100",
+                 "--jq", ".[] | {login: .user.login, body: .body}").stdout.split("\n")
+    return any(redact(text)[:300] in (json.loads(line)["body"] or "") for line in bodies if line.strip())
+
+
+def person_must_merge(files: list[str]) -> str:
+    return ("**Agent worker** — a person must merge this PR. It changes files that control agents or "
+            "builds: " + ", ".join(f"`{f}`" for f in files[:20])
+            + (f" and {len(files) - 20} more" if len(files) > 20 else "") + ".")
+
+
+def for_a_person(n: str, number: int, target: str, head: str, tries: Tries, auto: dict, common: Path) -> bool:
+    """True, and a person is asked, when the PR changes files that only a person may merge."""
     files = trusted_files(f"{target}..{head}", auto)
     if not files:
         return False
+    # First the request, then the record: a run that is killed between the two loses neither.
+    # A round's PR (n is its own number) comes here again only when a person removed the label.
+    ask_person(number, person_must_merge(files), tries, again=n == str(number))
     forget_merge(n, tries)
-    comment(str(number), "**Agent worker** — a person must merge this PR. It changes files that "
-            "control agents or builds: " + ", ".join(f"`{f}`" for f in files[:20])
-            + (f" and {len(files) - 20} more" if len(files) > 20 else "") + ".")
+    deliver_asks(common, tries)
+    rec = Tries(tries.path).get("_asks", {})[str(number)]
+    did.asked = "done" in rec or bool(rec.get("label"))
     return True
 
 
@@ -2190,7 +2255,7 @@ def merge_after_push(job: Job, n: str, number: int, base: str, common: Path, tri
         if lock is None:
             return "; merge waits for another merge"
         rec = tries.get("_merge", {})[n]
-        if for_a_person(n, number, rec["base"], rec["head"], tries, auto):
+        if for_a_person(n, number, rec["base"], rec["head"], tries, auto, common):
             did.end("pr_open", "person_must_merge")
             return "; a person must merge it"
         why = merge_now(job, n, number, rec["head"], rec["base"], base, common, auto)
@@ -2269,7 +2334,7 @@ def merge_pr(job: Job, n: str, pr: dict, target: str, base: str, gate: str,
         run("git", "-c", "rerere.enabled=false", "merge", "--no-ff", "-m",
             f"Merge {base} into {branch}", target, cwd=wt, timeout=300)
         head = run("git", "rev-parse", "HEAD", cwd=wt).stdout.strip()
-    if for_a_person(n, number, target, head, tries, auto):
+    if for_a_person(n, number, target, head, tries, auto, common):
         status.succeeded = True  # A person has it now: nothing is left to try.
         job.outcome = "a person must merge it"
         did.end("pr_open", "person_must_merge")
@@ -2834,8 +2899,7 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
     status.open_pr(f"The full gate passed on this round. The worker merges it into `{land}` now.")
     did.on_error = ("pr_open", "merge_waits")
     number = status.pr
-    if for_a_person(str(number), number, target, head, tries, auto):
-        did.asked = label_pr(str(number), NEEDS_HUMAN)
+    if for_a_person(str(number), number, target, head, tries, auto, common):
         status.succeeded = True
         job.outcome = "the gate passed; a person must merge it"
         did.end("pr_open", "person_must_merge")
@@ -3671,6 +3735,8 @@ def main() -> int:
         prs = gh("pr", "list", "--state", "open", "--limit", "1000",
                  "--json", (PR_FIELDS + ",labels" if rounds_on else PR_FIELDS)
                  if resolve or auto else "headRefName")
+        if auto:
+            deliver_asks(common, tries)
         busy = {pr["headRefName"] for pr in prs}
         if house and any(f"agent/issue-{n}" not in busy for n in tries.get("_conflicts", {})):
             tries.update(lambda t: t.__setitem__("_conflicts", {

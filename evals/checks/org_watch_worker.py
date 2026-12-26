@@ -196,6 +196,13 @@ elif a[:1] == ["api"]:
         sys.exit(1)
     if method == "PATCH" and "agent working" in body and "1 commits" in body and "worker terminated" not in body:
         time.sleep(float(os.environ.get("TEST_SLOW_PATCH", "0")))
+    if os.environ.get("TEST_COMMENT_FAIL") and "a person must" in body:
+        if os.environ["TEST_COMMENT_FAIL"] == "lost":  # it is made, but the answer does not come
+            n = re.search(r"issues/(\d+)/", a[3])[1]
+            said = {"login": "acme-worker[bot]", "type": "Bot", "at": "2026-02-01T00:00:00Z", "body": body}
+            fixture["comments"] = {**fixture.get("comments", {}), n: [*fixture.get("comments", {}).get(n, []), said]}
+            (out / "fixture.json").write_text(json.dumps(fixture))
+        sys.exit(1)
     print(json.dumps({"id": 99} if method == "POST" else {}))
 elif a[:2] == ["issue", "list"] and opt("--label") == "agent:running":
     assert opt("--state") == "all" and opt("--json") == "number"
@@ -580,7 +587,6 @@ ENDS = {name: [end] for end, names in {
     "merge: deferred/pr_changed": "merge-in-gate-draft",
     "merge: deferred/person_took_it": "merge-in-gate-label merge-in-gate-review",
     "round: merged/merged": "round-fixed round-base-moved round-due-size",
-    "round: pr_open/person_must_merge": "round-trusted-path",
     "round: gate_red/gate_failed": "round-pr-after-red-gates round-fix-nothing round-fix-empty-commit",
     "round: needs_person/round_conflict": "round-base-conflict",
     "round: needs_person/history_changed": "round-history-changed",
@@ -591,6 +597,7 @@ ENDS = {name: [end] for end, names in {
     "round: killed/stopped": "round-testing-label-term",
 }.items() for name in names.split()}
 MORE_ENDS = {
+    "round-trusted-path": ["round: pr_open/person_must_merge", "None: no_work/held"],
     "usage-limit": ["issue: deferred/usage_limit", "None: no_work/paused", "issue: pr_open/opened"],
     "merge-base-broken": ["merge: base_red/base_failed", "issue: agent_error/agent_failed"],
     "merge-tries-used": ["merge: infra_error/github_refused"] * 3,
@@ -2771,6 +2778,33 @@ try:
         check("merge-new-pr-trusted", p.returncode == 0 and pushed() and not merges()
               and "a person must merge it" in patches()[-1], p.stderr)
 
+    def asks(n: int = 1) -> tuple[list[str], int]:
+        """The comments on PR n that ask for a person, and how often it got the label."""
+        where = f"repos/{{owner}}/{{repo}}/issues/{n}/"
+        return ([json.loads(r["stdin"])["body"] for r in api_rows("POST")
+                 if r["argv"][3] == where + "comments" and "a person must" in r["stdin"]],
+                sum(a[3] == where + "labels" and "labels[]=agent:needs-human" in a
+                    for a in calls("api", "--method", "POST")))
+
+    TRUSTED = json.dumps({**json.loads(AUTO), "enablement_file": "work.txt"})
+    with case("ask-notify"):  # a new PR into the base: the label and the mention, one time
+        setup("ask-notify")
+        p = merging(HARNESS_AUTO_MERGE=TRUSTED, HARNESS_NOTIFY='["acme-lead"]')
+        found, labeled = asks()
+        check("ask-notify", len(found) == labeled == 1 and found[0].startswith("@acme-lead ") and "`work.txt`" in found[0]
+              and "done" in tries()["_asks"]["1"], p.stdout + p.stderr)
+        p = merging("is_error", HARNESS_AUTO_MERGE=TRUSTED, HARNESS_NOTIFY='["acme-lead"]')
+        check("ask-once", asks() == (found, 1), p.stdout + p.stderr)
+
+    for name, sends in (("fails", 2), ("lost", 1)):  # not made; made, but with no answer
+        with case(f"ask-{name}"):
+            setup(f"ask-{name}")
+            p = merging(HARNESS_AUTO_MERGE=TRUSTED, TEST_COMMENT_FAIL=name)
+            first = len(asks()[0])
+            p = merging("is_error", HARNESS_AUTO_MERGE=TRUSTED)
+            check(f"ask-{name}", first == 1 and len(asks()[0]) == sends and asks()[1] == 1
+                  and "done" in tries()["_asks"]["1"], p.stdout + p.stderr)
+
     with case("merge-no-answer"):
         green("merge-no-answer", moved=False)
         p = merging(TEST_MERGE_FAIL="none")
@@ -3458,9 +3492,17 @@ try:
     with case("round-trusted-path"):
         setup("round-trusted-path", issues=[])
         change("round/one", "origin/next", ".github/workflows/ci.yml")
-        p = rounds()
+        p = rounds(HARNESS_NOTIFY='["acme-lead"]', TEST_COMMENT_FAIL="1")  # the label is there, but nobody is told
         check("round-trusted-path", len(rows("gate")) == 1 and not merges() and human_label()
-              and "a person must merge" in posts()[-1], p.stdout + p.stderr)
+              and asks()[0][0].startswith("@acme-lead "), p.stdout + p.stderr)
+        data = json.loads((OUT / "fixture.json").read_text())
+        data["prs"] = [{"number": 1, "state": "OPEN", "headRefName": "round/one", "baseRefName": "next",
+                        "headRefOid": "", "mergeable": "MERGEABLE", "isDraft": False, "isCrossRepository": False,
+                        "labels": [{"name": "agent:needs-human"}]}]
+        (OUT / "fixture.json").write_text(json.dumps(data))
+        p = rounds(HARNESS_NOTIFY='["acme-lead"]')
+        check("round-trusted-path-told", len(asks()[0]) == 2 and asks()[1] == 1 and "done" in tries()["_asks"]["1"],
+              p.stdout + p.stderr)
 
     with case("round-name-again"):  # a landed branch that was kept moves up to the base
         setup("round-name-again", issues=[of(1)])

@@ -413,10 +413,14 @@ PRs from before that, and PRs with a person's commits, wait for a person.
 
 | A person merges when | What the worker does |
 |---|---|
-| The PR changes the trust surface (key 2) or `.github/` | Comments on the PR once |
+| The PR changes the trust surface (key 2) or `.github/` | Adds `agent:needs-human` to the PR and comments once |
 | The PR is a draft, a reviewer requested changes, or the PR or its issue has `agent:needs-human` | Leaves it. It continues when you remove the hold. |
 | The gate fails with the base merged in, but passes on the base alone | Comments, and adds `agent:needs-human` to the issue. Remove the label to try again. |
 | Three merge runs fail | The same |
+
+**To tell people**, set `org_watch.worker.notify: [login]`. The comment on a PR that changes
+the trust surface then mentions each login. If GitHub does not take the label or the comment,
+the next tick tries again. It looks at the comments first, so that nobody is told two times.
 
 **If the base fails its own gate**, auto-merge stops until the base moves, and
 the worker comments on the PR. A PR that passed on that same commit still merges,
