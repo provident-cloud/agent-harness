@@ -389,6 +389,26 @@ with case("land-blocked-put-back"):  # the same, and then only the protected fil
              TEST_LATE_THEN=git(BARE, "rev-parse", f"{then}^{{tree}}"))
     check("land-blocked-put-back", in_next("two") and has_round(), p.stdout + p.stderr)
 
+with case("land-blocked-from-base"):  # the PR has its protected change from the base branch
+    old, _ = some("land-blocked-from-base")
+    change("next", "origin/next", "Makefile", merge=False)
+    git(REPO, "fetch", "-q", "origin")
+    git(REPO, "checkout", "-q", "--detach", old)
+    git(REPO, "merge", "-q", "--no-ff", "-m", "Merge next", "origin/next")
+    git(REPO, "push", "-q", "origin", "HEAD:refs/heads/late")
+    git(REPO, "checkout", "-q", "main")
+    late = change("late", "origin/late", "source.txt", merge=False)
+    p = land(TEST_GATE_PERSON="late", TEST_LATE_TREE=git(BARE, "rev-parse", f"{late}^{{tree}}"), TEST_LATE_SIDE=late)
+    check("land-blocked-from-base", in_next("two") and has_round(), p.stdout + p.stderr)
+
+with case("land-late-file-name"):  # a name that is not UTF-8 comes and goes in round one: the other one lands
+    old, _ = some("land-late-file-name")
+    blob = git(BARE, "rev-parse", "next:work.txt")
+    tree = subprocess.run([REAL_GIT, "mktree", "-z"], cwd=REPO, env=GENV, check=True, capture_output=True,
+                          input=f"100644 blob {blob}\t".encode() + b"bad\xff.txt\0").stdout.decode().strip()
+    p = land(TEST_GATE_PERSON="late", TEST_LATE_TREE=tree, TEST_LATE_THEN=git(BARE, "rev-parse", f"{old}^{{tree}}"))
+    check("land-late-file-name", in_next("two") and has_round(), p.stdout + p.stderr)
+
 for name in ("fail", "empty"):
     with case(f"land-look-{name}"):  # no complete list of PRs: nothing lands, and the lanes work on
         some(f"land-look-{name}", issues=[of(3, "three")])

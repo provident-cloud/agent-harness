@@ -502,7 +502,8 @@ elif person == "land":  # another change lands in the base
     new = git("commit-tree", "origin/next^{tree}", "-p", "origin/next", "-m", "Acme base fix").stdout.strip()
     git("push", "-q", "origin", f"{new}:refs/heads/next").check_returncode()
 elif person == "late":  # a worker PR merges into round/one
-    new = git("commit-tree", os.environ["TEST_LATE_TREE"], "-p", "origin/round/one", "-m",
+    side = ["-p", os.environ["TEST_LATE_SIDE"]] if os.environ.get("TEST_LATE_SIDE") else []  # the PR's head
+    new = git("commit-tree", os.environ["TEST_LATE_TREE"], "-p", "origin/round/one", *side, "-m",
               "Merge pull request #8 from acme/agent/issue-8").stdout.strip()
     if os.environ.get("TEST_LATE_THEN") and first:  # and a person puts one file back
         new = git("commit-tree", os.environ["TEST_LATE_THEN"], "-p", new, "-m", "Put a file back").stdout.strip()
