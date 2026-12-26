@@ -591,7 +591,7 @@ org_watch:
 | The base branch moves all the time, or GitHub refuses the merge 3 times | An alert issue. |
 | A step of the landing fails, for example a refused push | The landing pauses for 10 minutes and the lanes do other work. After 3 failures in a row the worker opens an alert issue. |
 | The worker cannot look for a landing | The lanes do other work and look again. After 3 failures in a row, at least 10 minutes apart, the worker opens an alert issue. |
-| A PR that only a person may merge is open into a round | That round is not in the landing. If the PR opens, or a person merges it, during the gate, the round is taken out, and the others need one more gate. It can join the next landing. |
+| A PR that only a person may merge is open into a round | That round is not in the landing. If the PR opens, or a person merges it, during the gate, the round is taken out, and the others need one more gate. A merge of the base branch into the round that brings such a file does the same. It can join the next landing. |
 | A round changes the trust surface, `.github/` or the gate script | It does not land with others. It has its own gate and PR, as without this setting. |
 
 One landing runs at most 5 full gates, plus those that time out. The worker does not run the gate again on
