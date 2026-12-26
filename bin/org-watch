@@ -1265,7 +1265,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         for full, st, flags, spend in rows:
             h.info(f"  {full.ljust(w)}  {st:17} {flags:40} {spend}")
         for full, held in held_rounds(state["repos"].values()):
-            for name, pr in held.items():
+            for name, pr in held:
                 h.warn(f"  {full}: build round {name} waits for a person (PR #{pr})")
     else:
         h.info("  no repos yet")
@@ -1276,14 +1276,17 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
-def held_rounds(recs: Any) -> list[tuple[str, dict]]:
-    """(repo, round -> PR) for each repo whose last worker tick saw a stopped build round."""
+def held_rounds(recs: Any) -> list[tuple[str, list]]:
+    """(repo, [(round, PR)]) for each repo whose last worker tick saw a build round that waits for
+    a person: with its own PR (`_held`), or with PRs into it that change protected files (`_blocked`)."""
     found = []
     for rec in recs:
         try:
             tries = json.loads((Path(rec["path"]) / ".git" / "agent-tries.json").read_text())
-            if tries.get("_held"):
-                found.append((rec.get("full_name", "?"), tries["_held"]))
+            held = [*tries.get("_held", {}).items(),
+                    *((name, pr) for name, prs in tries.get("_blocked", {}).items() for pr in prs)]
+            if held:
+                found.append((rec.get("full_name", "?"), held))
         except FileNotFoundError:
             continue  # No worker ran there.
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:

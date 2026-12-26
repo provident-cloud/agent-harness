@@ -37,6 +37,7 @@ With worker.rounds "required", each issue names a build round (`Build round: NAM
 Its PR goes into round/NAME after worker.check only. HARNESS_ROUND_LIMITS (JSON:
 size, lines, hours; 0 is off) says when the round is due. Then no issue of that round starts, and
 one run merges the base into the round, runs the gate once and merges the round.
+A round does not land while a worker PR into it is open that only a person may merge.
 Its key active is the most rounds that can be active together (1 if not set).
 
 HARNESS_RUN_STATUS_FILE (optional): this run's issue and phase go there as JSON for
@@ -2138,20 +2139,27 @@ def commented(number: str, text: str) -> bool:
     return any(redact(text)[:300] in (json.loads(line)["body"] or "") for line in bodies if line.strip())
 
 
-def person_must_merge(files: list[str]) -> str:
+def person_must_merge(files: list[str], base: str) -> str:
     return ("**Agent worker** — a person must merge this PR. It changes files that control agents or "
             "builds: " + ", ".join(f"`{f}`" for f in files[:20])
-            + (f" and {len(files) - 20} more" if len(files) > 20 else "") + ".")
+            + (f" and {len(files) - 20} more" if len(files) > 20 else "") + "."
+            + (holds_round(base) if base.startswith(ROUND) else ""))
 
 
-def for_a_person(n: str, number: int, target: str, head: str, tries: Tries, auto: dict, common: Path) -> bool:
+def holds_round(base: str) -> str:
+    return (f" The round `{base}` does not land while this PR is open: merge it, or close it to land the "
+            "round without it. Other rounds go on.")
+
+
+def for_a_person(n: str, number: int, target: str, head: str, base: str, tries: Tries, auto: dict,
+                 common: Path) -> bool:
     """True, and a person is asked, when the PR changes files that only a person may merge."""
     files = trusted_files(f"{target}..{head}", auto)
     if not files:
         return False
     # First the request, then the record: a run that is killed between the two loses neither.
     # A round's PR (n is its own number) comes here again only when a person removed the label.
-    ask_person(number, person_must_merge(files), tries, again=n == str(number))
+    ask_person(number, person_must_merge(files, base), tries, again=n == str(number))
     forget_merge(n, tries)
     deliver_asks(common, tries)
     rec = Tries(tries.path).get("_asks", {})[str(number)]
@@ -2222,14 +2230,42 @@ def merge_lock(common: Path, base: str):
 
 
 LAND_WAIT = 300  # Seconds to wait while another round merges into the base.
+UNREAD_ALERT = 3600  # Seconds that the files of one PR cannot be read before a person is asked.
 
 
-def wait_merge_lock(common: Path, base: str):
-    """The lock of base, or None. Another round holds it only for its merge call."""
+def wait_lock(take: Callable):
+    """The lock that take() gives, or None. Another run holds it only for some seconds."""
     end = time.monotonic() + LAND_WAIT
-    while (lock := merge_lock(common, base)) is None and time.monotonic() < end:
+    while (lock := take()) is None and time.monotonic() < end:
         time.sleep(1)
     return lock
+
+
+def open_lock(common: Path):
+    """Held while a worker PR into a round opens, and from the last look at those PRs until the
+    round is merged. Not the round's merge_lock: a run holds that one for a whole gate. Take it
+    after a merge lock, never before."""
+    return try_lock(common / "agent-open-pr.lock")
+
+
+def create_pr(common: Path, base: str, *args: str) -> str:
+    lock = wait_lock(lambda: open_lock(common)) if base.startswith(ROUND) else None
+    if lock is None and base.startswith(ROUND):
+        raise OSError("another run merges rounds")  # The branch is pushed: a later tick opens the PR.
+    with lock or nullcontext():
+        return run("gh", "pr", "create", "--base", base, *args).stdout
+
+
+PR_LIMIT = 5000  # A list of this length can be cut.
+
+
+def open_prs() -> list:
+    """All open PRs, for a decision to land. Raises when the list is not known to be complete."""
+    prs = json.loads(run("gh", "pr", "list", "--state", "open", "--limit", str(PR_LIMIT),
+                         "--json", PR_FIELDS).stdout)
+    if not isinstance(prs, list) or len(prs) >= PR_LIMIT:
+        raise ValueError("the list of open PRs is not complete")
+    return prs
 
 
 def landings(t) -> list[str]:
@@ -2255,7 +2291,7 @@ def merge_after_push(job: Job, n: str, number: int, base: str, common: Path, tri
         if lock is None:
             return "; merge waits for another merge"
         rec = tries.get("_merge", {})[n]
-        if for_a_person(n, number, rec["base"], rec["head"], tries, auto, common):
+        if for_a_person(n, number, rec["base"], rec["head"], base, tries, auto, common):
             did.end("pr_open", "person_must_merge")
             return "; a person must merge it"
         why = merge_now(job, n, number, rec["head"], rec["base"], base, common, auto)
@@ -2334,7 +2370,7 @@ def merge_pr(job: Job, n: str, pr: dict, target: str, base: str, gate: str,
         run("git", "-c", "rerere.enabled=false", "merge", "--no-ff", "-m",
             f"Merge {base} into {branch}", target, cwd=wt, timeout=300)
         head = run("git", "rev-parse", "HEAD", cwd=wt).stdout.strip()
-    if for_a_person(n, number, target, head, tries, auto, common):
+    if for_a_person(n, number, target, head, base, tries, auto, common):
         status.succeeded = True  # A person has it now: nothing is left to try.
         job.outcome = "a person must merge it"
         did.end("pr_open", "person_must_merge")
@@ -2405,8 +2441,8 @@ class Rounds:
     """The build rounds of this tick. Work goes only into the active rounds, at most `limit`."""
 
     def __init__(self, order: list, prs: list, pushed: set, merged: dict, land: str, tries: Tries,
-                 maximum: int, common: Path, resolve: bool, limit: int, scheduled: bool = False):
-        self.limit = limit
+                 maximum: int, common: Path, resolve: bool, limit: int, auto: dict, scheduled: bool = False):
+        self.limit, self.auto = limit, auto
         self.scheduled = scheduled  # Rounds land together (class Landing), not one by one.
         self.order, self.prs, self.pushed, self.merged = order, prs, pushed, merged
         self.land, self.tries, self.maximum = land, tries, maximum
@@ -2422,6 +2458,10 @@ class Rounds:
         self.commits = self.unlanded()
         # A PR can wait for a person and have no change left to land.
         self.held = {name: pr for name, pr in self.held.items() if name in self.commits}
+        # Round -> the open worker PRs into it that only a person may merge. It does not land before.
+        self.blocked: dict[str, list[int]] = {}
+        self.unread = False  # GitHub did not answer in take(): no more tries in this tick.
+        self.look(prs)
         self.waiting: set[str] = set()  # Rounds that need no place: see choose().
         self.active = self.choose()
 
@@ -2430,6 +2470,50 @@ class Rounds:
             "git", "fetch", "--prune", "origin", f"+refs/heads/{ROUND}*:refs/remotes/origin/{ROUND}*",
             f"+refs/heads/{self.land}:refs/remotes/origin/{self.land}",
             timeout=300, check=False)).check_returncode()
+
+    def look(self, prs: list | None = None) -> None:
+        """Set `blocked`, from the files of the PRs. prs: the list of this tick. Without it, ask
+        GitHub and the remote now, and raise when they do not answer: each decision to land needs that."""
+        if prs is None:
+            prs = open_prs()
+            self.fetch()
+        ours = [pr for pr in prs if not pr["isCrossRepository"] and pr["baseRefName"].startswith(ROUND)
+                and re.fullmatch(r"agent/issue-\d+", pr["headRefName"])]
+        def here(pr: dict) -> bool:
+            return not run("git", "cat-file", "-e", f"{pr['headRefOid']}^{{commit}}", check=False).returncode
+        if not all(here(pr) for pr in ours):
+            locked_fetch(self.common, lambda: run(
+                "git", "fetch", "origin", "+refs/heads/agent/issue-*:refs/remotes/origin/agent/issue-*",
+                timeout=300, check=False))  # What did not come cannot be read below.
+        blocked: dict[str, list[int]] = {}
+        unread = []
+        view = Tries(self.tries.path)  # Its own, for the reason in note_needs_human.
+        for pr in sorted(ours, key=lambda pr: pr["number"]):
+            number, base = pr["number"], pr["baseRefName"]
+            try:
+                files = trusted_files(f"origin/{base}...{pr['headRefOid']}", self.auto)
+                if not files:
+                    continue
+                ask_person(number, person_must_merge(files, base), view)
+            except (OSError, subprocess.SubprocessError) as exc:  # It can be such a PR: hold the round.
+                print(f"agent-worker: could not read the files of PR #{number} ({type(exc).__name__})",
+                      file=sys.stderr)
+                unread.append(str(number))
+                if time.time() - view.get("_unread", {}).get(str(number), time.time()) >= UNREAD_ALERT:
+                    ask_person(number, "**Agent worker** — a person must look at this PR. The worker cannot read "
+                               "which files it changes." + holds_round(base), view)
+            blocked.setdefault(base.removeprefix(ROUND), []).append(number)
+        self.blocked = blocked
+        since = {n: view.get("_unread", {}).get(n, time.time()) for n in unread}
+        # `_blocked` is only for `bin/org-watch status` and the dashboard.
+        if view.get("_blocked", {}) != blocked or view.get("_unread", {}) != since:
+            view.update(lambda t: t.update(_blocked=blocked, _unread=since))
+        deliver_asks(self.common, view)
+
+    def free(self, prs: list) -> list:
+        """prs without those that only a person may merge: no run works on them."""
+        theirs = {number for numbers in self.blocked.values() for number in numbers}
+        return [pr for pr in prs if pr["number"] not in theirs]
 
     def issues(self, name: str) -> list:
         return [i for i in self.order if self.names[str(i["number"])] == name]
@@ -2511,7 +2595,7 @@ class Rounds:
         n = str(issue["number"])
         base = ROUND + (self.names[n] or "")
         pr = next((pr for pr in self.prs if pr["headRefName"] == f"agent/issue-{n}"), None)
-        if (self.names[n] in self.held
+        if (self.names[n] in self.held or pr is not None and not self.free([pr])
                 or NEEDS_HUMAN in {label["name"] for label in issue.get("labels", [])}):
             return False
         if pr is None:
@@ -2534,6 +2618,14 @@ class Rounds:
         go on. A round that waits for a person is never active: it must not stop the others."""
         for name, pr in self.held.items():
             print(f"round {name}: PR #{pr} waits for a person; other rounds go on")
+        for name, numbers in self.blocked.items():
+            print(f"round {name}: it does not land; a person must merge or close PR #"
+                  + ", #".join(map(str, numbers)))
+            if name in landings(self.tries):  # Its other issues go on.
+                lock = merge_lock(self.common, ROUND + name)
+                if lock is not None:  # Else a run gates it now: see take().
+                    self.unclaim(name)
+                    lock.close()
         if self.tries.get("_held", {}) != self.held:  # For `bin/org-watch status`.
             self.tries.update(lambda t: t.__setitem__("_held", self.held))
         if any(name not in self.commits for name in self.tries.get("_rounds", {})):
@@ -2546,9 +2638,9 @@ class Rounds:
             self.tries.update(lambda t: set_landings(t, [x for x in landings(t) if x not in over]))
         landing = landings(self.tries)
         free = [name for name in self.commits if name not in self.held]
-        if self.scheduled:  # A round that only waits for the next landing must not hold up new work.
-            self.waiting = {name for name in free if self.idle(name)}
-            free = [name for name in free if name not in self.waiting]
+        # A round that only waits, for the next landing or for a person, must not hold up new work.
+        self.waiting = {name for name in free if (self.scheduled or name in self.blocked) and self.idle(name)}
+        free = [name for name in free if name not in self.waiting]
         found = sorted(free, key=lambda name: (name not in landing, self.commits[name][0][0]))
         for n in self.live():
             name = self.names.get(n)
@@ -2579,7 +2671,7 @@ class Rounds:
     def due(self, name: str, limits: dict) -> str:
         """Why the full gate must run on round `name` now, or ""."""
         changes = self.commits.get(name)
-        if not changes:
+        if not changes or name in self.blocked:
             return ""
         # A round that was red, or that a person released, takes no more work before its gate.
         if name in landings(self.tries) or name in self.tries.get("_rounds", {}):
@@ -2604,21 +2696,39 @@ class Rounds:
 
     def take(self, name: str, due: str):
         """The lock to gate and land round `name`, or None when it cannot start now."""
-        # From here no issue of this round starts.
-        self.tries.update(lambda t: name in landings(t) or set_landings(t, [*landings(t), name]))
-        live = self.live(name=name)
-        if live:
-            print(f"round {name} is due ({due}); it waits for #" + ", #".join(live))
+        if self.unread:
             return None
         lock = merge_lock(self.common, ROUND + name)
         if lock is None:
             print(f"round {name}: another worker is doing it")
+            return None
+        # From here no issue of this round starts. Under the lock: choose() of another lane, with an
+        # older list of PRs, must not remove this claim while the round is in its gate.
+        self.tries.update(lambda t: name in landings(t) or set_landings(t, [*landings(t), name]))
+        live = self.live(name=name)
+        if live:
+            print(f"round {name} is due ({due}); it waits for #" + ", #".join(live))
+            lock.close()
+            return None
+        try:  # After live(): a run that ended just now can have opened a PR.
+            self.look()
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            print(f"agent-worker: round {name}: could not read the open PRs; it does not land now "
+                  f"({type(exc).__name__})", file=sys.stderr)
+            self.unread = True
+        if self.unread or name in self.blocked:
+            self.unclaim(name)
+            lock.close()
             return None
         if is_ancestor(base_commit(self.common, ROUND + name), base_commit(self.common, self.land)):
             print(f"round {name}: another worker merged it")
             lock.close()
             return None
         return lock
+
+    def unclaim(self, name: str) -> None:
+        """Hold the round's lock."""
+        self.tries.update(lambda t: set_landings(t, [x for x in landings(t) if x != name]))
 
     def changed(self, n: str) -> str | None:
         """Why just-claimed issue n may not start now, or None. take() sets _landing before
@@ -2884,8 +2994,9 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
         tries.update(lambda t: t.setdefault("_rounds", {}).setdefault(name, {}).update(
             green=[head, target]))
     job.outcome = "the merge call failed"
-    land_lock = wait_merge_lock(common, land)  # Rounds land one at a time.
-    if land_lock is None:
+    land_lock = wait_lock(lambda: merge_lock(common, land))  # Rounds land one at a time.
+    opening = land_lock and wait_lock(lambda: open_lock(common))
+    if opening is None:
         job.outcome = "not merged: another round merges now"
         did.end("deferred", "merge_busy")
         return 0
@@ -2895,16 +3006,23 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
         job.outcome = f"not merged: {land} moved"
         did.end("deferred", "base_moved")
         return 0
+    rounds.look()  # The gate can take long. The green gate counts for the next run too.
+    if name in rounds.blocked:
+        job.outcome = "not merged: a person must first merge or close PR #" + ", #".join(
+            map(str, rounds.blocked[name]))
+        did.end("deferred", "person_took_it")
+        return 0
     did.on_error = ("infra_error", "pr_failed")
     status.open_pr(f"The full gate passed on this round. The worker merges it into `{land}` now.")
     did.on_error = ("pr_open", "merge_waits")
     number = status.pr
-    if for_a_person(str(number), number, target, head, tries, auto, common):
+    if for_a_person(str(number), number, target, head, land, tries, auto, common):
         status.succeeded = True
         job.outcome = "the gate passed; a person must merge it"
         did.end("pr_open", "person_must_merge")
         return 0
     why = merge_now(job, str(number), number, head, target, land, common, auto)
+    opening.close()
     land_lock.close()
     if why is not None:
         job.outcome = f"not merged: {why}"
@@ -3086,6 +3204,9 @@ class Landing:
                 or time.time() - self.rec.get("at", 0) < self.limits["land"] * 3600):
             return False
         self.refresh()
+        if not any(self.due(name) for name in self.rounds.commits):
+            return False
+        self.rounds.look()
         bad = self.broken()
         tips = [(name, self.tip(name)) for name in sorted(
             self.rounds.commits, key=lambda name: self.rounds.commits[name][0][0])
@@ -3210,7 +3331,7 @@ class Landing:
 
     def open_rounds(self) -> list[tuple[str, str]]:
         """The rounds of this landing that still can land, at the commits it started with."""
-        self.rounds.fetch()
+        self.rounds.look()  # It fetches too.
         found = []
         for name, tip in self.rec["rounds"]:
             ref = f"refs/remotes/origin/{ROUND}{name}"
@@ -3219,6 +3340,11 @@ class Landing:
             if (run("git", "rev-parse", "-q", "--verify", ref, check=False).returncode
                     or not is_ancestor(tip, ref) or self.blocked(name)):
                 print(f"round {name}: a person took it out of this landing")
+                continue
+            # The second: a person merged such a PR into the round after this landing took it. Without
+            # that work it must not land. Other late work just waits for the next landing.
+            if name in self.rounds.blocked or trusted_files(f"{tip}..{ref}", self.auto):
+                print(f"round {name}: not in this landing; it waits for work that a person must merge")
                 continue
             found.append((name, tip))
         return found
@@ -3312,12 +3438,13 @@ class Landing:
     def merge(self, tree: Combined) -> bool:
         """Merge this tree, which is green, into the base in one PR."""
         job = self.job
-        lock = wait_merge_lock(self.common, self.land)
-        if lock is None:
+        lock = wait_lock(lambda: merge_lock(self.common, self.land))
+        opening = lock and wait_lock(lambda: open_lock(self.common))
+        if opening is None:
             job.outcome = "not merged: another round merges now"
             did.end("deferred", "merge_busy")
             return False
-        with lock:
+        with lock, opening:
             if base_commit(self.common, self.land) != tree.target or self.rec["seen"].get(tree.tree) != "green":
                 return True  # Look again: with the same tree it needs no new gate.
             if not set(tree.names) <= {name for name, _ in self.open_rounds()}:
@@ -3751,7 +3878,7 @@ def main() -> int:
         rounds, work = None, [(base, order)]
         if rounds_on:
             rounds = Rounds(order, prs, pushed, merged, land, tries, maximum, common, resolve,
-                            limits.get("active", 1), bool(limits.get("land")))
+                            limits.get("active", 1), auto, bool(limits.get("land")))
             if house:
                 rounds.announce_missing()
             alone = rounds.active  # The rounds that finish_round lands, one by one.
@@ -3765,11 +3892,13 @@ def main() -> int:
                     return repair_round(job, rounds, todo[1], full_gate, check, deadline)
             if not rounds.active and not alone:
                 print("no build round has work")
-                did.end("no_work", "held" if rounds.held else "idle")
+                did.end("no_work", "held" if rounds.held or rounds.blocked else "idle")
                 return 0
             work = [(ROUND + name, rounds.issues(name)) for name in rounds.active]
         # Work that is already paid for goes first; other issues may wait for it.
         merge = conflict = None
+        if rounds:
+            prs = rounds.free(prs)
         for base, order in work if auto else []:
             merge = find_merge(prs, order, base, tries, common)
             if merge is not None:
@@ -3873,9 +4002,9 @@ def main() -> int:
             status.local("push")
             job.outcome = "PR creation failed"
             did.on_error = ("infra_error", "pr_failed")
-            p = run("gh", "pr", "create", "--base", base, "--head", branch,
-                    "--title", redact(pick["title"]), "--body", f"Fixes #{n}")
-            if pr := re.search(r"/pull/(\d+)", p.stdout):
+            made = create_pr(common, base, "--head", branch, "--title", redact(pick["title"]),
+                             "--body", f"Fixes #{n}")
+            if pr := re.search(r"/pull/(\d+)", made):
                 did.pr = int(pr[1])
             did.end("pr_open", "recovered")
             status.succeeded = True
@@ -3935,11 +4064,10 @@ def main() -> int:
         report_gate_status(job, head, gate, wt)
         job.outcome = "PR creation failed"
         did.on_error = ("infra_error", "pr_failed")
-        p = run("gh", "pr", "create", "--base", base, "--head", branch,
-                "--title", redact(pick["title"]),
-                "--body", body_text(f"Fixes #{n}\n\n" + fenced(message, 1500)), cwd=wt)
+        made = create_pr(common, base, "--head", branch, "--title", redact(pick["title"]),
+                         "--body", body_text(f"Fixes #{n}\n\n" + fenced(message, 1500)))
         status.succeeded = True
-        pr = re.search(r"/pull/(\d+)", p.stdout)
+        pr = re.search(r"/pull/(\d+)", made)
         job.outcome = f"PR #{pr[1]} opened" if pr else "PR opened"
         did.pr = int(pr[1]) if pr else None
         did.end("pr_open", "opened")

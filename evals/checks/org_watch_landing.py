@@ -348,9 +348,44 @@ with case("land-trusted-path"):  # it lands as without the setting: alone, by a 
     some("land-trusted-path", 1)
     change("round/two", "origin/next", ".github/workflows/ci.yml")
     p = land()
+    (OUT / "merged.json").unlink()  # the next PR has the same number here
     q = land()
     check("land-trusted-path", in_next("one") and has_round("two") and len(rows("gate")) == 2
           and len(merges()) == 1 and human_label(), p.stdout + p.stderr + q.stdout + q.stderr)
+
+with case("land-blocked"):  # round one waits for its protected PR: the other one lands
+    some("land-blocked")
+    edit_fixture(prs=[pr_into("one")])
+    p = land()
+    check("land-blocked", in_next("two") and has_round() and len(rows("gate")) == 1 and len(asks(20)[0]) == 1,
+          p.stdout + p.stderr)
+    p = land(now=True)
+    check("land-blocked-waits", in_next("two") and len(rows("gate")) == 1, p.stdout + p.stderr)
+    edit_fixture(prs=[])
+    p = land(now=True)
+    check("land-blocked-ends", in_next("one", "two"), p.stdout + p.stderr)
+
+with case("land-blocked-in-gate"):  # it opens during the gate: the rest is gated again
+    some("land-blocked-in-gate")
+    edit_fixture(gate_prs=[pr_into("one")])
+    p = land()
+    check("land-blocked-in-gate", in_next("two") and has_round() and len(rows("gate")) == 2, p.stdout + p.stderr)
+
+with case("land-blocked-merged-in-gate"):  # a person merges it during the gate: round one without it must not land
+    old, _ = some("land-blocked-merged-in-gate")
+    late = change("late", old, ".github/workflows/ci.yml")
+    p = land(TEST_GATE_PERSON="late", TEST_LATE_TREE=git(BARE, "rev-parse", f"{late}^{{tree}}"))
+    check("land-blocked-merged-in-gate", in_next("two") and has_round() and len(rows("gate")) == 2, p.stdout + p.stderr)
+    (OUT / "merged.json").unlink()
+    p = land()  # its changes are a person's: it has its own gate and PR
+    check("land-blocked-merged-alone", in_next("two") and len(rows("gate")) == 3 and human_label(), p.stdout + p.stderr)
+
+for name in ("fail", "empty"):
+    with case(f"land-look-{name}"):  # no complete list of PRs: nothing lands, and the lanes work on
+        some(f"land-look-{name}", issues=[of(3, "three")])
+        p = land(TEST_FRESH=name)
+        check(f"land-look-{name}", p.returncode == 0 and in_next() and not rows("gate") and tries()["_land"]["look"][0] == 1
+              and agent_branches() == ["agent/issue-3"], p.stdout + p.stderr)
 
 with case("land-gate-edited"):  # a round that changes the gate must not stop the others
     some("land-gate-edited", 1)

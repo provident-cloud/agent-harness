@@ -225,7 +225,8 @@ class Factory:
             for n in numbers(tries.get("_needs_human")):
                 last = self.journal.last_issue.get((repo["name"], n)) or {}
                 items.append(dict(repo=repo["name"], issue=n, pr=last.get("pr"), reason=last.get("reason")))
-            for pr in numbers(list(obj(tries.get("_held")).values())):
+            blocked = [pr for prs in obj(tries.get("_blocked")).values() if isinstance(prs, list) for pr in prs]
+            for pr in numbers(list(obj(tries.get("_held")).values()) + blocked):
                 items.append(dict(repo=repo["name"], issue=None, pr=pr, reason="person_must_merge"))
         return items, unknown
 

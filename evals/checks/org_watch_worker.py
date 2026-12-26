@@ -85,6 +85,17 @@ with (out / "gh.jsonl").open("a") as f:
 with (out / "events.jsonl").open("a") as f:
     f.write(json.dumps({"tool": "gh", **row}) + "\n")
 fixture = json.loads((out / "fixture.json").read_text())
+fresh = a[:2] == ["pr", "list"] and opt("--limit") == "5000"  # the look before a decision to land
+if fresh:
+    (out / "fresh").write_text("")
+# PRs that open after the tick's first list, or during a gate.
+fixture["prs"] += fixture.get("late_prs", []) if (out / "fresh").exists() else []
+fixture["prs"] += fixture.get("gate_prs", []) if (out / "gate.jsonl").exists() else []
+if fresh and os.environ.get("TEST_FRESH") == "fail":
+    print("net/http: TLS handshake timeout", file=sys.stderr)
+    sys.exit(1)
+if fresh and os.environ.get("TEST_FRESH") == "empty":
+    sys.exit(0)
 if a[:3] == ["api", "-X", "PUT"]:  # the merge: a real one, in the bare remote
     import re, subprocess
     assert os.environ.get("GH_TOKEN") == "acme-app-token"
@@ -174,6 +185,8 @@ if a[:2] in (["issue", "list"], ["pr", "list"]):
         limit = "100"
     if a[:2] == ["pr", "list"] and "--base" in a and opt("--state") == "open":
         limit = "100" if "--head" in a else "1"
+    if fresh:
+        limit = "5000"
     if "--limit" not in a or opt("--limit") != limit:
         sys.exit(2)
 if a[:2] == ["label", "list"]:
@@ -2961,6 +2974,17 @@ try:
                 if "labels[]=agent:testing" in a or a[3].endswith("/labels/agent:testing")]
 
 
+    def fixture(**fields: object) -> None:
+        path = OUT / "fixture.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), **fields}))
+
+    def pr_into(name: str, n: int = 2, number: int = 20, path: str = ".github/workflows/ci.yml",
+                **fields: object) -> dict:
+        """An open PR of issue n into this round. It changes path."""
+        head = change(f"agent/issue-{n}", f"origin/round/{name}", path, merge=False)
+        return {"number": number, "state": "OPEN", "headRefName": f"agent/issue-{n}", "baseRefName": f"round/{name}",
+                "headRefOid": head, "mergeable": "MERGEABLE", "isDraft": False, "isCrossRepository": False, **fields}
+
     def filled(name: str, issues: list | None = None, n: int = 1, when: str = "", **kw: object) -> str:
         """round/one with n merged changes. Returns its head."""
         setup(name, issues=issues or [], **kw)
@@ -3504,6 +3528,143 @@ try:
         check("round-trusted-path-told", len(asks()[0]) == 2 and asks()[1] == 1 and "done" in tries()["_asks"]["1"],
               p.stdout + p.stderr)
 
+    # ---- a worker PR into a round that only a person may merge: the round does not land
+    for name, limits, state in (("no-work", {}, {}), ("size", {"size": 1}, {}), ("lines", {"lines": 1}, {}),
+                                ("hours", {"hours": 1}, {}), ("claim", {}, {"_landing": ["one"]}),
+                                ("red", {}, {"_rounds": {"one": {"tries": 1}}})):
+        with case(f"blocked-{name}"):
+            filled(f"blocked-{name}", when="2026-01-01T00:00:00Z")
+            fixture(prs=[pr_into("one")])
+            TRIES.write_text(json.dumps(state))
+            for _ in range(3 if name == "no-work" else 1):
+                p = rounds(limits=limits, HARNESS_NOTIFY='["acme-lead"]')
+            found, labeled = asks(20)
+            check(f"blocked-{name}", p.returncode == 0 and not rows("gate") and not merges() and has_round()
+                  and not tries().get("_landing") and tries()["_blocked"] == {"one": [20]}, p.stdout + p.stderr)
+            check(f"blocked-{name}-ask", len(found) == labeled == 1 and found[0].startswith("@acme-lead ")
+                  and "`round/one` does not land while" in found[0], str(found))
+            fixture(prs=[])  # a person closed it
+            p = rounds(limits=limits)
+            check(f"blocked-{name}-ends", len(rows("gate")) == 1 and len(merges()) == 1 and tries()["_blocked"] == {},
+                  p.stdout + p.stderr)
+
+    with case("blocked-merged"):  # its work is in the round now, so a person must also merge the round
+        filled("blocked-merged")
+        fixture(prs=[pr_into("one")])
+        p = rounds()
+        early = len(rows("gate"))
+        change("round/one", "origin/round/one", ".github/workflows/ci.yml")
+        fixture(prs=[])
+        p = rounds()
+        check("blocked-merged", early == 0 and len(rows("gate")) == 1 and not merges() and len(asks()[0]) == 1,
+              p.stdout + p.stderr)
+
+    with case("blocked-other-lands"):  # it holds no place, also with a limit of 1
+        filled("blocked-other-lands", when="2026-01-01T00:00:00Z")
+        change("round/two", "origin/next", "two.txt")
+        fixture(prs=[pr_into("one")])
+        p = rounds(limits={"active": 1})
+        check("blocked-other-lands", len(merges()) == 1 and has_round() and not has_round("two"), p.stdout + p.stderr)
+
+    with case("blocked-work-goes-on"):  # its other issues go on, also above round_size
+        filled("blocked-work-goes-on", issues=[of(3), of(4, "two")])
+        fixture(prs=[pr_into("one")])
+        p = rounds(limits={"size": 1, "active": 1})
+        check("blocked-work-goes-on", agent_branches() == ["agent/issue-3"] and len(merges()) == 1
+              and not rows("gate"), p.stdout + p.stderr)
+
+    with case("blocked-only-that-pr"):  # nothing to land yet, but people are told
+        setup("blocked-only-that-pr", issues=[of(2), of(4, "two")])
+        git(BARE, "update-ref", "refs/heads/round/one", "next")
+        fixture(prs=[pr_into("one")])
+        p = rounds(limits={"active": 1})
+        check("blocked-only-that-pr", agent_branches() == ["agent/issue-4"] and len(asks(20)[0]) == 1
+              and tries()["_blocked"] == {"one": [20]}, p.stdout + p.stderr)
+
+    with case("blocked-two"):
+        filled("blocked-two")
+        both = [pr_into("one"), pr_into("one", 3, 21, "scripts/helper.sh")]
+        fixture(prs=both)
+        p = rounds()
+        first = tries()["_blocked"]
+        fixture(prs=both[1:])
+        p = rounds()
+        check("blocked-two", first == {"one": [20, 21]} and tries()["_blocked"] == {"one": [21]} and not rows("gate"),
+              p.stdout + p.stderr)
+
+    with case("blocked-conflict"):  # no agent works on it, and it holds no place
+        filled("blocked-conflict", issues=[of(2), of(4, "two")])
+        fixture(prs=[pr_into("one", mergeable="CONFLICTING")])
+        change("round/one", "origin/round/one", ".github/workflows/ci.yml", text="other\n")
+        p = rounds(limits={"active": 1}, HARNESS_WORKER_RESOLVE_CONFLICTS="1")
+        check("blocked-conflict", agent_branches() == ["agent/issue-4"] and not rows("gate"), p.stdout + p.stderr)
+
+    with case("blocked-opens-late"):  # after the tick's list of PRs, before the gate
+        filled("blocked-opens-late")
+        fixture(late_prs=[pr_into("one")])
+        p = rounds()
+        check("blocked-opens-late", p.returncode == 0 and not rows("gate") and not tries().get("_landing")
+              and len(asks(20)[0]) == 1, p.stdout + p.stderr)
+
+    with case("blocked-opens-in-gate"):  # the green gate counts for later
+        filled("blocked-opens-in-gate")
+        fixture(gate_prs=[pr_into("one")])
+        p = rounds()
+        early = (len(rows("gate")), len(merges()), len(calls("pr", "create")))
+        fixture(gate_prs=[])
+        p = rounds()
+        check("blocked-opens-in-gate", early == (1, 0, 0) and len(rows("gate")) == 1 and len(merges()) == 1,
+              f"{early} {p.stdout + p.stderr}")
+
+    with case("blocked-merged-in-gate"):  # the round without that work must not land
+        filled("blocked-merged-in-gate")
+        late = change("late", "origin/round/one", ".github/workflows/ci.yml")
+        p = rounds(TEST_GATE_PERSON="late", TEST_LATE_TREE=git(BARE, "rev-parse", f"{late}^{{tree}}"))
+        check("blocked-merged-in-gate", not merges() and has_round(), p.stdout + p.stderr)
+
+    for name in ("fail", "empty"):  # no complete list: nothing lands, and other work goes on
+        with case(f"blocked-look-{name}"):
+            filled(f"blocked-look-{name}", issues=[of(4, "two")])
+            p = rounds(limits={"active": 2}, TEST_FRESH=name)
+            check(f"blocked-look-{name}", p.returncode == 0 and not rows("gate") and "could not read the open PRs" in p.stderr
+                  and agent_branches() == ["agent/issue-4"] and not tries().get("_landing"), p.stdout + p.stderr)
+
+    with case("blocked-unread"):  # the files of one PR cannot be read
+        filled("blocked-unread")
+        fixture(prs=[pr_into("one", headRefOid="1" * 40)])
+        p = rounds()
+        early = (asks(20), list(tries()["_unread"]))
+        TRIES.write_text(json.dumps({**tries(), "_unread": {"20": time.time() - 3700}}))
+        for _ in range(2):
+            p = rounds()
+        check("blocked-unread", early == (([], 0), ["20"]) and not rows("gate") and len(asks(20)[0]) == 1
+              and "cannot read" in asks(20)[0][0], f"{early} {p.stdout + p.stderr}")
+
+    with case("blocked-open-lock"):  # a run merges a round now: the PR opens in a later tick
+        setup("blocked-open-lock", issues=[of(1)])
+        (OUT / "token").write_text("acme-app-token")
+        env = tick_env(**{"HARNESS_POLICY": json.dumps({**POLICY, "worker": {
+            "kind": "standard", "gate": "scripts/gate.sh", "check": "scripts/check.sh",
+            "rounds": "required"}}), "HARNESS_AUTO_MERGE": AUTO, "AGENT_WORKER_MERGE_WAIT": "0"})
+        with (TRIES.parent / "agent-open-pr.lock").open("a") as held_lock:
+            fcntl.flock(held_lock, fcntl.LOCK_EX)
+            p = run_patched("w.LAND_WAIT = 1", env)
+            take_works()
+        early = (pushed(), calls("pr", "create"))
+        p = rounds()
+        check("blocked-open-lock", early == (True, []) and len(calls("pr", "create")) == 1, p.stdout + p.stderr)
+
+    with case("blocked-land-lock"):  # a lane opens a PR now: the round does not land in that time
+        filled("blocked-land-lock")
+        (OUT / "token").write_text("acme-app-token")
+        env = tick_env(**{"HARNESS_POLICY": json.dumps({**POLICY, "worker": {
+            "kind": "standard", "gate": "scripts/gate.sh", "check": "scripts/check.sh",
+            "rounds": "required"}}), "HARNESS_AUTO_MERGE": AUTO, "AGENT_WORKER_MERGE_WAIT": "0"})
+        with (TRIES.parent / "agent-open-pr.lock").open("a") as held_lock:
+            fcntl.flock(held_lock, fcntl.LOCK_EX)
+            p = run_patched("w.LAND_WAIT = 1", env)
+        check("blocked-land-lock", len(rows("gate")) == 1 and not merges(), p.stdout + p.stderr)
+
     with case("round-name-again"):  # a landed branch that was kept moves up to the base
         setup("round-name-again", issues=[of(1)])
         git(BARE, "update-ref", "refs/heads/round/one", "next")
@@ -3584,10 +3745,8 @@ try:
         check("round-gate-status", [s["sha"] for s in commit_statuses()] == [head], p.stderr)
 
     with case("round-keeps-branch-of-open-pr"):
-        filled("round-keeps-branch-of-open-pr", issues=[of(1, labels=("agent:needs-human",))],
-               prs=[{"number": 9, "headRefName": "agent/issue-1", "baseRefName": "round/one",
-                     "state": "OPEN", "mergeable": "MERGEABLE", "isDraft": False,
-                     "isCrossRepository": False}])
+        filled("round-keeps-branch-of-open-pr", issues=[of(1, labels=("agent:needs-human",))])
+        fixture(prs=[pr_into("one", 1, 9, "plain.txt")])
         p = rounds()
         check("round-keeps-branch-of-open-pr", len(merges()) == 1 and has_round(), p.stdout + p.stderr)
 

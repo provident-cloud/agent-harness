@@ -352,6 +352,12 @@ try:
     check("lanes-second-tick-quiet", json.loads(p.stdout or "{}").get("watches") == {"beta": "capped"},
           p.stdout[-300:])
     p = run(str(ROOT / "bin" / "org-watch"), "status")
+    tries_file = WS / "alpha" / ".git" / "agent-tries.json"
+    tries_file.write_text(json.dumps({"_held": {"north": 5}, "_blocked": {"south": [6, 7]}}))
+    q = run(str(ROOT / "bin" / "org-watch"), "status")
+    tries_file.unlink()
+    check("status-shows-rounds", all(f"build round {name} waits for a person (PR #{pr})" in q.stdout + q.stderr
+                                     for name, pr in (("north", 5), ("south", 6), ("south", 7))), q.stderr[-400:])
     check("status-shows-lanes", "lanes 0,1" in p.stdout + p.stderr, (p.stdout + p.stderr)[-400:])
     # The main watch is gone and its install fails: the lanes stay, and they keep the repo's place.
     alpha_watch = AGENTS / "local.agent-harness.watch.alpha.plist"

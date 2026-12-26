@@ -127,8 +127,9 @@ collector and the settings. Times are ISO 8601 with an offset.
   `state_error`, `repo_held`, `people_unknown`, `stale_watch`, `usage_pause`, `unknown_cost` or
   `budget_off`. `unknown_cost` is for the 7 days. Something that is not known gets an item: with no
   item the page says that all is well.
-- `needs_person` comes from two keys of a repo's `agent-tries.json`, which the worker writes at each
-  tick: `_needs_human` (numbers of the open issues with the label) and `_held` (round -> PR). Without
+- `needs_person` comes from three keys of a repo's `agent-tries.json`, which the worker writes at each
+  tick: `_needs_human` (numbers of the open issues with the label), `_held` (round -> its own PR) and
+  `_blocked` (round -> the open PRs into it that change protected files). Without
   the first key the repo is in `people_unknown`.
 - `finished` comes from `agent-finished.json` next to it, which the worker's housekeeping keeps:
   `{"v": 1, "merged": {"<pr>": [<issue>, "<merged at>"]}, "closed": {"<issue>": "<closed at>"},

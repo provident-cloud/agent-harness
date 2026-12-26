@@ -511,6 +511,23 @@ restart does not lose them. The worker looks at them on each tick.
    merges `next` in and runs the gate once.
 4. The gate is green. The round merges into `next`, and its branch is deleted.
 
+**A PR that only a person may merge.** A worker PR into a round that changes the trust surface or
+`.github/` waits for a person ([auto-merge](#auto-merge)). While it is open, its round does not start
+its gate and does not land, also when the round is due or old. So the work does not miss its round.
+
+- Each tick looks at the files of the open worker PRs into the rounds. This includes a draft, and a PR
+  that was open before this rule. The label does not decide: if you remove it, the round still waits.
+- To let the round go on, merge the PR, or close it to land the round without it. There is no time limit.
+  The comment on the PR says this and mentions `notify`. `bin/org-watch status` shows each such PR.
+- The other issues of the round go on, also above `round_size`. When none is left that can run, the round
+  uses no place of `max_active_rounds`. The other rounds land.
+- The worker does not resolve a conflict in such a PR.
+- The worker reads the list of open PRs again before the gate and before the merge. If GitHub does not
+  answer, or the list is not complete (5000 open PRs or more), nothing lands and a later tick looks again.
+  If the files of one PR cannot be read for an hour, the worker asks a person on that PR.
+- Limit: if a person opens or reopens such a PR in the seconds between the last look and the merge, the
+  round can land without it. PRs that the worker opens wait for that merge.
+
 **Red round.** If the gate fails, one fix agent gets the log and the history of
 the round. Then the gate runs again. If the agent changes nothing (it found a flaky
 test, for example), the gate does not run again on the same code: a person must act at
@@ -570,6 +587,7 @@ org_watch:
 | The base branch moves all the time, or GitHub refuses the merge 3 times | An alert issue. |
 | A step of the landing fails, for example a refused push | The landing pauses for 10 minutes and the lanes do other work. After 3 failures in a row the worker opens an alert issue. |
 | The worker cannot look for a landing | The lanes do other work and look again. After 3 failures in a row, at least 10 minutes apart, the worker opens an alert issue. |
+| A PR that only a person may merge is open into a round | That round is not in the landing. If the PR opens, or a person merges it, during the gate, the round is taken out, and the others need one more gate. It can join the next landing. |
 | A round changes the trust surface, `.github/` or the gate script | It does not land with others. It has its own gate and PR, as without this setting. |
 
 One landing runs at most 5 full gates, plus those that time out. The worker does not run the gate again on
@@ -597,7 +615,8 @@ To stop one landing, stop the worker: the next run goes on with the same rounds.
 - A `round/` branch with no worker PR in it belongs to a person. The worker does
   not merge or delete it.
 - A PR that changes the trust surface or `.github/` needs a person, both into the
-  round and from the round into the base branch.
+  round and from the round into the base branch. Until the first is done, the round
+  does not land.
 
 **Turn it on**, in this order:
 
