@@ -2077,8 +2077,18 @@ def merge_blocked(n: str, number: int, head: str | None, base: str) -> Stop | No
 def trusted_files(changes: str, auto: dict, *more: str) -> list[str]:
     """The files that only a person may merge (and those in more) in `changes`: a git range."""
     # --no-renames: a file moved out of a trusted path counts too.
-    changed = run("git", "diff", "--name-only", "--no-renames", "-z", changes).stdout
-    return [f for f in changed.split("\0") if f and (
+    return only_trusted(run("git", "diff", "--name-only", "--no-renames", "-z", changes).stdout, auto, *more)
+
+
+def ever_trusted(auto: dict, *commits: str) -> list[str]:
+    """As trusted_files, for each commit by itself: also a change that a later commit takes back.
+    For a merge commit, -c gives what is different from all its parents: what the merge itself changed."""
+    return only_trusted(run("git", "log", "-c", "--name-only", "--no-renames", "-z", "--format=",
+                            *commits).stdout, auto)
+
+
+def only_trusted(names: str, auto: dict, *more: str) -> list[str]:
+    return [f for f in names.split("\0") if f and (
         f.startswith(".github/") or f in more
         or trusted_path(f, auto["worker_script"], auto["enablement_file"]))]
 
@@ -3344,8 +3354,9 @@ class Landing:
                 print(f"round {name}: a person took it out of this landing")
                 continue
             # The second: a person merged such a PR into the round after this landing took it. Without
-            # that work it must not land. Other late work just waits for the next landing.
-            if name in self.rounds.blocked or trusted_files(f"{tip}..{ref}", self.auto):
+            # that work it must not land. Each commit counts: a later one can take back only the
+            # protected file. Other late work just waits for the next landing.
+            if name in self.rounds.blocked or ever_trusted(self.auto, f"{tip}..{ref}", f"^origin/{self.land}"):
                 print(f"round {name}: not in this landing; it waits for work that a person must merge")
                 continue
             found.append((name, tip))

@@ -380,6 +380,15 @@ with case("land-blocked-merged-in-gate"):  # a person merges it during the gate:
     p = land()  # its changes are a person's: it has its own gate and PR
     check("land-blocked-merged-alone", in_next("two") and len(rows("gate")) == 3 and human_label(), p.stdout + p.stderr)
 
+with case("land-blocked-put-back"):  # the same, and then only the protected file is put back
+    old, _ = some("land-blocked-put-back")
+    change("late", old, ".github/workflows/ci.yml", merge=False)
+    late = change("late", "origin/late", "source.txt", merge=False)
+    then = change("then", old, "source.txt", merge=False)
+    p = land(TEST_GATE_PERSON="late", TEST_LATE_TREE=git(BARE, "rev-parse", f"{late}^{{tree}}"),
+             TEST_LATE_THEN=git(BARE, "rev-parse", f"{then}^{{tree}}"))
+    check("land-blocked-put-back", in_next("two") and has_round(), p.stdout + p.stderr)
+
 for name in ("fail", "empty"):
     with case(f"land-look-{name}"):  # no complete list of PRs: nothing lands, and the lanes work on
         some(f"land-look-{name}", issues=[of(3, "three")])
