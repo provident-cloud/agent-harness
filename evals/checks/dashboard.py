@@ -241,6 +241,9 @@ def broken_state(d, factory, root: Path, tmp: Path) -> None:
     for text in ("[", '{"_needs_human": 7}', '{"_needs_human": {"a": 1}}', "[" * 100000):
         tries.write_text(text)
         expect("people_unknown" in kinds(), f"bad tries are not known, not empty ({text[:24]})")
+    tries.write_text('{"_needs_human": [], "_blocked": {"north": [5, 6], "south": 7}}')
+    expect([i["pr"] for a in factory.build(NOW)["attention"] if a["kind"] == "needs_person" for i in a["items"]
+            if i["repo"] == "orders-api"] == [5, 6], "each protected pull request into a round is shown")
     tries.write_text('{"_needs_human": [], "_held": [5]}')
     expect(kinds().count("needs_person") == 1, "an odd _held breaks nothing", kinds())
     tries.unlink()

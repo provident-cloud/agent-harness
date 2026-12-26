@@ -69,7 +69,7 @@ The run itself:
     most rounds that can be active together. With worker.land_hours also land:
     the hours between two landings of all complete rounds;
   * HARNESS_NOTIFY (standard worker, only with worker.notify): a JSON list of
-    GitHub logins that a stopped build round mentions;
+    GitHub logins that the worker mentions when a person must act;
   * HARNESS_RUN_STATUS_FILE (standard worker only): var/org-watch/run-status/
     <run_id>.json, where the worker keeps its issue and phase for bin/agents.
     For bin/agents, and for `work` on the `ran` row: what the run did

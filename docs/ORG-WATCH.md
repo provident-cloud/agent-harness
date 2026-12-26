@@ -291,6 +291,13 @@ repos), passes the same budget check, and writes its own journal row with
 against `max_managed_watches`. `bin/org-watch status` shows `lanes 0,1` and one
 `RUNNING` entry for each lane that runs.
 
+To remove a lane job stops its run. So a lane of a trusted repo that is above the
+limit stays until its run ends; a later tick removes it. A run that starts in the
+same second as the removal can still be stopped. If the repo's own watch is missing
+and its install fails, its lanes stay as they are, the repo keeps its place under
+`max_managed_watches`, and the next tick tries the install again. A repo that is no
+longer trusted loses its watch and all lanes at once, also lanes that run.
+
 Every lane polls GitHub, also when it is idle, and an idle poll holds a slot for
 some seconds. With many lanes, raise `worker.interval` and set
 `max_concurrent_ticks` above the number of workers you want. The App has an
@@ -406,10 +413,16 @@ PRs from before that, and PRs with a person's commits, wait for a person.
 
 | A person merges when | What the worker does |
 |---|---|
-| The PR changes the trust surface (key 2) or `.github/` | Comments on the PR once |
+| The PR changes the trust surface (key 2) or `.github/` | Adds `agent:needs-human` to the PR and comments once |
 | The PR is a draft, a reviewer requested changes, or the PR or its issue has `agent:needs-human` | Leaves it. It continues when you remove the hold. |
 | The gate fails with the base merged in, but passes on the base alone | Comments, and adds `agent:needs-human` to the issue. Remove the label to try again. |
 | Three merge runs fail | The same |
+
+**To tell people**, set `org_watch.worker.notify: [login]`. The comment on a PR that changes
+the trust surface then mentions each login. If GitHub does not take the label or the comment,
+the next tick tries again. It looks at the comments first, so that nobody is told two times. If you
+remove the label, the worker does not add it again, and the PR still waits for a person. This is also
+so for a round's own PR. If you close that one, the worker opens a new PR for the round.
 
 **If the base fails its own gate**, auto-merge stops until the base moves, and
 the worker comments on the PR. A PR that passed on that same commit still merges,
@@ -500,6 +513,25 @@ restart does not lose them. The worker looks at them on each tick.
    merges `next` in and runs the gate once.
 4. The gate is green. The round merges into `next`, and its branch is deleted.
 
+**A PR that only a person may merge.** A worker PR into a round that changes the trust surface or
+`.github/` waits for a person ([auto-merge](#auto-merge)). While it is open, its round does not start
+its gate and does not land, also when the round is due or old. So the work does not miss its round.
+
+- Each tick looks at the files of the open worker PRs into the rounds. This includes a draft, and a PR
+  that was open before this rule. The label does not decide: if you remove it, the round still waits.
+- To let the round go on, merge the PR, or close it to land the round without it. There is no time limit.
+  The comment on the PR says this and mentions `notify`. `bin/org-watch status` shows each such PR.
+- The other issues of the round go on, also above `round_size`. When none is left that can run, the round
+  uses no place of `max_active_rounds`. The other rounds land.
+- With `resolve_conflicts`, an agent still resolves a conflict in such a PR. A person merges it. While
+  that work can run, the round can use a place.
+- The worker reads the list of open PRs again before the gate and before the merge. If GitHub does not
+  answer, or the list is not complete (5000 open PRs or more), nothing lands and a later tick looks again.
+  If the files of one PR cannot be read for an hour, the worker asks a person on that PR.
+- Limit: if a person opens or reopens such a PR in the seconds between the last look and the merge, the
+  round can land without it. The worker opens no PR into a round and pushes to none in that time. GitHub
+  can also show a new PR or a push some seconds late in its list.
+
 **Red round.** If the gate fails, one fix agent gets the log and the history of
 the round. Then the gate runs again. If the agent changes nothing (it found a flaky
 test, for example), the gate does not run again on the same code: a person must act at
@@ -559,6 +591,7 @@ org_watch:
 | The base branch moves all the time, or GitHub refuses the merge 3 times | An alert issue. |
 | A step of the landing fails, for example a refused push | The landing pauses for 10 minutes and the lanes do other work. After 3 failures in a row the worker opens an alert issue. |
 | The worker cannot look for a landing | The lanes do other work and look again. After 3 failures in a row, at least 10 minutes apart, the worker opens an alert issue. |
+| A PR that only a person may merge is open into a round | That round is not in the landing. If the PR opens, or a person merges it, during the gate, the round is taken out, and the others need one more gate. A merge of the base branch into the round that brings such a file does the same. It can join the next landing. |
 | A round changes the trust surface, `.github/` or the gate script | It does not land with others. It has its own gate and PR, as without this setting. |
 
 One landing runs at most 5 full gates, plus those that time out. The worker does not run the gate again on
@@ -586,7 +619,8 @@ To stop one landing, stop the worker: the next run goes on with the same rounds.
 - A `round/` branch with no worker PR in it belongs to a person. The worker does
   not merge or delete it.
 - A PR that changes the trust surface or `.github/` needs a person, both into the
-  round and from the round into the base branch.
+  round and from the round into the base branch. Until the first is done, the round
+  does not land.
 
 **Turn it on**, in this order:
 
@@ -925,7 +959,8 @@ Checkouts and worktrees stay for review.
 | `agent:running` stays after a worker stops | The final label edit may have failed. | The next tick checks whether the run finished. See [What the issue shows](#what-the-issue-shows). |
 | The status comment says the commit status `gate` was not posted (HTTP 403). | The App has no Commit statuses permission, so approve to merge does not fire. | Give the App Commit statuses read and write. Accept the change on the installation. |
 | `another worker is running` | Another run of the same lane holds its lock (`agent-worker.lock`, or `agent-worker-laneN.lock`) in git's common directory. | Wait for that run to end. |
-| Ticks defer with `lane N is off` | The lane's job exists, but the repo has fewer lanes now. | Nothing: the next `bin/org-watch` tick removes the job. |
+| Ticks defer with `lane N is off` | The lane's job exists, but the repo has fewer lanes now. | Nothing: a `bin/org-watch` tick removes the job when no run is active in it. |
+| `watch install failed` in each tick | The text after it is the end of the error, for example of the claude probe. | Fix that cause. The lanes work on, and each tick tries again. |
 | `issue #N: skipped; another worker has it` | A run in another lane holds the claim on that issue. | Nothing: this run takes the next issue. |
 
 ## Limits

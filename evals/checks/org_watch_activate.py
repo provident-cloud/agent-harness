@@ -59,7 +59,8 @@ FAKE_LAUNCHCTL = r'''#!/bin/sh
 case "$1" in
   print) [ -e "$LOADED/${2##*/}" ] && exit 0 || exit 113 ;;
   bootout) rm -f "$LOADED/${2##*/}"; exit 0 ;;
-  bootstrap) touch "$LOADED/$(basename "$3" .plist)"; exit 0 ;;
+  bootstrap) case "$3" in *"${FAIL_BOOTSTRAP:-/none/}"*) exit 5 ;; esac
+    touch "$LOADED/$(basename "$3" .plist)"; exit 0 ;;
 esac
 exit 0
 '''
@@ -120,8 +121,10 @@ def env() -> dict:
     return e
 
 
-def run(*argv: str) -> subprocess.CompletedProcess:
-    return subprocess.run(list(argv), env=env(), capture_output=True, text=True, timeout=300)
+def run(*argv: str, **extra: str) -> subprocess.CompletedProcess:
+    # Text on stdin: a program that the scripts start must not read it.
+    return subprocess.run(list(argv), env={**env(), **extra}, input="acme input\n", capture_output=True,
+                          text=True, timeout=300)
 
 
 def g(repo: Path, *args: str) -> str:
@@ -238,6 +241,27 @@ try:
           f"{args} {p.stderr[-300:]}")
     run(str(ROOT / "bin" / "issue-watch"), "uninstall", "--name", "plain")
 
+    # The claude probe: only stdout is the answer, and all of it must be good.
+    claude = HOME / ".local" / "bin" / "claude"
+    plain_plist = AGENTS / "local.agent-harness.watch.plain.plist"
+    good = '{"is_error": false, "result": "PROBE-OK"}'
+    login = '{"is_error": true, "result": "Not logged in", "total_cost_usd": 0}'
+    for name, body, works, needle in (
+            ("warning", f"echo 'acme warning' >&2; echo '{good}'", True, ""),
+            ("stdin", f"[ -z \"$(cat)\" ] && echo '{good}'", True, ""),
+            ("login", f"echo 'acme warning' >&2; echo '{login}'", False, "claude reports 'Not logged in'"),
+            ("broken", "echo 'acme reason' >&2; echo oops", False, "acme reason"),
+            ("exit", f"echo '{good}'; exit 3", False, "exit 3"),
+            ("empty", "echo '{}'", False, "claude probe failed")):
+        claude.write_text(f"#!/bin/sh\n{body}\n")
+        p = run(str(ROOT / "bin" / "issue-watch"), "install", "--repo", str(plain))
+        check(f"probe-{name}", (p.returncode == 0) == works and plain_plist.exists() == works
+              and needle in p.stderr, p.stderr[-300:])
+        run(str(ROOT / "bin" / "issue-watch"), "uninstall", "--name", "plain")
+    claude.write_text(FAKE_CLAUDE)
+    p = run(str(ROOT / "bin" / "issue-watch"), "install", "--repo", str(plain), FAIL_BOOTSTRAP="watch.plain.")
+    check("failed-bootstrap-leaves-no-plist", p.returncode != 0 and not plain_plist.exists(), p.stderr[-300:])
+
     standard_repo = WS / "standard"
     standard_repo.mkdir()
     p = run(str(ROOT / "bin" / "issue-watch"), "install", "--repo", str(standard_repo),
@@ -328,8 +352,73 @@ try:
     check("lanes-second-tick-quiet", json.loads(p.stdout or "{}").get("watches") == {"beta": "capped"},
           p.stdout[-300:])
     p = run(str(ROOT / "bin" / "org-watch"), "status")
+    tries_file = WS / "alpha" / ".git" / "agent-tries.json"
+    tries_file.write_text(json.dumps({"_held": {"north": 5}, "_blocked": {"south": [6, 7]}}))
+    q = run(str(ROOT / "bin" / "org-watch"), "status")
+    tries_file.unlink()
+    check("status-shows-rounds", all(f"build round {name} waits for a person (PR #{pr})" in q.stdout + q.stderr
+                                     for name, pr in (("north", 5), ("south", 6), ("south", 7))), q.stderr[-400:])
     check("status-shows-lanes", "lanes 0,1" in p.stdout + p.stderr, (p.stdout + p.stderr)[-400:])
+    # The main watch is gone and its install fails: the lanes stay, and they keep the repo's place.
+    alpha_watch = AGENTS / "local.agent-harness.watch.alpha.plist"
+    run(str(ROOT / "bin" / "issue-watch"), "uninstall", "--name", "alpha")
+    p = run(str(ROOT / "bin" / "org-watch"), "tick", "--json", FAIL_BOOTSTRAP="watch.alpha.plist")
+    w = json.loads(p.stdout or "{}").get("watches", {})
+    check("failed-install-keeps-lanes", w == {"alpha": "install-failed", "beta": "capped"} and lane.exists()
+          and (LOADED / "local.agent-harness.watch.alpha+lane1").exists() and not alpha_watch.exists(),
+          f"{w} {p.stderr[-400:]}")
+    aaa = {**beta, "name": "aaa"}  # its name comes first: it must not take the place of alpha
+    write_state([alpha, aaa])
+    from unittest.mock import patch
+    ow = load_org_watch()
+    with patch.dict(os.environ, {**env(), "FAIL_BOOTSTRAP": "watch.alpha.plist"}):
+        w = ow.reconcile_watches(ow.h.org_watch_settings(), {"repos": {"1": alpha, "2": aaa}}, False)
+    check("failed-install-keeps-place", w == {"aaa": "capped", "alpha": "install-failed"} and lane.exists(), str(w))
+    write_state([alpha, beta])
+    p = run(str(ROOT / "bin" / "org-watch"), "tick", "--json")
+    w = json.loads(p.stdout or "{}").get("watches", {})
+    check("failed-install-tried-again", w == {"alpha": "installed", "beta": "capped"} and alpha_watch.exists()
+          and lane.exists(), f"{w} {p.stderr[-300:]}")
+    # A busy lane above the limit stays until its run ends.
     cfg.write_text(plain_cfg)
+    record = ORG / "running" / "alpha+lane1.json"
+    record.parent.mkdir(exist_ok=True)
+    record.write_text(json.dumps({"pid": os.getpid(), "repo": "alpha", "lane": 1,
+                                  "lstart": ow.process_start(os.getpid())}))
+    p = run(str(ROOT / "bin" / "org-watch"), "tick", "--json")
+    w = json.loads(p.stdout or "{}").get("watches", {})
+    check("busy-lane-stays", w.get("alpha+lane1") == "busy" and lane.exists(), f"{w} {p.stderr[-300:]}")
+    with patch.dict(os.environ, env()):  # no longer trusted: all watches go, also a busy lane
+        w = ow.reconcile_watches(ow.h.org_watch_settings(), {"repos": {"1": {**alpha, "state": "pending"}}}, True)
+    check("untrusted-loses-busy-lane", w == {"alpha": "would-remove", "alpha+lane1": "would-remove"}, str(w))
+    # An install that does not answer: the watches of an untrusted repo are gone before it, and the
+    # next repo gets its turn. The plist goes only if this install made it and it is not loaded.
+    real, order = subprocess.run, []
+    left = {k: AGENTS / f"local.agent-harness.watch.new{k}.plist" for k in (1, 2, 3)}
+    left[2].write_text("made by hand")
+    def slow(argv, **kw):
+        if "issue-watch" in str(argv[0]):
+            order.append((argv[1], argv[argv.index("--name") + 1]))
+            if order[-1] in (("install", "new1"), ("install", "new2"), ("install", "new3")):
+                if order[-1][1] != "new2":
+                    (AGENTS / f"local.agent-harness.watch.{order[-1][1]}.plist").write_text("watch-tick")
+                raise subprocess.TimeoutExpired(argv, 300)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[1:2] == ["print"] and argv[-1].endswith("watch.new3"):
+            raise subprocess.TimeoutExpired(argv, 60)
+        return real(argv, **kw)
+    cfg.write_text(plain_cfg.replace("max_managed_watches: 1", "max_managed_watches: 5"))
+    with patch.dict(os.environ, env()), patch.object(ow.subprocess, "run", slow):
+        w = ow.reconcile_watches(ow.h.org_watch_settings(), {"repos": {
+            "0": {**alpha, "state": "pending"}, **{k: {**alpha, "name": f"new{k}"} for k in (1, 2, 3, 4)}}}, False)
+    cfg.write_text(plain_cfg)
+    check("install-timeout", order == [("uninstall", "alpha"), ("uninstall", "alpha+lane1"),
+                                       *(("install", f"new{k}") for k in (1, 2, 3, 4))]
+          and [w.get(f"new{k}") for k in (1, 2, 3, 4)] == ["install-failed"] * 3 + ["installed"], f"{order} {w}")
+    check("install-timeout-plist", [k for k in left if left[k].exists()] == [2, 3])
+    for path in left.values():
+        path.unlink(missing_ok=True)
+    record.unlink()
     p = run(str(ROOT / "bin" / "org-watch"), "tick", "--json")
     w = json.loads(p.stdout or "{}").get("watches", {})
     check("lanes-removed-when-cap-drops", w.get("alpha+lane1") == "removed" and not lane.exists()
@@ -340,8 +429,6 @@ try:
     check("revoked-loses-watch", w.get("alpha") == "removed" and w.get("beta") == "installed"
           and not (AGENTS / "local.agent-harness.watch.alpha.plist").exists(), f"{w} {p.stderr[-300:]}")
 
-    from unittest.mock import patch
-    ow = load_org_watch()
     bad = {**alpha, "name": "bad", "key1": {"ok": True, "policy": {"worker": []}}}
     with patch.dict(os.environ, env()):
         w = ow.reconcile_watches(ow.h.org_watch_settings(), {"repos": {"bad": bad}}, True)

@@ -221,19 +221,27 @@ cmd_install() {
 
   # Probe 2: THE important one (trap 1). A missing USER here is a $0 is_error
   # no-op that looks exactly like success, so catch it now, once, loudly.
-  local probe out
-  probe="$(probe_env "$path_value" claude -p "Reply with exactly: PROBE-OK" --output-format json 2>&1 || true)"
+  # stderr stays apart: one warning line there must not spoil the JSON.
+  local probe out errors code=0
+  errors="$(mktemp)" || die "cannot make a temporary file"
+  probe="$(probe_env "$path_value" claude -p "Reply with exactly: PROBE-OK" --output-format json \
+    < /dev/null 2> "$errors")" || code=$?
   out="$(printf '%s' "$probe" | /usr/bin/python3 -c 'import json,sys
+code = sys.argv[1]
 try:
-    d=json.load(sys.stdin); print(("ERR:" if d.get("is_error") else "OK:")+str(d.get("result"))[:120])
-except Exception: print("ERR:unparseable output")' 2>/dev/null || echo "ERR:probe failed")"
+    d=json.load(sys.stdin); said=str(d.get("result"))[:120]
+    good = code == "0" and not d.get("is_error") and "PROBE-OK" in said
+    print("OK:" if good else "ERR:exit %s, answer: %s" % (code, said))
+except Exception: print("ERR:exit %s, unparseable output" % code)' "$code" 2>/dev/null || echo "ERR:probe failed")"
+  errors="$(tail -c 200 "$errors"; rm -f "$errors")"
   case "$out" in
     OK:*) ok "claude authenticates under a launchd-shaped environment" ;;
     *"Not logged in"*)
       die "claude reports 'Not logged in' in a launchd-shaped environment.
      This is the USER trap -- see this script's header. If USER is present and it
      still fails, run \`claude\` once interactively to refresh credentials." ;;
-    *) die "claude probe failed: ${out#ERR:}" ;;
+    *) die "claude probe failed: ${out#ERR:}${errors:+
+     stderr: $errors}" ;;
   esac
 
   mkdir -p "$AGENTS_DIR" "$repo/.claude/dev-loop/log"
@@ -270,7 +278,8 @@ except Exception: print("ERR:unparseable output")' 2>/dev/null || echo "ERR:prob
       -e "s|__LOG_FILE__|$log_file|g" \
       -e "s|__PROCESS_TYPE__|$process_type|g" \
       "$TEMPLATE" > "$target"
-  plutil -lint "$target" >/dev/null || die "generated plist is invalid: $target"
+  # A plist that did not load must not stay: org watch takes a plist for an installed watch.
+  plutil -lint "$target" >/dev/null || { rm -f "$target"; die "generated plist is invalid: $target"; }
   ok "wrote $target"
   if [ "$script" = @standard ]; then
     dim "interval ${interval}s  script @standard (bin/agent-worker)"
@@ -282,7 +291,7 @@ except Exception: print("ERR:unparseable output")' 2>/dev/null || echo "ERR:prob
   # nothing has it open. The script's own watch.log is the one it can prune.
   : > "$repo/.claude/dev-loop/log/$log_file" 2>/dev/null || true
 
-  launchctl bootstrap "$DOMAIN" "$target" || die "launchctl bootstrap failed"
+  launchctl bootstrap "$DOMAIN" "$target" || { rm -f "$target"; die "launchctl bootstrap failed; removed $target"; }
   ok "loaded $(label_for "$name")"
   dim "RunAtLoad fires one tick now; watch it with: bin/issue-watch logs --name $name"
 }
