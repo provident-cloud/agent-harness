@@ -148,14 +148,33 @@ checks:
       be minted.
     timeout: 600
 
-  - id: org-watch-worker
-    run: python3 -I "$HARNESS_ROOT/evals/checks/org_watch_worker.py"
+  - id: worker-shards
+    run: uv run --quiet --with pyyaml python -I "$HARNESS_ROOT/evals/checks/worker_shards.py"
     trap: >
+      A part of the org-watch-worker cases, or a whole check, runs in no CI job,
+      and CI is green.
+    timeout: 60
+
+  # One check in parts: each runs every third case. More cases: add a part here and
+  # in .github/workflows/checks.yml.
+  - id: org-watch-worker-0
+    run: WORKER_CHECK_SHARD=0/3 python3 -I "$HARNESS_ROOT/evals/checks/org_watch_worker.py"
+    trap: &worker-trap >
       The standard worker edits the user's checkout, takes an ineligible
       issue, pushes a failed gate or an empty change, opens a PR against the
       wrong base, hides an unknown cost, or leaves its worktree behind. With
       auto-merge on, it merges a commit that the gate did not pass on the
       current base, a PR that a person holds, or a change to trusted files.
+    timeout: 600
+
+  - id: org-watch-worker-1
+    run: WORKER_CHECK_SHARD=1/3 python3 -I "$HARNESS_ROOT/evals/checks/org_watch_worker.py"
+    trap: *worker-trap
+    timeout: 600
+
+  - id: org-watch-worker-2
+    run: WORKER_CHECK_SHARD=2/3 python3 -I "$HARNESS_ROOT/evals/checks/org_watch_worker.py"
+    trap: *worker-trap
     timeout: 600
 
   - id: org-watch-landing

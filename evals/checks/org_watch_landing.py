@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """`bin/agent-worker` with worker.land_hours: the build rounds land together (class Landing).
 
-Its own check, because org_watch_worker.py is near its time limit. The fake remote, gh, claude and
+Its own check, because org_watch_worker.py is slow already. The fake remote, gh, claude and
 gate are the ones in that file: started here, it runs that file, which then runs the cases below.
 Exit 0 pass, 1 fail, 77 when uv or git is unavailable.
 """

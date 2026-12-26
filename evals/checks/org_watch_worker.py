@@ -29,13 +29,17 @@ if any(shutil.which(t) is None for t in ("uv", "git")):
     sys.exit(77)
 
 FAILS: list[str] = []
-# "K/N" runs only every Nth case, from K (0 to N-1): start N processes to save time.
+# "K/N" runs only every Nth case, from K (0 to N-1). evals/checks.yaml has one check for each K,
+# because all cases together are too slow for one check. worker_shards.py looks for a missing K.
 # WORKER_CHECK_ONLY: a regular expression; runs only the cases whose name matches.
 ONLY = os.environ.get("WORKER_CHECK_ONLY", "")
 # A file with more cases, named land-*: then only those run. See org_watch_landing.py.
 EXTRA = os.environ.get("WORKER_CHECK_EXTRA", "")
 SHARD, SHARDS = (int(x) for x in os.environ.get("WORKER_CHECK_SHARD", "0/1").split("/"))
-CASES = 0
+if not 0 <= SHARD < SHARDS:
+    sys.exit("org-watch-worker: bad WORKER_CHECK_SHARD")
+CASES: list[str] = []  # all of them, also those of another shard
+RAN = 0
 TMP = Path(tempfile.mkdtemp()).resolve()
 FAKEBIN, SEED = TMP / "fakebin", TMP / "seed"
 OUT = TMP  # setup() sets it for each case; a case with no setup() has no records.
@@ -597,7 +601,6 @@ MORE_ENDS = {
     "round-red-on-old-base": ["round: deferred/base_moved", "round: merged/merged"],
     "rounds-base-moves-in-gate": ["round: deferred/base_moved", "round: merged/merged"],
 }
-SEEN: set[tuple[str, str]] = set()
 
 
 def check(name: str, cond: object, detail: str = "") -> None:
@@ -627,7 +630,6 @@ def take_works() -> None:
         path.unlink()
         WORKS.append(work)
         BAD_WORKS.extend(problems)
-        SEEN.add((work["result"], work["reason"]))
 
 
 def ends() -> list[str]:
@@ -637,14 +639,13 @@ def ends() -> list[str]:
 @contextmanager
 def case(name: str):
     """An unexpected result fails this case, without hiding later cases."""
-    global CASES
-    CASES += 1
+    CASES.append(name)
     WORKS.clear()
     BAD_WORKS.clear()
     try:
         yield
         take_works()
-        if WORKS:
+        if WORKS or name in ENDS or name in MORE_ENDS:
             good = not BAD_WORKS and ends() == (MORE_ENDS.get(name) or ENDS.get(name, ends()))
             check(f"{name}-record", good, f"{ends()} {BAD_WORKS}")
         if name in ASKED:
@@ -671,10 +672,11 @@ def setup(name: str, issues: list | None = None, prs: list | None = None,
           closed: list | None = None, labels: list | None = None,
           running: list | None = None, merged: list | None = None,
           states: dict | None = None) -> None:
-    global REPO, BARE, OUT, COST, TRIES, BEFORE, BASES, WORKTREES
-    if ((CASES - 1) % SHARDS != SHARD or not re.search(ONLY, name)
+    global REPO, BARE, OUT, COST, TRIES, BEFORE, BASES, WORKTREES, RAN
+    if ((len(CASES) - 1) % SHARDS != SHARD or not re.search(ONLY, name)
             or name.startswith("land-") != bool(EXTRA)):
         raise OtherShard  # case() ends the case here, before it does any work
+    RAN += 1
     case = TMP / name
     case.mkdir()
     REPO, BARE, OUT = case / "checkout", case / "origin.git", case / "out"
@@ -3679,13 +3681,18 @@ try:
         check("tries-no-lost-update", codes == [0] * 4
               and data == {"_parked": ["9"], "w0": 60, "w1": 60, "w2": 60, "w3": 60}
               and not list(TRIES.parent.glob(".agent-tries.*.tmp")), str(data))
-    if SHARDS == 1 and not ONLY and not EXTRA:  # killed/timeout is watch-tick's word: org_watch_tick.py
-        every = {(result, reason) for result, reasons in run_record.RESULTS.items() for reason in reasons}
-        check("every-reason-is-reached", every - SEEN == {("killed", "timeout")}, str(sorted(every - SEEN)))
+    # case() compares each case in ENDS and MORE_ENDS with its results. So this needs no other shard.
+    listed = {**ENDS, **MORE_ENDS}
+    check("listed-cases-exist", bool(EXTRA) or set(listed) <= set(CASES), str(sorted(set(listed) - set(CASES))))
+    # killed/timeout is watch-tick's word: org_watch_tick.py
+    every = {f"{result}/{reason}" for result, reasons in run_record.RESULTS.items() for reason in reasons}
+    every -= {end.split(": ")[1] for found in listed.values() for end in found}
+    check("every-reason-is-reached", every == {"killed/timeout"}, str(sorted(every)))
 except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as exc:
     check("fixture-or-worker", False, str(exc))
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 
-print("org-watch-worker: " + ("FAIL " + ", ".join(FAILS) if FAILS else "all cases judged correctly"))
+print(f"org-watch-worker: ran {RAN} of {len(CASES)} cases: "
+      + ("FAIL " + ", ".join(FAILS) if FAILS else "all judged correctly"))
 sys.exit(1 if FAILS else 0)
