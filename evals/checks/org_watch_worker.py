@@ -615,7 +615,7 @@ ENDS = {name: [end] for end, names in {
     "round: killed/stopped": "round-testing-label-term",
 }.items() for name in names.split()}
 MORE_ENDS = {
-    "round-trusted-path": ["round: pr_open/person_must_merge"] + ["None: no_work/held"],
+    "round-trusted-path": ["round: pr_open/person_must_merge"] + ["None: no_work/held"] * 2,
     "usage-limit": ["issue: deferred/usage_limit", "None: no_work/paused", "issue: pr_open/opened"],
     "merge-base-broken": ["merge: base_red/base_failed", "issue: agent_error/agent_failed"],
     "merge-tries-used": ["merge: infra_error/github_refused"] * 3,
@@ -2824,6 +2824,31 @@ try:
             check(f"ask-{name}", first == 1 and len(asks()[0]) == sends and asks()[1] == 1
                   and "done" in tries()["_asks"]["1"], p.stdout + p.stderr)
 
+    with case("ask-quoted"):  # the first try failed, and a person's comment has the same text
+        setup("ask-quoted")
+        merging(HARNESS_AUTO_MERGE=TRUSTED, TEST_COMMENT_FAIL="1")
+        sent = [json.loads(r["stdin"])["body"] for r in api_rows("POST") if "a person must merge this" in r["stdin"]]
+        data = json.loads((OUT / "fixture.json").read_text())
+        data["comments"] = {"1": [{"login": "acme-dev", "type": "User", "at": "2026-02-01T00:00:00Z", "body": sent[0]}]}
+        (OUT / "fixture.json").write_text(json.dumps(data))
+        p = merging("is_error", HARNESS_AUTO_MERGE=TRUSTED)
+        check("ask-quoted", len(asks()[0]) == 2 and "done" in tries()["_asks"]["1"], p.stdout + p.stderr)
+
+    with case("ask-merge-lock-busy"):  # another merge runs when the PR opens: people are told at once
+        setup("ask-merge-lock-busy")
+        with (TRIES.parent / "agent-merge.lock").open("a") as held_lock:
+            fcntl.flock(held_lock, fcntl.LOCK_EX)
+            p = merging(HARNESS_AUTO_MERGE=TRUSTED)
+        check("ask-merge-lock-busy", len(asks()[0]) == 1 and not merges(), p.stdout + p.stderr)
+
+    with case("ask-recovered"):  # the PR opens in a later run
+        setup("ask-recovered")
+        merging(HARNESS_AUTO_MERGE=TRUSTED, TEST_PR_FAIL="1")
+        early = asks()
+        p = merging(HARNESS_AUTO_MERGE=TRUSTED)
+        check("ask-recovered", early == ([], 0) and len(asks()[0]) == asks()[1] == 1 and len(rows("claude")) == 1,
+              p.stdout + p.stderr)
+
     with case("merge-no-answer"):
         green("merge-no-answer", moved=False)
         p = merging(TEST_MERGE_FAIL="none")
@@ -3532,6 +3557,10 @@ try:
         (OUT / "fixture.json").write_text(json.dumps(data))
         p = rounds(HARNESS_NOTIFY='["acme-lead"]')
         check("round-trusted-path-told", len(asks()[0]) == 2 and asks()[1] == 1 and "done" in tries()["_asks"]["1"],
+              p.stdout + p.stderr)
+        fixture(prs=[{**data["prs"][0], "labels": []}])  # a person removed the label
+        p = rounds(HARNESS_NOTIFY='["acme-lead"]')
+        check("round-trusted-path-label-removed", len(asks()[0]) == 2 and asks()[1] == 1 and len(rows("gate")) == 1,
               p.stdout + p.stderr)
 
     # ---- a worker PR into a round that only a person may merge: the round does not land

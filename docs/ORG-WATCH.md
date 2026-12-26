@@ -420,7 +420,9 @@ PRs from before that, and PRs with a person's commits, wait for a person.
 
 **To tell people**, set `org_watch.worker.notify: [login]`. The comment on a PR that changes
 the trust surface then mentions each login. If GitHub does not take the label or the comment,
-the next tick tries again. It looks at the comments first, so that nobody is told two times.
+the next tick tries again. It looks at the comments first, so that nobody is told two times. If you
+remove the label, the worker does not add it again, and the PR still waits for a person. This is also
+so for a round's own PR. If you close that one, the worker opens a new PR for the round.
 
 **If the base fails its own gate**, auto-merge stops until the base moves, and
 the worker comments on the PR. A PR that passed on that same commit still merges,

@@ -2101,16 +2101,11 @@ def only_trusted(names: str, auto: dict, *more: str) -> list[str]:
         or trusted_path(f, auto["worker_script"], auto["enablement_file"]))]
 
 
-def ask_person(number: int, text: str, tries: Tries, again: bool = False) -> None:
-    """Queue one request for a person on PR number, in `_asks`: the label, and a comment that
-    mentions `notify`. again: also when an earlier request on this PR is done."""
-    def change(t: dict) -> None:
-        rec = t.setdefault("_asks", {}).get(str(number))
-        if rec is None or (again and "done" in rec):
-            t["_asks"][str(number)] = {"text": text}
-    rec = tries.get("_asks", {}).get(str(number))
-    if rec is None or again:
-        tries.update(change)
+def ask_person(number: int, text: str, tries: Tries) -> None:
+    """Queue the request for a person on PR number, in `_asks`: the label, and a comment that
+    mentions `notify`. Each PR gets each of the two one time, also when a person removes the label."""
+    if str(number) not in tries.get("_asks", {}):
+        tries.update(lambda t: t.setdefault("_asks", {}).setdefault(str(number), {"text": text}))
 
 
 def deliver_asks(common: Path, tries: Tries) -> None:
@@ -2137,11 +2132,12 @@ def deliver_asks(common: Path, tries: Tries) -> None:
                     if not rec.get("label") and label_pr(number, NEEDS_HUMAN):
                         save(label=True)
                     # A call with no answer can have made the comment: look, so that nobody gets two.
-                    if not rec.get("told") and rec.get("sent") and commented(number, rec["text"]):
+                    if not rec.get("told") and rec.get("sent") and commented(number):
                         save(told=True)
                     if not rec.get("told"):
                         save(sent=True)
-                        if comment(number, (f"{mention} " if mention else "") + rec["text"]) is not None:
+                        if comment(number, f"{ASK_MARK}\n" + (f"{mention} " if mention else "")
+                                   + rec["text"]) is not None:
                             save(told=True)
                     if not (rec.get("label") and rec.get("told")):
                         continue
@@ -2151,10 +2147,16 @@ def deliver_asks(common: Path, tries: Tries) -> None:
                       file=sys.stderr)
 
 
-def commented(number: str, text: str) -> bool:
-    bodies = run("gh", "api", "--paginate", f"repos/{{owner}}/{{repo}}/issues/{number}/comments?per_page=100",
+ASK_MARK = "<!-- agent-worker: a person must act -->"  # Never change it: commented() looks for it.
+
+
+def commented(number: str) -> bool:
+    """The worker's own request is on PR number. A person can quote it: the author counts too."""
+    me = os.environ.get("HARNESS_WORKER_IDENTITY") or run("gh", "api", "user", "--jq", ".login").stdout.strip()
+    found = run("gh", "api", "--paginate", f"repos/{{owner}}/{{repo}}/issues/{number}/comments?per_page=100",
                  "--jq", ".[] | {login: .user.login, body: .body}").stdout.split("\n")
-    return any(redact(text)[:300] in (json.loads(line)["body"] or "") for line in bodies if line.strip())
+    return any(c["login"] == me and (c["body"] or "").startswith(ASK_MARK)
+               for c in (json.loads(line) for line in found if line.strip()))
 
 
 def person_must_merge(files: list[str], base: str) -> str:
@@ -2176,8 +2178,7 @@ def for_a_person(n: str, number: int, target: str, head: str, base: str, tries: 
     if not files:
         return False
     # First the request, then the record: a run that is killed between the two loses neither.
-    # A round's PR (n is its own number) comes here again only when a person removed the label.
-    ask_person(number, person_must_merge(files, base), tries, again=n == str(number))
+    ask_person(number, person_must_merge(files, base), tries)
     forget_merge(n, tries)
     deliver_asks(common, tries)
     rec = Tries(tries.path).get("_asks", {})[str(number)]
@@ -2260,8 +2261,8 @@ def wait_lock(take: Callable):
 
 
 def open_lock(common: Path):
-    """Held while a worker PR into a round opens or gets a push, and from the last look at those PRs until the
-    round is merged. Not the round's merge_lock: a run holds that one for a whole gate. Take it
+    """Held while a worker PR into a round opens or gets a push, and from the last look
+    at those PRs until the round is merged. Not the round's merge_lock: a run holds that one for a whole gate. Take it
     after a merge lock, never before."""
     return try_lock(common / "agent-open-pr.lock")
 
@@ -2271,7 +2272,7 @@ class RoundsLand(OSError):
 
 
 def change_prs(common: Path, base: str):
-    """Use `with` it to open a PR into base, or to push to one: open_lock when base is a round."""
+    """For a `with`, to open a PR into base, or to push to one: open_lock when base is a round."""
     if not base.startswith(ROUND):
         return nullcontext()
     lock = wait_lock(lambda: open_lock(common))
@@ -2316,13 +2317,14 @@ def merge_after_push(job: Job, n: str, number: int, base: str, common: Path, tri
     lock = None
     did.end("pr_open", "merge_waits")
     try:
-        lock = merge_lock(common, base)
-        if lock is None:
-            return "; merge waits for another merge"
         rec = tries.get("_merge", {})[n]
+        # Before the lock: when the merge must wait, no later tick may look at this PR.
         if for_a_person(n, number, rec["base"], rec["head"], base, tries, auto, common):
             did.end("pr_open", "person_must_merge")
             return "; a person must merge it"
+        lock = merge_lock(common, base)
+        if lock is None:
+            return "; merge waits for another merge"
         why = merge_now(job, n, number, rec["head"], rec["base"], base, common, auto)
         return f"; merged into `{base}`" if why is None else f"; not merged yet: {why}"
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
@@ -2479,11 +2481,13 @@ class Rounds:
         self.common, self.resolve = common, resolve
         self.names = {str(i["number"]): parse_round(i.get("body")) for i in order}
         self.states: dict[str, dict] = {}  # dep_state's cache, per round
-        # Round -> its PR that waits for a person. GitHub's label is the only record of this.
+        # Round -> its PR that waits for a person. GitHub's label is the record of this. The exception
+        # is a PR with protected files: the worker can never merge it, so there the label does not count.
         self.held = {pr["headRefName"].removeprefix(ROUND): pr["number"] for pr in prs
                      if pr["headRefName"].startswith(ROUND) and pr["baseRefName"] == land
                      and not pr["isCrossRepository"]
-                     and NEEDS_HUMAN in {label["name"] for label in pr.get("labels", [])}}
+                     and (NEEDS_HUMAN in {label["name"] for label in pr.get("labels", [])}
+                          or str(pr["number"]) in tries.get("_asks", {}))}
         self.fetch()
         self.commits = self.unlanded()
         # A PR can wait for a person and have no change left to land.
@@ -4042,6 +4046,16 @@ def main() -> int:
                 did.pr = int(pr[1])
             did.end("pr_open", "recovered")
             status.succeeded = True
+            if auto and did.pr:
+                try:
+                    locked_fetch(common, lambda: run(
+                        "git", "fetch", "origin", *(f"+refs/heads/{ref}:refs/remotes/origin/{ref}" for ref in (
+                            base, branch)), timeout=300, check=False)).check_returncode()
+                    started = run("git", "merge-base", f"origin/{base}", f"origin/{branch}").stdout.strip()
+                    for_a_person(n, did.pr, started, f"origin/{branch}", base, tries, auto, common)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    print(f"agent-worker: PR #{did.pr}: could not read its files ({type(exc).__name__})",
+                          file=sys.stderr)
             print(f"issue #{n}: opened the missing PR for {branch}")
             return 0
         comments, summary = issue_comments(n)
