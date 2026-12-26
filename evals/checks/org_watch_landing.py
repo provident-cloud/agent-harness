@@ -56,6 +56,22 @@ def land(mode: str = "commit", now: bool = False, limits: dict | None = None, la
     return p
 
 
+def land_patched(line: str, look_later: bool = False) -> subprocess.CompletedProcess:
+    """One tick, with this change to the worker. look_later: the pause after a failed look is over."""
+    if look_later:
+        state = tries()
+        state["_land"]["look"][1] = 0
+        TRIES.write_text(json.dumps(state))
+    (OUT / "token").write_text("acme-app-token")
+    p = run_patched(line, tick_env("commit", **{
+        "HARNESS_POLICY": json.dumps({**POLICY, "worker": {"kind": "standard", "gate": "scripts/gate.sh",
+                                                           "check": "scripts/check.sh", "rounds": "required"}}),
+        "HARNESS_ROUND_LIMITS": '{"size": 0, "lines": 0, "hours": 0, "land": 4}',
+        "HARNESS_AUTO_MERGE": AUTO, "AGENT_WORKER_MERGE_WAIT": "0"}))
+    take_works()
+    return p
+
+
 def in_next(*names: str) -> bool:
     """These rounds' files are in next, and no other round's."""
     files = git(BARE, "ls-tree", "--name-only", "next").split()
@@ -435,15 +451,41 @@ for name in ("push", "pr"):
 
 with case("land-fault-look"):  # a fault before the landing: the run does its other work
     some("land-fault-look", 1, issues=[of(2, "two")])
-    (OUT / "token").write_text("acme-app-token")
-    p = run_patched("w.Landing.__init__ = boom", tick_env("commit", **{
-        "HARNESS_POLICY": json.dumps({**POLICY, "worker": {"kind": "standard", "gate": "scripts/gate.sh",
-                                                           "check": "scripts/check.sh", "rounds": "required"}}),
-        "HARNESS_ROUND_LIMITS": '{"size": 0, "lines": 0, "hours": 0, "land": 4}',
-        "HARNESS_AUTO_MERGE": AUTO, "AGENT_WORKER_MERGE_WAIT": "0"}))
-    take_works()
+    p = land_patched("w.Landing.__init__ = boom")
     check("land-fault-look", p.returncode == 0 and agent_branches() == ["agent/issue-2"]
           and "could not look for work" in p.stderr, p.stdout + p.stderr)
+
+with case("land-fault-look-alert"):  # nothing lands while it goes on: in the end a person hears of it
+    some("land-fault-look-alert")
+    for wait, count in ((False, 1), (False, 1), (True, 2)):  # the lanes look all the time: one for each pause
+        p = land_patched("w.Landing.settle = boom", look_later=wait)
+        check("land-fault-look-counts", tries()["_land"]["look"][0] == count and not alerts(), p.stdout + p.stderr)
+    p = land_patched("w.Landing.settle = boom", look_later=True)
+    check("land-fault-look-alert", len(alerts()) == 1 and "could not look for work 3 times" in alerts()[0]
+          and "acme" in alerts()[0] and tries()["_land"]["alert"][0] == 77 and "look" not in tries()["_land"],
+          p.stdout + p.stderr)
+    p = land_patched("w.Landing.__init__ = boom")
+    check("land-fault-look-once", len(alerts()) == 1 and "look" not in tries()["_land"], p.stdout + p.stderr)
+
+with case("land-fault-look-ends"):  # a look without a fault: the count starts again
+    some("land-fault-look-ends", 1)
+    TRIES.write_text(json.dumps({"_land": {"look": [2, 1]}}))
+    p = land()
+    check("land-fault-look-ends", in_next("one") and "look" not in tries()["_land"], p.stdout + p.stderr)
+
+with case("land-snap-gone"):  # git no longer has a commit of the last landing
+    some("land-snap-gone")
+    TRIES.write_text(json.dumps({"_land": {"at": 1, "snap": [["gone", "1" * 40]]}}))
+    p = land()
+    check("land-snap-gone", p.returncode == 0 and in_next("one", "two"), p.stdout + p.stderr)
+
+with case("land-alert-fetch"):  # the base cannot be read for the alert: no issue, so no second one later
+    some("land-alert-fetch")
+    TRIES.write_text(json.dumps({"_land": {"at": 1, "look": [2, 1]}}))
+    p = land_patched("w.Landing.settle = w.base_commit = boom")
+    check("land-alert-fetch", not alerts() and "no alert" in p.stderr, p.stdout + p.stderr)
+    p = land_patched("w.Landing.settle = boom", look_later=True)
+    check("land-alert-fetch-later", len(alerts()) == 1, p.stdout + p.stderr)
 
 for name, error, lands in (
         ("gone", "GraphQL: Could not resolve to an issue or pull request with the number of 77.", True),

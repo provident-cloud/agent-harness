@@ -558,6 +558,7 @@ org_watch:
 | A gate times out | A later tick runs it again. After 3 times on the same files the worker opens an alert issue. |
 | The base branch moves all the time, or GitHub refuses the merge 3 times | An alert issue. |
 | A step of the landing fails, for example a refused push | The landing pauses for 10 minutes and the lanes do other work. After 3 failures in a row the worker opens an alert issue. |
+| The worker cannot look for a landing | The lanes do other work and look again. After 3 failures in a row, at least 10 minutes apart, the worker opens an alert issue. |
 | A round changes the trust surface, `.github/` or the gate script | It does not land with others. It has its own gate and PR, as without this setting. |
 
 One landing runs at most 5 full gates, plus those that time out. The worker does not run the gate again on

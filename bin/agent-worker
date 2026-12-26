@@ -2932,6 +2932,7 @@ class Landing:
       branch   [branch, commit, PR] of the last landing PR
       logs     red tree -> the end of its gate's output, and where its logs are
       retry    no step before this time: the last one failed
+      look     how many looks for work failed in a row, and when the last one was
       gates, moved, target, refused   of the landing that runs: how many gates it used, how often
                the base moved, the last base, and the failed steps and merges since the last gate
 
@@ -3078,9 +3079,7 @@ class Landing:
 
     def fault(self, exc: Exception) -> None:
         """A step failed. Pause, so that the lanes do other work, and in the end tell a person."""
-        error = f"{type(exc).__name__}: {exc.stderr or ''}" if isinstance(
-            exc, subprocess.CalledProcessError) else repr(exc)
-        error = redact(error)[-1500:]
+        error = error_text(exc)
         outcome = self.job.outcome
         print(f"agent-worker: landing: {outcome}: {error}", file=sys.stderr)
         if not self.rec.get("rounds"):
@@ -3241,18 +3240,10 @@ class Landing:
     def alert(self, why: str, end: tuple[str, str], log: list[str] | None = None, **fields: object) -> bool:
         """End the landing, and tell a person in a new issue: there is no PR to comment on.
         log: the output that shows why, and where more of it is."""
-        mention = " ".join(f"@{login}" for login in notify)
-        text = (f"{mention} " if mention else "") + (
-            f"**Agent worker** — build rounds do not land in `{self.land}` now. {why}. New work goes on in "
-            f"the rounds. Close this issue to let the worker try again. The worker closes it when "
-            f"`{self.land}` moves.")
-        if log:
-            text += f"{log[1]}\n\nThe end of the output:\n\n{fenced(log[0], 6000)}"
         did.on_error = ("infra_error", "error")  # Then the next tick comes to the same alert.
-        p = run("gh", "issue", "create", "--title", "Build rounds do not land", "--body", body_text(text))
+        found = alert_issue(self.common, self.land, why, log)
         did.asked = True
-        return self.end(redact(why), *end, alert=[
-            int(re.search(r"/issues/(\d+)", p.stdout)[1]), base_commit(self.common, self.land)], **fields)
+        return self.end(redact(why), *end, alert=found, **fields)
 
     def merge(self, tree: Combined) -> bool:
         """Merge this tree, which is green, into the base in one PR."""
@@ -3327,7 +3318,9 @@ class Landing:
         One time for each round of a landing: what comes after is the next round's."""
         self.rounds.fetch()
         for name, tip in self.rec.get("snap") or []:
-            if not is_ancestor(tip, f"origin/{self.land}"):
+            # A commit that is not here after the fetch is in no branch, so not in the base.
+            if (run("git", "cat-file", "-e", f"{tip}^{{commit}}", check=False).returncode
+                    or not is_ancestor(tip, f"origin/{self.land}")):
                 continue
             def landed(t: dict) -> None:
                 t.get("_rounds", {}).pop(name, None)
@@ -3348,30 +3341,83 @@ class Landing:
                     time.sleep(float(os.environ.get("AGENT_WORKER_MERGE_WAIT", wait)))
 
 
+def error_text(exc: Exception) -> str:
+    text = f"{type(exc).__name__}: {exc.stderr or ''}" if isinstance(
+        exc, subprocess.CalledProcessError) else repr(exc)
+    return redact(text)[-1500:]
+
+
+def alert_issue(common: Path, land: str, why: str, log: list[str] | None) -> list:
+    """Tell a person that no landing starts now. Returns the issue, and the base commit it is about.
+    log: the output that shows why, and where more of it is."""
+    now = base_commit(common, land)  # First: a fault after the issue is made would make it again.
+    mention = " ".join(f"@{login}" for login in notify)
+    text = (f"{mention} " if mention else "") + (
+        f"**Agent worker** — build rounds do not land in `{land}` now. {why}. New work goes on in "
+        f"the rounds. Close this issue to let the worker try again. The worker closes it when "
+        f"`{land}` moves.")
+    if log:
+        text += f"{log[1]}\n\nThe end of the output:\n\n{fenced(log[0], 6000)}"
+    p = run("gh", "issue", "create", "--title", "Build rounds do not land", "--body", body_text(text))
+    return [int(re.search(r"/issues/(\d+)", p.stdout)[1]), now]
+
+
+def look_failed(rounds: Rounds, exc: Exception) -> None:
+    """Count a fault before the landing, at most one for each pause: the lanes look all the time. In
+    the end tell a person: until it is repaired nothing lands."""
+    counted = 0
+
+    def count(t: dict) -> None:
+        nonlocal counted
+        rec = t.setdefault("_land", {})
+        n, at = rec.get("look", (0, 0))
+        if not rec.get("alert") and time.time() - at >= LAND_PAUSE:
+            counted = n + 1
+            rec["look"] = [counted, time.time()]
+    rounds.tries.update(count)
+    if counted < LAND_REFUSED:
+        return
+    found = alert_issue(rounds.common, rounds.land, f"The worker could not look for work {counted} times",
+                        [error_text(exc), ""])
+    rounds.tries.update(lambda t: (t["_land"].update(alert=found), t["_land"].pop("look", None)))
+
+
 def scheduled_work(rounds: Rounds, limits: dict, gate: str, auto: dict) -> tuple:
     """("land", Landing), ("repair", round) or None: what this run must do for the landings. Then
     the lock to hold until this process exits, and the rounds that land alone. A fault here must
     not stop the run: it does other work."""
     alone: list[str] = []
     lock = None
+    looked = False  # Another lane can hold the landing lock: then this one cannot tell if a look goes well.
+
+    def found(what: tuple | None) -> tuple:
+        if looked and rounds.tries.get("_land", {}).get("look"):  # No fault now: count from the start again.
+            rounds.tries.update(lambda t: t["_land"].pop("look", None))
+        return what, lock if what else None, alone
     try:
         landing = Landing(rounds, limits, gate, auto)
         alone = landing.alone
         lock = try_lock(rounds.common / "agent-landing.lock")
-        if lock is not None and landing.ready():
-            return ("land", landing), lock, alone
-        if lock is not None:
+        looked = lock is not None
+        if looked:
+            if landing.ready():
+                return found(("land", landing))
             lock.close()
         for name in landing.repairs():
             lock = merge_lock(rounds.common, ROUND + name)
             if lock is not None and landing.needs_repair(name):
-                return ("repair", name), lock, alone
+                return found(("repair", name))
             if lock is not None:
                 lock.close()
+        return found(None)
     except Exception as exc:
         print(f"agent-worker: landing: could not look for work: {redact(repr(exc))[-500:]}", file=sys.stderr)
         if lock is not None:
             lock.close()
+        try:
+            look_failed(rounds, exc)
+        except Exception as again:  # A later look counts again.
+            print(f"agent-worker: landing: no alert ({type(again).__name__})", file=sys.stderr)
     return None, None, alone
 
 
