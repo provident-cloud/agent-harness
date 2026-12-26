@@ -3667,6 +3667,24 @@ try:
         check("blocked-push-lock", len(rows("claude")) == 1 and git(BARE, "rev-parse", "agent/issue-2") == head
               and ends() == ["conflict: deferred/merge_busy"] and tries()["_conflicts"].get("2", 0) == 0, p.stdout + p.stderr)
 
+    with case("blocked-merge-push-lock"):  # the same for a green PR that needs the new round: no try is used
+        head = filled("blocked-merge-push-lock", issues=[of(2)])
+        pr = pr_into("one", path="plain.txt")
+        fixture(prs=[pr])
+        change("round/one", "origin/round/one", "later.txt")
+        TRIES.write_text(json.dumps({"_merge": {"2": {"head": pr["headRefOid"], "base": head, "kind": "check", "tries": 0}}}))
+        (OUT / "token").write_text("acme-app-token")
+        env = tick_env(**{"HARNESS_POLICY": json.dumps({**POLICY, "worker": {
+            "kind": "standard", "gate": "scripts/gate.sh", "check": "scripts/check.sh",
+            "rounds": "required"}}), "HARNESS_AUTO_MERGE": AUTO})
+        with (TRIES.parent / "agent-open-pr.lock").open("a") as held_lock:
+            fcntl.flock(held_lock, fcntl.LOCK_EX)
+            p = run_patched("w.LAND_WAIT = 1", env)
+        take_works()
+        check("blocked-merge-push-lock", ends() == ["merge: deferred/merge_busy"] and len(rows("check")) == 1
+              and tries()["_merge"]["2"]["tries"] == 0 and git(BARE, "rev-parse", "agent/issue-2") == pr["headRefOid"],
+              p.stdout + p.stderr)
+
     with case("blocked-file-name"):  # a name that is not UTF-8: only its round waits
         filled("blocked-file-name", when="2026-01-01T00:00:00Z")
         change("round/two", "origin/next", "two.txt")

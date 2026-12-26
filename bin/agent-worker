@@ -2423,7 +2423,14 @@ def merge_pr(job: Job, n: str, pr: dict, target: str, base: str, gate: str,
         job.outcome = "push failed"
         status.local("push")
         did.on_error = ("infra_error", "push_failed")
-        with change_prs(common, base):
+        try:
+            opening = change_prs(common, base)
+        except RoundsLand as exc:
+            status.give_back()
+            job.outcome = f"nothing pushed: {exc}"
+            did.end("deferred", "merge_busy")
+            return 0
+        with opening:
             # Never force: git refuses this push if someone else pushed first.
             run("git", "push", "origin", f"{head}:refs/heads/{branch}", cwd=wt, timeout=300)
         did.on_error = None
