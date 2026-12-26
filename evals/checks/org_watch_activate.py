@@ -120,8 +120,10 @@ def env() -> dict:
     return e
 
 
-def run(*argv: str) -> subprocess.CompletedProcess:
-    return subprocess.run(list(argv), env=env(), capture_output=True, text=True, timeout=300)
+def run(*argv: str, **extra: str) -> subprocess.CompletedProcess:
+    # Text on stdin: a program that the scripts start must not read it.
+    return subprocess.run(list(argv), env={**env(), **extra}, input="acme input\n", capture_output=True,
+                          text=True, timeout=300)
 
 
 def g(repo: Path, *args: str) -> str:
@@ -237,6 +239,25 @@ try:
           and plist(f).get("ProcessType") == "Interactive",
           f"{args} {p.stderr[-300:]}")
     run(str(ROOT / "bin" / "issue-watch"), "uninstall", "--name", "plain")
+
+    # The claude probe: only stdout is the answer, and all of it must be good.
+    claude = HOME / ".local" / "bin" / "claude"
+    plain_plist = AGENTS / "local.agent-harness.watch.plain.plist"
+    good = '{"is_error": false, "result": "PROBE-OK"}'
+    login = '{"is_error": true, "result": "Not logged in", "total_cost_usd": 0}'
+    for name, body, works, needle in (
+            ("warning", f"echo 'acme warning' >&2; echo '{good}'", True, ""),
+            ("stdin", f"[ -z \"$(cat)\" ] && echo '{good}'", True, ""),
+            ("login", f"echo 'acme warning' >&2; echo '{login}'", False, "claude reports 'Not logged in'"),
+            ("broken", "echo 'acme reason' >&2; echo oops", False, "acme reason"),
+            ("exit", f"echo '{good}'; exit 3", False, "exit 3"),
+            ("empty", "echo '{}'", False, "claude probe failed")):
+        claude.write_text(f"#!/bin/sh\n{body}\n")
+        p = run(str(ROOT / "bin" / "issue-watch"), "install", "--repo", str(plain))
+        check(f"probe-{name}", (p.returncode == 0) == works and plain_plist.exists() == works
+              and needle in p.stderr, p.stderr[-300:])
+        run(str(ROOT / "bin" / "issue-watch"), "uninstall", "--name", "plain")
+    claude.write_text(FAKE_CLAUDE)
 
     standard_repo = WS / "standard"
     standard_repo.mkdir()
