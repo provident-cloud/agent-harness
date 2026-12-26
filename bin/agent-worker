@@ -2511,7 +2511,7 @@ class Rounds:
         deliver_asks(self.common, view)
 
     def free(self, prs: list) -> list:
-        """prs without those that only a person may merge: no run works on them."""
+        """prs without those that only a person may merge."""
         theirs = {number for numbers in self.blocked.values() for number in numbers}
         return [pr for pr in prs if pr["number"] not in theirs]
 
@@ -2595,7 +2595,7 @@ class Rounds:
         n = str(issue["number"])
         base = ROUND + (self.names[n] or "")
         pr = next((pr for pr in self.prs if pr["headRefName"] == f"agent/issue-{n}"), None)
-        if (self.names[n] in self.held or pr is not None and not self.free([pr])
+        if (self.names[n] in self.held
                 or NEEDS_HUMAN in {label["name"] for label in issue.get("labels", [])}):
             return False
         if pr is None:
@@ -2606,6 +2606,8 @@ class Rounds:
             return False
         if conflicting(pr, base):
             return self.resolve and tries_used(self.tries, n, conflict=True) < self.maximum
+        if not self.free([pr]):
+            return False
         rec = self.tries.get("_merge", {}).get(n)
         try:
             return rec is not None and merge_blocked(n, pr["number"], rec["head"], base) is None
@@ -3897,10 +3899,9 @@ def main() -> int:
             work = [(ROUND + name, rounds.issues(name)) for name in rounds.active]
         # Work that is already paid for goes first; other issues may wait for it.
         merge = conflict = None
-        if rounds:
-            prs = rounds.free(prs)
+        mergeable = rounds.free(prs) if rounds else prs
         for base, order in work if auto else []:
-            merge = find_merge(prs, order, base, tries, common)
+            merge = find_merge(mergeable, order, base, tries, common)
             if merge is not None:
                 break
         for base, order in work if resolve and merge is None else []:

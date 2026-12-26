@@ -521,7 +521,8 @@ its gate and does not land, also when the round is due or old. So the work does 
   The comment on the PR says this and mentions `notify`. `bin/org-watch status` shows each such PR.
 - The other issues of the round go on, also above `round_size`. When none is left that can run, the round
   uses no place of `max_active_rounds`. The other rounds land.
-- The worker does not resolve a conflict in such a PR.
+- With `resolve_conflicts`, an agent still resolves a conflict in such a PR. A person merges it. While
+  that work can run, the round can use a place.
 - The worker reads the list of open PRs again before the gate and before the merge. If GitHub does not
   answer, or the list is not complete (5000 open PRs or more), nothing lands and a later tick looks again.
   If the files of one PR cannot be read for an hour, the worker asks a person on that PR.
