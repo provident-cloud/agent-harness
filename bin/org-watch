@@ -1043,6 +1043,9 @@ def domain() -> str:
     return f"gui/{os.getuid()}"
 
 
+NO_SUCH_JOB = 113  # `launchctl print` for a label that is not loaded.
+
+
 def loaded(label: str) -> bool:
     return launchctl("print", f"{domain()}/{label}").returncode == 0
 
@@ -1375,15 +1378,22 @@ def split_lane(watch: str) -> tuple[str, int]:
 def issue_watch(command: str, watch: str, *args: str, timeout: float) -> tuple[bool, str]:
     """(ok, end of the error) of bin/issue-watch for one watch. No answer in time is a failure of
     this watch only: the others still get their turn."""
+    label = WATCH_PREFIX + watch
+    plist = agents_dir() / f"{label}.plist"
+    new = command == "install" and not plist.exists()
     try:
         p = subprocess.run([str(h.harness_root() / "bin" / "issue-watch"), command, *args],
                            capture_output=True, text=True, timeout=timeout)
         return p.returncode == 0, (p.stderr or "").strip()[-300:]
-    except subprocess.TimeoutExpired:
-        label = WATCH_PREFIX + watch
-        if command == "install" and not loaded(label):  # Else the next tick takes it for installed.
-            (agents_dir() / f"{label}.plist").unlink(missing_ok=True)
-        return False, f"no answer in {timeout:g} s"
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        try:
+            # The next tick would take a plist that this install left for an installed watch. Remove
+            # it only when launchd says that it has no such job.
+            if new and launchctl("print", f"{domain()}/{label}").returncode == NO_SUCH_JOB:
+                plist.unlink(missing_ok=True)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass  # Not known: it stays.
+        return False, f"no answer in {timeout:g} s" if isinstance(exc, subprocess.TimeoutExpired) else repr(exc)
 
 
 def reconcile_watches(settings: h.OrgWatchSettings, state: dict[str, Any],
