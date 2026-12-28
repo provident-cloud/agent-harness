@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -573,6 +574,71 @@ def unlink_old_commands(root: Path, ws: Path, wiring: Wiring) -> None:
             h.ok(f"removed {f}: the command is /agent-harness:{f.stem} in the plugin")
 
 
+def write_codex_file(dest: Path, text: str, wiring: Wiring) -> bool:
+    """Create a workspace-local Codex file, never replacing user configuration."""
+    if dest.is_symlink() or any(parent.is_symlink() for parent in dest.parents):
+        h.warn(f"{dest} has a symlink in its path -- skipped")
+        wiring.skipped.append(str(dest))
+        return False
+    if dest.exists():
+        if dest.is_file() and dest.read_text() == text:
+            wiring.links.append(f"{dest} (already current)")
+            return True
+        h.warn(f"{dest} exists -- skipped; merge the harness entries by hand")
+        wiring.skipped.append(str(dest))
+        return False
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with dest.open("x") as fh:
+        fh.write(text)
+    wiring.links.append(f"{dest} (created)")
+    h.ok(f"render {dest}")
+    return True
+
+
+def codex_mcp_config(root: Path) -> str:
+    """Only MCP wiring: never set models, credentials, sandbox or approval policy."""
+    def quote(value: Path) -> str:
+        return json.dumps(str(value), ensure_ascii=False)
+    lines = [f"# {MARKER}. Workspace-local MCP servers; review before trusting."]
+    for name in ("offload", "delegate"):
+        server = root / "mcp" / f"{name}-server" / "server.py"
+        lines.extend([
+            "",
+            f"[mcp_servers.{name}]",
+            'command = "uv"',
+            f'args = ["run", "--quiet", "--script", {quote(server)}]',
+            f"[mcp_servers.{name}.env]",
+            f"HARNESS_ROOT = {quote(root)}",
+        ])
+    return "\n".join(lines) + "\n"
+
+
+def wire_codex(root: Path, ws: Path, wiring: Wiring) -> None:
+    """Add interactive Codex support without editing global or existing config."""
+    write_codex_file(ws / ".codex" / "config.toml", codex_mcp_config(root), wiring)
+    template = root / "codex" / "fix-issue.SKILL.md.template"
+    if not template.is_file():
+        h.warn(f"{template} missing -- skipped Codex skill")
+        wiring.skipped.append(str(template))
+        return
+    skill = template.read_text().replace("__HARNESS_ROOT__", str(root))
+    skill_dir = ws / ".agents" / "skills" / "harness-fix-issue"
+    dest = skill_dir / "SKILL.md"
+    # Never add policy to an independently owned skill. Install the explicit-only
+    # policy first so a failed or conflicting policy cannot expose an auto-skill.
+    if dest.is_symlink() or (dest.exists() and (not dest.is_file() or dest.read_text() != skill)):
+        h.warn(f"{dest} exists -- skipped; merge the harness skill by hand")
+        wiring.skipped.append(str(dest))
+        return
+    policy = (
+        'interface:\n  display_name: "Harness fix issue"\n'
+        '  short_description: "Fix a specified issue across workspace repos"\n'
+        "policy:\n  allow_implicit_invocation: false\n"
+    )
+    if write_codex_file(skill_dir / "agents" / "openai.yaml", policy, wiring):
+        write_codex_file(dest, skill, wiring)
+
+
 def wire_workspace(root: Path, ws: Path, context: Path, force: bool) -> Wiring:
     wiring = Wiring()
     h.step(f"Wiring {ws}")
@@ -590,6 +656,7 @@ def wire_workspace(root: Path, ws: Path, context: Path, force: bool) -> Wiring:
         force,
         wiring,
     )
+    wire_codex(root, ws, wiring)
     return wiring
 
 
@@ -624,7 +691,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="print the collected answers as YAML on stdout and exit, writing nothing",
     )
-    p.add_argument("--no-symlinks", action="store_true", help="generate config/ only")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--no-symlinks", action="store_true", help="generate config/ only")
+    mode.add_argument("--wire-codex", action="store_true", help="add Codex wiring to an existing initialized workspace; do not rewrite config")
     return p.parse_args(argv)
 
 
@@ -661,6 +730,7 @@ def summarize(
     h.info(f"    claude plugin marketplace add {root}")
     h.info("    claude plugin install agent-harness@agent-harness-local   the slash commands")
     h.info(f"    cd {cfg.workspace_root} && claude   then /agent-harness:fix-issue for a first task")
+    h.info(f"    cd {cfg.workspace_root} && codex    inspect/trust config, then $harness-fix-issue")
     if not h.litellm_up(cfg):
         h.info("")
         h.warn(f"LiteLLM is not answering on {cfg.base_url} -- run ./setup.sh first")
@@ -669,6 +739,16 @@ def summarize(
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     root = h.harness_root()
+
+    if args.wire_codex:
+        if args.answers or args.workspace or args.print_answers or args.non_interactive or args.force:
+            raise h.HarnessError("--wire-codex uses the existing harness config; do not combine with other init options")
+        cfg = h.load_config()
+        wiring = Wiring()
+        wire_codex(root, cfg.workspace_root, wiring)
+        h.info(f"Codex wiring: {len(wiring.links)} current, {len(wiring.skipped)} skipped")
+        h.info("Open the workspace root in Codex, inspect the project config and trust it if appropriate.")
+        return 1 if wiring.skipped else 0
 
     if args.answers:
         ans = normalize_answers(h.load_yaml(Path(args.answers).expanduser()) or {})

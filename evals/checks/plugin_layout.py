@@ -24,6 +24,9 @@ import re
 import shutil
 import sys
 import tempfile
+import tomllib
+
+import yaml
 from pathlib import Path
 
 TARGET = Path(os.environ.get("HARNESS_EVAL_TARGET") or os.getcwd()).resolve()
@@ -89,6 +92,60 @@ try:
     check("cleanup-reported", any("/agent-harness:fix-issue" in l for l in wiring.links), str(wiring.links))
     init.unlink_old_commands(root, tmp / "no-workspace", init.Wiring())
     check("cleanup-no-folder-ok", True)
+
+    # Codex's project layer is additive; do not alter unrelated settings,
+    # the default model, or the user's own skill, even during an init --force.
+    codex_root = tmp / 'harness "with spaces"'
+    (codex_root / "codex").mkdir(parents=True)
+    shutil.copy(TARGET / "codex" / "fix-issue.SKILL.md.template", codex_root / "codex")
+    codex_ws = (tmp / "codex workspace").resolve()
+    wiring = init.Wiring()
+    init.wire_codex(codex_root, codex_ws, wiring)
+    config = codex_ws / ".codex" / "config.toml"
+    skill = codex_ws / ".agents" / "skills" / "harness-fix-issue" / "SKILL.md"
+    cfg = tomllib.loads(config.read_text())
+    policy = skill.parent / "agents" / "openai.yaml"
+    check("codex-explicit-only", yaml.safe_load(policy.read_text())["policy"]["allow_implicit_invocation"] is False)
+    check("codex-only-mcp", set(cfg) == {"mcp_servers"})
+    check("codex-server-names", set(cfg["mcp_servers"]) == {"offload", "delegate"})
+    for server, entry in cfg["mcp_servers"].items():
+        check(f"codex-{server}-wiring", entry == {
+            "command": "uv",
+            "args": ["run", "--quiet", "--script", str(codex_root / "mcp" / f"{server}-server" / "server.py")],
+            "env": {"HARNESS_ROOT": str(codex_root)},
+        })
+    check("codex-skill-shared-workflow",
+          str(codex_root / "plugin" / "skills" / "fix-issue" / "workflow.md") in skill.read_text()
+          and (TARGET / "plugin" / "skills" / "fix-issue" / "workflow.md").is_file()
+          and "workflow.md" in (TARGET / "plugin" / "skills" / "fix-issue" / "SKILL.md").read_text())
+    wiring = init.Wiring()
+    init.wire_codex(codex_root, codex_ws, wiring)
+    check("codex-idempotent", len(wiring.links) == 3 and not wiring.skipped)
+    config.write_text('model = "my-model"\n')
+    skill.write_text("user-owned skill")
+    wiring = init.Wiring()
+    init.wire_codex(codex_root, codex_ws, wiring)
+    check("codex-preserves-existing", len(wiring.skipped) == 2
+          and config.read_text() == 'model = "my-model"\n'
+          and skill.read_text() == "user-owned skill")
+    conflict_ws = (tmp / "policy-conflict").resolve()
+    conflict_skill = conflict_ws / ".agents" / "skills" / "harness-fix-issue"
+    conflict_policy = conflict_skill / "agents" / "openai.yaml"
+    conflict_policy.parent.mkdir(parents=True)
+    conflict_policy.write_text("user policy")
+    wiring = init.Wiring()
+    init.wire_codex(codex_root, conflict_ws, wiring)
+    check("codex-policy-conflict-no-skill", not (conflict_skill / "SKILL.md").exists()
+          and conflict_policy.read_text() == "user policy")
+    other_ws = (tmp / "symlink-workspace").resolve()
+    other_ws.mkdir()
+    external = tmp / "external"
+    external.mkdir()
+    (other_ws / ".codex").symlink_to(external, target_is_directory=True)
+    wiring = init.Wiring()
+    init.wire_codex(codex_root, other_ws, wiring)
+    check("codex-symlink-safe", not (external / "config.toml").exists()
+          and str(other_ws / ".codex" / "config.toml") in wiring.skipped)
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
