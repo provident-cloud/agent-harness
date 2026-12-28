@@ -14,7 +14,8 @@ After setup, [`USING.md`](USING.md) is the daily guide. If a step fails, see
 ## Before you start
 
 - A Mac with [Homebrew](https://brew.sh) and git access to your repos.
-- [Claude Code](https://claude.com/claude-code), signed in.
+- [Claude Code](https://claude.com/claude-code), signed in for the Claude-specific wizard and workflows.
+- Optional: Codex CLI, signed in for interactive Codex sessions or Codex delegation.
 - `uv`: run `brew install uv` first. `setup.sh` stops without it.
 - Ollama: the Mac app **or** the brew formula, not both. They use the same port.
   With neither, `setup.sh` installs the formula.
@@ -99,6 +100,71 @@ pass `--force`. If you skipped `harness-init`, write
 
 First task: open Claude Code at the workspace root and run
 `/agent-harness:fix-issue <number>`.
+
+### Optional: use interactive Codex alongside Claude Code
+
+A normal `bin/init` now also writes workspace-local `.codex/config.toml` and
+`.agents/skills/harness-fix-issue/` (explicit-invocation skill and policy). Already initialized? Run:
+
+```sh
+bin/init --wire-codex
+```
+
+This uses the existing workspace configuration without rewriting it or touching
+Claude settings. It never replaces a Codex file you wrote or edited, even with
+`--force`. A file `bin/init` wrote and nobody has edited since carries a digest of
+its own text; after you move or update the checkout, refresh those (old copies go
+to `.bak`) with `bin/init --wire-codex --force`.
+If the project has a custom Codex config, manually merge
+the two MCP server sections below (replace the path with the actual checkout).
+Preserve other settings and avoid duplicate server sections.
+
+```toml
+[mcp_servers.offload]
+command = "uv"
+args = ["run", "--quiet", "--script", "/path/to/harness/mcp/offload-server/server.py"]
+env_vars = ["LITELLM_MASTER_KEY"]
+tool_timeout_sec = 7200
+[mcp_servers.offload.env]
+HARNESS_ROOT = "/path/to/harness"
+
+[mcp_servers.delegate]
+command = "uv"
+args = ["run", "--quiet", "--script", "/path/to/harness/mcp/delegate-server/server.py"]
+env_vars = [
+  "LITELLM_MASTER_KEY", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+  "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+  "OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+  "OTEL_SERVICE_NAME",
+]
+tool_timeout_sec = 3900
+[mcp_servers.delegate.env]
+HARNESS_ROOT = "/path/to/harness"
+```
+
+If the proxy uses a custom key, export `LITELLM_MASTER_KEY` in the environment
+that launches Codex. The `env_vars` entries forward variables by name; Codex
+passes the servers nothing else beyond basics like `PATH` and `HOME`. Keep values
+out of the TOML file. `ANTHROPIC_API_KEY` is not forwarded: if you set
+`delegate: {allow_api_key: true}`, add it to delegate's list yourself.
+`tool_timeout_sec` matters too: without it Codex drops a long `delegate` or
+`compress_context` call after its default limit. For an existing project
+configuration, add these lines under each server before its `.env` table.
+
+Review the generated configuration, then open the configured workspace root
+on the same machine as the proxy. Trust the project only if appropriate.
+In a fresh interactive session, check that the two harness MCP servers are
+available and explicitly invoke `$harness-fix-issue <issue number>`. For a
+read-only smoke test first, ask Codex to call `workspace_search` against the
+index and verify a returned path before asking it to edit anything.
+
+The new project configuration does **not** set a model, provider, approvals,
+sandbox or API key. Use your signed-in frontier Codex model; the MCP servers
+do the bounded offload jobs. Do not copy the legacy
+`codex/config.toml.template` over your global configuration: it is for
+experimental direct proxy text calls, not ordinary interactive Codex agent
+use. Local MCP processes on your Mac are not automatically available to a
+remote cloud workspace. Test the tool calls on the machine you intend to use.
 
 ### Give it to a teammate
 

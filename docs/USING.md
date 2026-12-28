@@ -42,6 +42,19 @@ launchd interval, in a sane environment, and reports the exit code. That sentenc
 is the entire seam: the harness supplies the schedule, the repo supplies every
 judgement about which issues matter. See [§ The unattended watch](#the-unattended-watch).
 
+### Interactive Codex
+
+The same workspace context (`AGENTS.md`) and MCP servers can now serve an
+interactive Codex session, with no change to the frontier delegation adapter.
+For setup and safe migration of existing workspaces, see [SETUP.md](SETUP.md#optional-use-interactive-codex-alongside-claude-code).
+
+The workspace-local `$harness-fix-issue` skill and Claude's
+`/agent-harness:fix-issue` follow one shared workflow in
+`plugin/skills/fix-issue/workflow.md`; other plugin skills remain Claude-specific
+for now. Start at the configured workspace root, explicitly invoke the skill,
+and verify that the MCP tools are available. Do not equate connecting GitHub
+in a remote conversation with access to your machine's local proxy.
+
 ## The daily loop
 
 Four commands. Run them from the harness checkout.

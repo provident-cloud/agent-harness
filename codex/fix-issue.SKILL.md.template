@@ -1,0 +1,11 @@
+---
+name: harness-fix-issue
+description: Run the harness cross-repo issue workflow only when the user explicitly requests $harness-fix-issue or names this skill. It may edit multiple repositories.
+---
+
+Do not run the workflow on an implicit match; wait for explicit user direction.
+Read and follow the shared workflow at
+`__HARNESS_ROOT__/plugin/skills/fix-issue/workflow.md`.
+If the tools are missing, ask the user to open the configured workspace root in
+Codex, review the workspace MCP configuration, and trust it if appropriate.
+Use the issue number, URL or description from the user's request.
