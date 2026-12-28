@@ -111,31 +111,45 @@ bin/init --wire-codex
 ```
 
 This uses the existing workspace configuration without rewriting it or touching
-Claude settings. It never replaces existing Codex files, even with a normal
-`bin/init --force`. If the project has a custom Codex config, manually merge
+Claude settings. It never replaces a Codex file you wrote or edited, even with
+`--force`. A file `bin/init` wrote and nobody has edited since carries a digest of
+its own text; after you move or update the checkout, refresh those (old copies go
+to `.bak`) with `bin/init --wire-codex --force`.
+If the project has a custom Codex config, manually merge
 the two MCP server sections below (replace the path with the actual checkout).
 Preserve other settings and avoid duplicate server sections.
 
 ```toml
 [mcp_servers.offload]
 command = "uv"
-env_vars = ["LITELLM_MASTER_KEY"]
 args = ["run", "--quiet", "--script", "/path/to/harness/mcp/offload-server/server.py"]
+env_vars = ["LITELLM_MASTER_KEY"]
+tool_timeout_sec = 7200
 [mcp_servers.offload.env]
 HARNESS_ROOT = "/path/to/harness"
 
 [mcp_servers.delegate]
 command = "uv"
-env_vars = ["LITELLM_MASTER_KEY"]
 args = ["run", "--quiet", "--script", "/path/to/harness/mcp/delegate-server/server.py"]
+env_vars = [
+  "LITELLM_MASTER_KEY", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+  "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+  "OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+  "OTEL_SERVICE_NAME",
+]
+tool_timeout_sec = 3900
 [mcp_servers.delegate.env]
 HARNESS_ROOT = "/path/to/harness"
 ```
 
 If the proxy uses a custom key, export `LITELLM_MASTER_KEY` in the environment
-that launches Codex. The `env_vars` entries forward the variable by name to the
-two servers. Keep the value out of the TOML file. For an existing project
-configuration, add the line under each server before its `.env` table.
+that launches Codex. The `env_vars` entries forward variables by name; Codex
+passes the servers nothing else beyond basics like `PATH` and `HOME`. Keep values
+out of the TOML file. `ANTHROPIC_API_KEY` is not forwarded: if you set
+`delegate: {allow_api_key: true}`, add it to delegate's list yourself.
+`tool_timeout_sec` matters too: without it Codex drops a long `delegate` or
+`compress_context` call after its default limit. For an existing project
+configuration, add these lines under each server before its `.env` table.
 
 Review the generated configuration, then open the configured workspace root
 on the same machine as the proxy. Trust the project only if appropriate.

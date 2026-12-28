@@ -124,12 +124,23 @@ try:
     check("codex-only-mcp", set(cfg) == {"mcp_servers"})
     check("codex-server-names", set(cfg["mcp_servers"]) == {"offload", "delegate"})
     for server, entry in cfg["mcp_servers"].items():
+        extra = {k: entry.pop(k, None) for k in ("env_vars", "tool_timeout_sec")}
         check(f"codex-{server}-wiring", entry == {
             "command": "uv",
             "args": ["run", "--quiet", "--script", str(codex_root / "mcp" / f"{server}-server" / "server.py")],
             "env": {"HARNESS_ROOT": str(codex_root)},
-            "env_vars": ["LITELLM_MASTER_KEY"],
         })
+        check(f"codex-{server}-forwards-key", "LITELLM_MASTER_KEY" in (extra["env_vars"] or []))
+        # Codex stops waiting at its own default otherwise, long before the server does.
+        source = (TARGET / "mcp" / f"{server}-server" / "server.py").read_text()
+        limit = max(float(v.replace("_", "")) for v in
+                    re.findall(r"^(?:MAX_TIMEOUT_S|BIG_TIMEOUT) = ([\d_.]+)", source, re.M))
+        check(f"codex-{server}-outlasts-server", (extra["tool_timeout_sec"] or 0) > limit, str(extra))
+        if server == "delegate":
+            # What the delegate path reads from the environment, at its source.
+            text = (TARGET / "lib" / "harness_lib.py").read_text()
+            needed = {"CODEX_HOME", "CLAUDE_CONFIG_DIR", *re.findall(r'"(OTEL_(?:EXPORTER|SERVICE)_\w+)"', text)}
+            check("codex-delegate-env", len(needed) == 7 and needed <= set(extra["env_vars"]), str(needed))
     check("codex-skill-shared-workflow",
           str(codex_root / "plugin" / "skills" / "fix-issue" / "workflow.md") in skill.read_text()
           and (TARGET / "plugin" / "skills" / "fix-issue" / "workflow.md").is_file()
@@ -168,7 +179,7 @@ try:
     claude = json.loads((dual / ".mcp.json").read_text())["mcpServers"]
     codex = tomllib.loads((dual / ".codex/config.toml").read_text())["mcp_servers"]
     check("shared-server-definitions", set(claude) == set(codex) == {"offload", "delegate", "sample"}
-          and all({k: v for k, v in data.items() if k != "env_vars"} == claude[name]
+          and all({k: v for k, v in data.items() if k not in ("env_vars", "tool_timeout_sec")} == claude[name]
                   for name, data in codex.items())
           and claude["sample"]["args"][1] == str(codex_root))
     check("no-credential-for-unrelated-server", "env_vars" not in codex["sample"])
@@ -210,6 +221,7 @@ try:
     install_codex(other_ws, wiring)
     check("codex-symlink-safe", not (external / "config.toml").exists()
           and str(other_ws / ".codex" / "config.toml") in wiring.skipped)
+
     # A symlink above the workspace (another disk, macOS /tmp), or at its root, is
     # the user's layout. Deliberately not resolved: resolving it hides the bug.
     (tmp / "disk" / "real-ws").mkdir(parents=True)
@@ -221,8 +233,42 @@ try:
             ".mcp.json", ".claude/settings.json", ".codex/config.toml",
             ".agents/skills/harness-fix-issue/SKILL.md")), str(wiring.skipped))
 
+    # The checkout moves: --force refreshes what init wrote and nobody edited since.
     moved = tmp / "moved harness"
     shutil.copytree(codex_root, moved)
+    move_ws = tmp / "move-ws"
+    codex_only = [init.AGENT_ADAPTERS["codex"]]
+    init.wire_agents(codex_root, move_ws, init.Wiring(), adapters=codex_only)
+    m_config = move_ws / ".codex" / "config.toml"
+    m_skill = move_ws / ".agents" / "skills" / "harness-fix-issue" / "SKILL.md"
+    first = m_config.read_text()
+    init.wire_agents(moved, move_ws, init.Wiring(), adapters=codex_only)
+    check("refresh-needs-force", m_config.read_text() == first)
+    m_skill.write_text(m_skill.read_text().replace("Do not run", "Never run"))  # edited, stamp kept
+    edited = m_skill.read_text()
+    wiring = init.Wiring()
+    init.wire_agents(moved, move_ws, wiring, adapters=codex_only, force=True)
+    check("force-refreshes-unedited", str(moved) in m_config.read_text()
+          and (m_config.parent / "config.toml.bak").read_text() == first)
+    check("force-keeps-edited", m_skill.read_text() == edited and str(m_skill) in wiring.skipped)
+
+    # Definitions Codex can and cannot run. Neither kind may stop the wiring.
+    base = init.mcp_servers(codex_root)
+    toml = init.AGENT_ADAPTERS["codex"](codex_root, {
+        **base,
+        "remote": {"type": "http", "url": "https://example.test/mcp", "headers": {"X-Team": "a b"}},
+        "bare": {"command": "x"},
+        "team.docs": {"command": "x", "args": ["y"], "env": {"A.B": "c"}},
+        "stream": {"type": "sse", "url": "https://example.test/sse"},
+        "expands": {"command": "x", "env": {"TOKEN": "${TOKEN}"}},
+        "bad name": {"command": "x"},
+    })[0][0].text
+    got = tomllib.loads(toml)["mcp_servers"]
+    check("codex-http-server", got.get("remote") == {
+        "url": "https://example.test/mcp", "http_headers": {"X-Team": "a b"}}, str(got.get("remote")))
+    check("codex-no-args-server", got.get("bare") == {"command": "x", "args": []})
+    check("codex-dotted-name", got.get("team.docs") == {"command": "x", "args": ["y"], "env": {"A.B": "c"}})
+    check("codex-leaves-out-unsupported", set(got) == {*base, "remote", "bare", "team.docs"}, str(set(got)))
 
     def broken_client(root, servers):
         raise KeyError("command")
@@ -231,6 +277,15 @@ try:
     with contextlib.suppress(KeyError):
         init.wire_agents(codex_root, half, init.Wiring(), adapters=[init.AGENT_ADAPTERS["claude"], broken_client])
     check("render-all-before-writing", not half.exists())
+
+    # The hand-merge block in SETUP.md is the same config init writes.
+    setup = (TARGET / "docs" / "SETUP.md").read_text()
+    block = next(b for b in re.findall(r"```toml\n(.*?)```", setup, re.S) if "[mcp_servers.offload]" in b)
+    doc_root = Path("/path/to/harness")
+    doc_servers = json.loads((TARGET / "claude" / "mcp.json.template").read_text()
+                             .replace("__HARNESS_ROOT__", str(doc_root)))["mcpServers"]
+    check("setup-doc-matches", tomllib.loads(block) == tomllib.loads(
+        init.AGENT_ADAPTERS["codex"](TARGET, doc_servers)[0][0].text))
 
     # A home-directory workspace is refused before config/ records it; config-only
     # runs do not touch the workspace, so they still work.

@@ -19,7 +19,7 @@ from typing import Any, Callable
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 import harness_lib as h  # noqa: E402
 from workspace_adapters import (  # noqa: E402
-    AGENT_ADAPTERS, MARKER, Adapter, WorkspaceFile, mcp_servers,
+    AGENT_ADAPTERS, MARKER, Adapter, WorkspaceFile, is_unedited, mcp_servers,
 )
 
 import yaml  # noqa: E402  (declared above; used for the --print-answers dump)
@@ -569,11 +569,13 @@ def install_group(ws: Path, group: tuple[WorkspaceFile, ...], force: bool, wirin
         elif not dest.exists():
             pending.append((dest, file.text, False))
             continue
-        elif force and file.replaceable and dest.is_file():
-            pending.append((dest, file.text, True))
-            continue
+        elif dest.is_file() and (file.replaceable or is_unedited(dest.read_bytes().decode(errors="replace"))):
+            if force:
+                pending.append((dest, file.text, True))
+                continue
+            reason = "exists with different content; use --force to replace"
         else:
-            reason = "exists; use --force to replace" if file.replaceable else "exists; merge by hand"
+            reason = "exists; merge by hand"
         h.warn(f"{dest} {reason} -- skipped")
         wiring.skipped.append(str(dest))
         return
@@ -655,7 +657,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--no-symlinks", action="store_true", help="generate config/ only")
-    mode.add_argument("--wire-codex", action="store_true", help="add Codex wiring to an existing initialized workspace; do not rewrite config")
+    mode.add_argument("--wire-codex", action="store_true", help="add Codex wiring to an existing initialized workspace; do not rewrite config (with --force: refresh unedited Codex files)")
     return p.parse_args(argv)
 
 
@@ -703,11 +705,11 @@ def main(argv: list[str] | None = None) -> int:
     root = h.harness_root()
 
     if args.wire_codex:
-        if args.answers or args.workspace or args.print_answers or args.non_interactive or args.force:
-            raise h.HarnessError("--wire-codex uses the existing harness config; do not combine with other init options")
+        if args.answers or args.workspace or args.print_answers or args.non_interactive:
+            raise h.HarnessError("--wire-codex uses the existing harness config; combine it only with --force")
         cfg = h.load_config()
         wiring = Wiring()
-        wire_agents(root, cfg.workspace_root, wiring, adapters=[AGENT_ADAPTERS["codex"]])
+        wire_agents(root, cfg.workspace_root, wiring, adapters=[AGENT_ADAPTERS["codex"]], force=args.force)
         h.info(f"Codex wiring: {len(wiring.links)} current, {len(wiring.skipped)} skipped")
         h.info("Open the workspace root in Codex, inspect the project config and trust it if appropriate.")
         return 1 if wiring.skipped else 0
