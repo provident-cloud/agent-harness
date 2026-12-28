@@ -136,10 +136,15 @@ if a[:3] == ["api", "--paginate", "--slurp"]:  # the rules of a branch, the chec
     if path.startswith("commits/"):
         sha, what = path.split("/")[1:]
         mine = fixture.get("checks_sha") in (None, sha)
-        if what.startswith("check-runs") and "checks_later" in fixture:  # the next read gives these
-            (out / "fixture.json").write_text(json.dumps({**fixture, "checks": fixture["checks_later"]}))
-        page = ({"check_runs": [{"name": n, "app": {"id": by}, "status": "completed" if end else "in_progress",
-                                 "conclusion": end or None} for n, by, end in fixture.get("checks", []) if mine]}
+        if what.startswith("check-runs") and fixture.get("checks_steps"):  # one for each read
+            fixture["checks"] = fixture["checks_steps"].pop(0)
+            (out / "fixture.json").write_text(json.dumps(fixture))
+            if fixture["checks"] == "502":
+                print("gh: Server Error (HTTP 502)", file=sys.stderr)
+                sys.exit(1)
+        page = ({"check_runs": [{"id": -k, "name": n, "app": {"id": by}, "conclusion": end or None,
+                                 "status": "completed" if end else "in_progress"}  # newest first
+                                for k, (n, by, end) in enumerate(fixture.get("checks", [])) if mine]}
                 if what == "check-runs?per_page=100" else
                 {"statuses": [{"context": n, "state": state} for n, state in fixture.get("posted", [])]})
     elif path == "rules/branches/next?per_page=100":
@@ -365,6 +370,9 @@ if a[:2] == ["worktree", "remove"]:
     with (out / "events.jsonl").open("a") as f:
         f.write(json.dumps({"tool": "git-remove", "argv": a}) + "\n")
     time.sleep(float(os.environ.get("TEST_SLOW_REMOVE", "0")))
+if a[:1] == ["fetch"] and os.environ.get("TEST_FETCH_FAIL"):  # before the last look at the checks
+    if len(json.loads((Path(os.environ["OUT"]) / "fixture.json").read_text()).get("checks_steps", [])) == 1:
+        sys.exit(1)
 os.execv(os.environ["TEST_REAL_GIT"], [os.environ["TEST_REAL_GIT"], *a])
 '''
 
@@ -3951,7 +3959,7 @@ try:
     for name, end in (("green", "success"), ("failed", "failure")):
         with case(f"round-checks-stay-{name}"):  # the run that opened the PR waits some minutes itself
             head = needing(f"round-checks-stay-{name}")
-            on_github(checks_later=[["mcp-gate", CI, end]])
+            on_github(checks_steps=[[["mcp-gate", CI, ""]], "502", [["mcp-gate", CI, end]]])
             p = rounds(AGENT_WORKER_CHECKS_STAY="60")
             check(f"round-checks-stay-{name}", p.returncode == 0 and len(rows("gate")) == 1
                   and merges() == ([head] if name == "green" else [])
@@ -4021,6 +4029,46 @@ try:
         check("round-checks-closed", not merges() and human_label() and "PR #1 was closed" in posts()[-1],
               p.stdout + p.stderr)
 
+    with case("round-checks-closed-no-label"):  # a new PR that got no label does not hide that
+        needing("round-checks-closed-no-label")
+        rounds()
+        on_github(checks=[["mcp-gate", CI, "success"]])
+        (OUT / "created.json").write_text(json.dumps(
+            {**json.loads((OUT / "created.json").read_text()), "number": 2}))
+        data = json.loads((OUT / "fixture.json").read_text())
+        data["prs"] = [{**json.loads((OUT / "created.json").read_text()), "state": "OPEN", "isDraft": False,
+                        "mergeable": "MERGEABLE", "isCrossRepository": False, "labels": []}]
+        (OUT / "fixture.json").write_text(json.dumps(data))
+        p = rounds()
+        check("round-checks-closed-no-label", not merges() and any(
+            a[3].endswith("/issues/2/labels") and "labels[]=agent:needs-human" in a
+            for a in calls("api", "--method", "POST"))
+              and "PR #1 was closed" in posts()[-1], p.stdout + p.stderr)
+
+    with case("round-checks-cancelled"):  # nothing newer runs: a person must look
+        needing("round-checks-cancelled", checks=[["mcp-gate", CI, "cancelled"], ["mcp-gate", 99, ""]])
+        p = rounds()
+        check("round-checks-cancelled", not merges() and human_label()
+              and "`mcp-gate` ended with cancelled" in posts()[-1], p.stdout + p.stderr)
+
+    with case("round-checks-paused"):  # the 60 minutes do not run while a person holds the PR
+        needing("round-checks-paused")
+        rounds()
+        TRIES.write_text(json.dumps({**tries(), "_rounds": {"one": {**round_tries(), "checks": {
+            **round_tries()["checks"], "since": time.time() - 3601}}}}))
+        on_github(pr_labels=[{"name": "agent:needs-human"}])
+        rounds()
+        on_github()
+        p = rounds()
+        check("round-checks-paused", waits(p) and not merges(), p.stdout + p.stderr)
+
+    with case("round-checks-stay-fetch"):  # one failed fetch does not end the wait
+        head = needing("round-checks-stay-fetch")
+        on_github(checks_steps=[[["mcp-gate", CI, ""]]] * 2 + [[["mcp-gate", CI, "success"]]])
+        p = rounds(AGENT_WORKER_CHECKS_STAY="60", TEST_FETCH_FAIL="1")
+        check("round-checks-stay-fetch", p.returncode == 0 and "cannot fetch next" in p.stderr
+              and merges() == [head], p.stdout + p.stderr)
+
     # Each kind of answer, and the merge call that it gives: GitHub refuses it with 405, and that
     # uses no try. "merge": the call goes through.
     for name, facts, extra, calls_made in (
@@ -4029,9 +4077,10 @@ try:
             ("same-name", {"required": [["gate", CI]], "checks": [["gate", CI, "success"], ["gate", CI, ""]],
                            "posted": [["gate", "success"]]}, {}, 0),
             ("worker-status", {"required": [["gate", CI]], "checks": [], "posted": [["gate", "success"]]}, {}, 1),
+            ("cancelled-then-new", {"checks": [["mcp-gate", CI, ""], ["mcp-gate", CI, "cancelled"]]}, {}, 0),
             ("other-app", {"checks": [["mcp-gate", 99, "success"]]}, {}, 0),
             ("classic", {"required": [], "classic": ["mcp-gate"], "posted": [["mcp-gate", "pending"]]}, {}, 0),
-            ("green-but-refused", {"checks": [["mcp-gate", CI, "success"]]}, {}, 1)):
+            ("green-but-refused", {"checks": [["mcp-gate", CI, "success"]]}, {}, 4)):
         with case(f"round-checks-{name}"):
             needing(f"round-checks-{name}")
             on_github(**facts)

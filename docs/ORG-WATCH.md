@@ -628,7 +628,8 @@ merges the round, without a new gate run.
   then run on the new commit.
 - A required check that fails sends the round to a person at once. After 60 minutes,
   so does one that never started or has not ended. The comment names the check. Run it
-  again on GitHub, or push a fix to the round branch, then remove `agent:needs-human`.
+  again on GitHub, or push a fix to the round branch, then remove `agent:needs-human`. A
+  cancelled check counts as failed, unless a newer run has its name.
 - If a person closes the PR during the wait, the worker does not merge the round. It
   opens a new PR with `agent:needs-human`.
 

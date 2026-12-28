@@ -2235,13 +2235,16 @@ def required_checks(base: str) -> list[tuple[str, int | None]] | None:
 def checks_state(head: str, required: list | None) -> tuple[str, str]:
     """("green", "pending", "failed" or "unknown", why) of the required checks on head.
 
-    A name can have more than one check run, and a commit status too: all must be green."""
+    A name can have more than one check run, and a commit status too: all must be green. But a
+    cancelled run does not count when a newer one has its name: the workflow started again."""
     if required is None:
         return "unknown", "the worker cannot read the rules of the base branch"
     pages, no_runs = read_api(f"commits/{head}/check-runs?per_page=100")
     runs = [(r["name"], (r.get("app") or {}).get("id"),
-             r["conclusion"] if r["status"] == "completed" else "") for page in pages
-            for r in page["check_runs"]]
+             r["conclusion"] if r["status"] == "completed" else "")
+            for r in sorted((r for page in pages for r in page["check_runs"]), key=lambda r: r["id"])]
+    runs = [r for i, r in enumerate(runs)
+            if r[2] != "cancelled" or r[:2] not in [newer[:2] for newer in runs[i + 1:]]]
     pages, no_posted = read_api(f"commits/{head}/status?per_page=100")
     posted = [(s["context"], "" if s["state"] == "pending" else s["state"]) for page in pages
               for s in page["statuses"]]
@@ -2764,6 +2767,10 @@ class Rounds:
                     lock.close()
         if self.tries.get("_held", {}) != self.held:  # For `bin/org-watch status`.
             self.tries.update(lambda t: t.__setitem__("_held", self.held))
+        paused = [name for name in self.held if "checks" in self.tries.get("_rounds", {}).get(name, {})]
+        if paused:  # A person put the label on it: the wait for checks starts again without it.
+            self.tries.update(lambda t: [t["_rounds"][name]["checks"].update(since=time.time())
+                                         for name in paused])
         if any(name not in self.commits for name in self.tries.get("_rounds", {})):
             # It landed, perhaps by a person's hand. The name can start again.
             self.tries.update(lambda t: t.__setitem__("_rounds", {
@@ -3082,15 +3089,22 @@ def wait_for_checks(job: Job, name: str, head: str, target: str, state: str, why
 
 def stay_for_checks(common: Path, land: str, head: str, target: str,
                     deadline: float | None) -> tuple[str, str]:
-    """checks_state when it is no longer pending, the base moved, or this run has no time left."""
+    """checks_state when it is green or failed, the base moved, or this run has no time left.
+
+    The first look could read the checks. So one failed read or fetch does not end the wait."""
     end = time.time() + float(os.environ.get("AGENT_WORKER_CHECKS_STAY", CHECKS_STAY))
     if deadline is not None:
         end = min(end, deadline - TAIL)
     poll = float(os.environ.get("AGENT_WORKER_CHECKS_POLL", CHECKS_POLL))
     while True:
         state, why = checks_state(head, required_checks(land))
-        if state != "pending" or time.time() + poll > end or base_commit(common, land) != target:
+        if state in ("green", "failed") or time.time() + poll > end:
             return state, why
+        try:
+            if base_commit(common, land) != target:
+                return "pending", f"`{land}` moved, so the round is tested again"
+        except (OSError, subprocess.SubprocessError) as exc:  # merge_now looks again.
+            print(f"agent-worker: cannot fetch {land} ({type(exc).__name__})", file=sys.stderr)
         time.sleep(poll)
 
 
@@ -3119,7 +3133,9 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
             did.end("deferred", "person_took_it")
         return status.succeeded
     waited = tries.get("_rounds", {}).get(name, {}).get("checks")
-    if waited and number is None:  # Its checks can be green: do not merge what a person closed.
+    # Its checks can be green: do not merge what a person closed. The number can be that of a new
+    # PR, which a run opened for this but could not label.
+    if waited and number != waited["pr"]:
         status.non_retryable = True
         job.outcome = f"PR #{waited['pr']} was closed while its required checks ran"
         did.end("needs_person", "pr_closed")
@@ -3241,8 +3257,9 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
                 return 0
     if state in ("failed", "pending"):
         return wait_for_checks(job, name, head, target, state, unready)
-    # When the worker cannot tell, GitHub's answer to the merge call decides.
-    why = merge_now(job, str(number), number, head, target, land, common, auto, once=required != [])
+    # When the worker cannot tell, GitHub's answer to the merge call decides. When they are green,
+    # GitHub can need some seconds to see it: merge_now repeats the call.
+    why = merge_now(job, str(number), number, head, target, land, common, auto, once=state != "green")
     opening.close()
     land_lock.close()
     if why is not None and required != [] and why.startswith("GitHub refused") and "HTTP 405" in why:
