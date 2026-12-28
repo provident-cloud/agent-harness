@@ -623,8 +623,13 @@ merges the round, without a new gate run.
 
 - While the checks run, later ticks do work of other rounds, but start no gate.
 - If the base moves, the worker merges it in and runs the gate again. The checks
-  then run on the new commit.
-- The wait holds no lock that other runs need: they still open PRs into rounds. If a
+  then run on the new commit. This has no upper limit: with a base that moves all the time, a
+  round or an issue's PR can wait for ever. Only a landing stops, with an alert issue.
+- If the checks are green and GitHub still refuses the merge with HTTP 405, another rule can be the
+  reason, for example a required review. That uses no try either, and a person is asked after 60 minutes.
+- The wait holds neither the lock of the base branch nor that of the PRs into rounds: other lanes
+  still open PRs into rounds. But it holds its run slot, as a gate does. With one slot
+  (`max_concurrent_ticks`), no other run of any repo starts for up to 15 minutes. If a
   protected PR into the round opens in that time, the round waits for it, also when its
   checks are green. The 60 minutes below start again when a person has decided.
 - A required check that fails sends the round to a person at once. After 60 minutes,
@@ -653,6 +658,9 @@ status. Without them the worker cannot see a failed check. It then tries the mer
 each tick, and GitHub decides. A failed check reaches a person only after 60 minutes.
 Update every Mac that runs workers first: an older `bin/org-watch app check` refuses an App
 with Checks read.
+
+Do not put the App in the bypass list of the ruleset. When the worker cannot read the checks, it leaves
+the decision to GitHub, and GitHub lets an App with a bypass merge with no check.
 
 Give each required check a name that no other job has, and bind it to its App (for
 GitHub Actions, `integration_id` 15368). Do not require the name `gate`: the worker
