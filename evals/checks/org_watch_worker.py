@@ -329,6 +329,8 @@ elif a[:2] == ["pr", "view"]:
     pr["headRefOid"] = subprocess.run([real, "ls-remote", "origin", ref], check=True,
                                       capture_output=True, text=True).stdout.split()[0]
     pr.update(fixture.get("view", {}))
+    if not (out / "created-again").exists():
+        pr.update(fixture.get("first_view", {}))
     if (out / "gate.jsonl").exists():
         pr.update(fixture.get("view_after_gate", {}))
     ran = (out / "claude.jsonl").exists()
@@ -351,6 +353,8 @@ elif a[:2] == ["pr", "create"]:
     if os.environ.get("TEST_PR_FAIL"):
         print("PR creation failed", file=sys.stderr)
         sys.exit(1)
+    if (out / "created.json").exists():
+        (out / "created-again").write_text("")
     (out / "created.json").write_text(json.dumps({"baseRefName": opt("--base"), "headRefName": opt("--head")}))
     print("https://example.com/acme/app/pull/1")
 else:

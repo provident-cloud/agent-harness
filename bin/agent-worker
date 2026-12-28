@@ -3617,8 +3617,8 @@ class Landing:
         full = Combined(target, tips, self.rec["at"])
         if not full.names:
             return self.end("no round is left in it", "deferred", "person_took_it")
-        if self.pr_state() == "CLOSED":  # Before test() or merge() replaces that PR, whatever its commit is.
-            return self.closed()
+        if why := self.pr_ended():  # Before test() or merge() replaces that PR, whatever its commit is.
+            return self.stopped(why)
         seen = self.rec.get("seen", {})
         if full.tree not in seen:
             return self.test(full)
@@ -3671,15 +3671,23 @@ class Landing:
             found.append((name, tip))
         return found
 
-    def pr_state(self) -> str:
-        """The state of the PR that waits for its required checks, or "". CLOSED: a person did it, because
-        drop_branch() forgets the wait before the worker itself closes the PR."""
-        wait = self.rec.get("checks")
-        return view_pr(wait["pr"])["state"] if wait else ""
+    def pr_ended(self) -> str:
+        """How a person stopped the PR that waits for its required checks, or "". The worker itself did not
+        close it: drop_branch() forgets the wait first.
 
-    def closed(self) -> bool:
-        return self.alert(f"PR #{self.rec['checks']['pr']} was closed while its required checks ran, so its rounds "
-                          "are not merged", ("needs_person", "pr_closed"), only_person=True)
+        A person can also merge it, and by squash or rebase the base then has the work but not the rounds'
+        commits. That stops nothing: the next PR of this landing changes no file, and brings those commits."""
+        wait = self.rec.get("checks")
+        pr = view_pr(wait["pr"]) if wait else {"state": ""}
+        if pr["state"] == "CLOSED":
+            return f"PR #{wait['pr']} was closed while its required checks ran, so its rounds are not merged"
+        if pr["state"] == "MERGED" and (pr["baseRefName"] != self.land
+                                        or base_commit(self.common, self.land) == wait["base"]):
+            return f"PR #{wait['pr']} was merged, but `{self.land}` does not have it, so its rounds are not there"
+        return ""
+
+    def stopped(self, why: str) -> bool:
+        return self.alert(why, ("needs_person", "pr_closed"), only_person=True)
 
     def stale(self, tested: Combined, parts: dict[str, str]) -> bool:
         """During the gate: its result is of no use, because the tree to land is another one now."""
@@ -3782,11 +3790,10 @@ class Landing:
             if not set(tree.names) <= {name for name, _ in self.open_rounds()}:
                 return True
             branch = f"{LANDING}{int(self.rec['at'])}-{tree.head[:10]}"
-            state = self.pr_state()  # Again: the wait for the locks can take minutes.
-            if state == "MERGED" and base_commit(self.common, self.land) != tree.target:
-                return True  # Look again: the base has it now.
-            if state in ("CLOSED", "MERGED"):  # Merged, but not into the base: a person changed that PR.
-                return self.closed()
+            if why := self.pr_ended():  # Again: the wait for the locks can take minutes.
+                return self.stopped(why)
+            if base_commit(self.common, self.land) != tree.target:
+                return True  # A person merged it just now.
             self.drop_branch(but=branch)
             number = open_pr_of(branch, self.land)[0]
             if number is None and "checks" in self.rec:  # The list does not show it yet.

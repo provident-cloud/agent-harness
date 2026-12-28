@@ -803,6 +803,43 @@ with case("land-checks-person-merged"):  # a person merged it in the wait
     check("land-checks-person-merged", p.returncode == 0 and not merges() and in_next("one", "two") and not alerts()
           and not has_round() and not has_round("two") and "checks" not in tries()["_land"], p.stdout + p.stderr)
 
+for how, moved in (("squash", False), ("rebase", False), ("squash", True)):
+    name = f"land-checks-person-{how}{'-moved' if moved else ''}"
+    with case(name):  # the base has the work, but not the rounds' commits: no alert, and it lands one time
+        needs_checks(name)
+        land()
+        wait = tries()["_land"]["checks"]
+        new = wait["base"]
+        for part in ((wait["head"],) if how == "squash" else (f"{wait['head']}^1", wait["head"])):
+            new = git(REPO, "commit-tree", f"{part}^{{tree}}", "-p", new, "-m", "acme")
+        git(REPO, "push", "-q", "origin", f"{new}:refs/heads/next")
+        if moved:
+            change("next", "origin/next", "person.txt", merge=False)
+        before = git(BARE, "rev-parse", "next^{tree}")
+        edit_fixture(first_view={"state": "MERGED"})  # The next PR waits for its own checks.
+        p = land()
+        waits = "waits for required checks" in p.stdout and not alerts() and not merges()
+        edit_fixture(checks=GREEN)
+        p = land()
+        check(name, waits and not alerts() and len(merges()) == 1 and len(calls("pr", "create")) == 2
+              and git(BARE, "rev-parse", "next^{tree}") == before and in_next("one", "two")
+              and len(rows("gate")) == 1 + moved and not has_round() and not has_round("two"), p.stdout + p.stderr)
+        p = land(later=True)
+        check(f"{name}-once", len(merges()) == 1 and len(calls("pr", "create")) == 2 and not alerts()
+              and not tries()["_land"].get("rounds"), p.stdout + p.stderr)
+
+for name, view in (("other-base", {"baseRefName": "main"}), ("reset", {})):
+    with case(f"land-checks-merged-{name}"):  # merged, and the base does not have it: a person must look
+        needs_checks(f"land-checks-merged-{name}")
+        land()
+        if view:
+            change("next", "origin/next", "person.txt", merge=False)
+        edit_fixture(checks=GREEN, first_view={"state": "MERGED", **view})
+        p = land()
+        check(f"land-checks-merged-{name}", in_next() and not merges() and len(calls("pr", "create")) == 1
+              and len(alerts()) == 1 and "PR #1 was merged, but `next` does not have it" in alerts()[0]
+              and len(rows("gate")) == 1, p.stdout + p.stderr)
+
 with case("land-checks-blocked"):  # a protected PR into round one opens in the wait: that round is taken out
     needs_checks("land-checks-blocked")
     land()
