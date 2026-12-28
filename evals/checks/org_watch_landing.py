@@ -618,3 +618,181 @@ with case("land-time-for-one-gate"):  # the second gate would have too little ti
     p = land(TEST_GATE_BAD="two.txt")
     check("land-time-for-one-gate", one == (1, False, "round: infra_error/no_gate_time") and in_next("one")
           and len(rows("gate")) == 2, f"{one} {p.stdout + p.stderr}")
+
+# -------------------------------------------------------- required checks of the base branch
+CI = 15368
+RUNS, GREEN, RED = [["ci", CI, ""]], [["ci", CI, "success"]], [["ci", CI, "failure"]]
+
+
+def needs_checks(name: str, checks: list = RUNS, **kw: object) -> list[str]:
+    """Two complete rounds, and a base branch that requires the check `ci`."""
+    heads = some(name, **kw)
+    edit_fixture(required=[["ci", CI]], checks=checks)
+    return heads
+
+
+def land_waits(p: subprocess.CompletedProcess) -> bool:
+    """The landing goes on in a later run: nothing merged, no failure counted and nobody asked."""
+    rec = tries()["_land"]
+    return (p.returncode == 0 and "waits for required checks" in p.stdout and in_next() and not alerts()
+            and "refused" not in rec and "retry" not in rec and len(rec["rounds"]) == 2)
+
+
+def age_wait() -> None:
+    state = tries()
+    state["_land"]["checks"]["since"] = time.time() - 3601
+    TRIES.write_text(json.dumps(state))
+
+
+with case("land-checks-pending"):  # while they run, the lanes do other work
+    needs_checks("land-checks-pending", issues=[of(3, "three"), of(4, "four")])
+    p = land()
+    head = tries()["_land"]["checks"]["head"]
+    check("land-checks-pending", land_waits(p) and not merges() and len(calls("pr", "create")) == 1
+          and "when the required checks pass" in option(calls("pr", "create")[0], "--body")
+          and ends() == ["round: deferred/checks_pending"], p.stdout + p.stderr)
+    landing_pr = (OUT / "created.json").read_text()
+    p = land(limits={"active": 3})
+    check("land-checks-other-work", land_waits(p) and agent_branches() == ["agent/issue-3"]
+          and len(calls("pr", "create", "--base", "next")) == 1 and len(rows("gate")) == 1, p.stdout + p.stderr)
+    edit_fixture(checks=GREEN)
+    (OUT / "merged.json").unlink()  # PR #1 is the landing's again, not that of issue 3
+    (OUT / "created.json").write_text(landing_pr)
+    p = land(limits={"active": 3})
+    check("land-checks-green", in_next("one", "two") and head in merges() and len(rows("gate")) == 1
+          and not alerts() and not {"checks", "branch", "rounds"} & set(tries()["_land"]), p.stdout + p.stderr)
+
+for name, last in (("green", GREEN), ("failed", RED)):
+    with case(f"land-checks-stay-{name}"):  # one run waits itself; the base lock and the PR lock are free
+        needs_checks(f"land-checks-stay-{name}")
+        edit_fixture(checks_steps=[RUNS, "502", RUNS, last])
+        p = land(AGENT_WORKER_CHECKS_STAY="60")
+        check(f"land-checks-stay-{name}", p.returncode == 0 and len(rows("gate")) == 1
+              and in_next(*(("one", "two") if name == "green" else ())) and len(alerts()) == (name == "failed"),
+              p.stdout + p.stderr)
+
+with case("land-checks-locks"):  # during the wait other runs can open PRs into rounds
+    needs_checks("land-checks-locks")
+    (OUT / "token").write_text("acme-app-token")
+    env = tick_env("commit", **{
+        "HARNESS_POLICY": json.dumps({**POLICY, "worker": {"kind": "standard", "gate": "scripts/gate.sh",
+                                                           "check": "scripts/check.sh", "rounds": "required"}}),
+        "HARNESS_ROUND_LIMITS": '{"size": 0, "lines": 0, "hours": 0, "land": 4}',
+        "HARNESS_AUTO_MERGE": AUTO, "AGENT_WORKER_MERGE_WAIT": "0",
+        "AGENT_WORKER_CHECKS_STAY": "60", "AGENT_WORKER_CHECKS_POLL": "0.2"})
+    run_now = subprocess.Popen([WORKER_PYTHON, str(TARGET / "bin/agent-worker")], cwd=REPO, env=env,
+                               text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    wait_for(lambda: TRIES.exists() and "checks" in tries().get("_land", {}), 60)
+    free = []
+    for lock_name in ("agent-merge", "agent-open-pr"):
+        with (TRIES.parent / f"{lock_name}.lock").open("a") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)  # It raises when the run holds it.
+            free.append(lock_name)
+    base = change("next", "origin/next", "person.txt", merge=False)  # The base moves in the wait.
+    edit_fixture(checks=GREEN)
+    text = run_now.communicate(timeout=90)[0]
+    take_works()
+    check("land-checks-locks", len(free) == 2 and in_next("one", "two") and len(rows("gate")) == 2
+          and len(merges()) == 1 and next_parents() == [base, merges()[0]] and exact_trees(), text)
+
+with case("land-checks-base-moved"):  # green checks of the old commit do not merge the new one
+    needs_checks("land-checks-base-moved")
+    first = land_waits(land())
+    old = tries()["_land"]["checks"]["head"]
+    base = change("next", "origin/next", "person.txt", merge=False)
+    edit_fixture(checks=GREEN, checks_sha=old)
+    p = land()
+    new = tries()["_land"]["checks"]["head"]
+    check("land-checks-base-moved", first and land_waits(p) and not merges() and len(rows("gate")) == 2 and new != old
+          and git(BARE, "for-each-ref", "--format=%(objectname)", "refs/heads/landing/") == new, p.stdout + p.stderr)
+    edit_fixture(checks_sha=new)
+    p = land()
+    check("land-checks-new-head", merges() == [new] and next_parents() == [base, new] and in_next("one", "two"),
+          p.stdout + p.stderr)
+
+with case("land-checks-no-time"):  # the base moved in the wait: a later run has the time for the gate
+    needs_checks("land-checks-no-time")
+    land()
+    edit_fixture(checks_steps=[RUNS] * 3 + [GREEN])
+    base = change("next", "origin/next", "person.txt", merge=False)
+    p = land(AGENT_WORKER_GATE_TIMEOUT="60", HARNESS_WORKER_DEADLINE=str(time.time() + 300 + 50),
+             AGENT_WORKER_CHECKS_STAY="60", TEST_GATE_PERSON="")
+    check("land-checks-no-time", len(rows("gate")) == 2 and "slow" not in tries()["_land"], p.stdout + p.stderr)
+
+with case("land-checks-failed"):  # a person hears of it, and no round is blamed
+    needs_checks("land-checks-failed", checks=RED)
+    p = land(HARNESS_NOTIFY='["acme-lead"]')
+    check("land-checks-failed", in_next() and not merges() and len(alerts()) == 1 and alerts()[0].startswith("@acme-lead ")
+          and "PR #1 is not merged" in alerts()[0] and "`ci` ended with failure" in alerts()[0]
+          and not tries().get("_rounds") and ends() == ["round: needs_person/checks_failed"]
+          and "landing/" in git(BARE, "for-each-ref") and "checks" not in tries()["_land"], p.stdout + p.stderr)
+    p = land()
+    check("land-checks-failed-waits", "#77 waits" in p.stdout and len(alerts()) == 1 and not merges(), p.stdout + p.stderr)
+    edit_fixture(states={"77": {"state": "CLOSED"}}, checks=GREEN)
+    (OUT / "created.json").unlink()
+    p = land()
+    check("land-checks-released", in_next("one", "two") and len(rows("gate")) == 1
+          and "landing/" not in git(BARE, "for-each-ref"), p.stdout + p.stderr)
+
+with case("land-checks-late"):  # it never starts
+    needs_checks("land-checks-late", checks=[])
+    first = land_waits(land())
+    age_wait()
+    p = land()
+    check("land-checks-late", first and in_next() and len(alerts()) == 1 and "`ci` has not started" in alerts()[0]
+          and "after 60 minutes" in alerts()[0] and ends()[-1] == "round: needs_person/checks_late", p.stdout + p.stderr)
+
+with case("land-checks-closed"):  # a person closed the PR: green checks do not merge it, and no new PR opens
+    needs_checks("land-checks-closed")
+    land()
+    edit_fixture(checks=GREEN, view={"state": "CLOSED"})
+    p = land()
+    check("land-checks-closed", in_next() and not merges() and len(calls("pr", "create")) == 1 and len(alerts()) == 1
+          and "PR #1 was closed" in alerts()[0] and ends()[-1] == "round: needs_person/pr_closed", p.stdout + p.stderr)
+
+with case("land-checks-person-merged"):  # a person merged it in the wait
+    needs_checks("land-checks-person-merged")
+    land()
+    head = tries()["_land"]["checks"]["head"]
+    git(BARE, "update-ref", "refs/heads/next", head)
+    edit_fixture(checks=GREEN)
+    p = land()
+    check("land-checks-person-merged", p.returncode == 0 and not merges() and in_next("one", "two") and not alerts()
+          and not has_round() and not has_round("two") and "checks" not in tries()["_land"], p.stdout + p.stderr)
+
+with case("land-checks-blocked"):  # a protected PR into round one opens in the wait: that round is taken out
+    needs_checks("land-checks-blocked")
+    land()
+    edit_fixture(checks=GREEN, prs=[pr_into("one")])
+    p = land()
+    check("land-checks-blocked", in_next("two") and has_round() and len(rows("gate")) == 2, p.stdout + p.stderr)
+
+with case("land-checks-refused"):  # GitHub says no although they are green: no failure is counted
+    needs_checks("land-checks-refused", checks=GREEN)
+    for _ in range(4):
+        p = land(TEST_MERGE_FAIL="405")
+    check("land-checks-refused", land_waits(p) and len(rows("gate")) == 1, p.stdout + p.stderr)
+    age_wait()
+    p = land(TEST_MERGE_FAIL="405")
+    check("land-checks-refused-late", len(alerts()) == 1 and "HTTP 405" in alerts()[0], p.stdout + p.stderr)
+
+with case("land-checks-no-permission"):  # one merge call, and GitHub decides
+    needs_checks("land-checks-no-permission")
+    extra = {"TEST_CHECKS_FAIL": "Resource not accessible by integration (HTTP 403)"}
+    p = land(TEST_MERGE_FAIL="405", **extra)
+    first = land_waits(p) and len(merges()) == 1
+    p = land(**extra)
+    check("land-checks-no-permission", first and in_next("one", "two") and len(rows("gate")) == 1, p.stdout + p.stderr)
+
+with case("land-checks-none"):  # nothing is required: a refused merge counts, as before
+    some("land-checks-none")
+    p = land(TEST_MERGE_FAIL="405")
+    check("land-checks-none", tries()["_land"]["refused"] == 1 and "checks" not in tries()["_land"]
+          and len(merges()) == 4 and "merges them now." in option(calls("pr", "create")[0], "--body"), p.stdout + p.stderr)
+
+with case("land-checks-alone"):  # a round that lands alone starts no gate while a landing waits
+    needs_checks("land-checks-alone")
+    land()
+    change("round/three", "origin/next", ".github/workflows/ci.yml")
+    p = land()
+    check("land-checks-alone", land_waits(p) and len(rows("gate")) == 1 and not human_label(), p.stdout + p.stderr)

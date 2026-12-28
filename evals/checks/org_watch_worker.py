@@ -91,6 +91,7 @@ if fresh:
 # PRs that open after the tick's first list, or during a gate.
 fixture["prs"] += fixture.get("late_prs", []) if (out / "fresh").exists() else []
 fixture["prs"] += fixture.get("gate_prs", []) if (out / "gate.jsonl").exists() else []
+fixture["prs"] += fixture.get("wait_prs", []) if fixture.get("checks_steps") == [] else []  # after the last step
 if fresh and os.environ.get("TEST_FRESH") == "fail":
     print("net/http: TLS handshake timeout", file=sys.stderr)
     sys.exit(1)
@@ -150,7 +151,7 @@ if a[:3] == ["api", "--paginate", "--slurp"]:  # the rules of a branch, the chec
     elif path == "rules/branches/next?per_page=100":
         page = [{"type": "deletion"}] + [{"type": "required_status_checks", "parameters": {
             "required_status_checks": [{"context": n, **({"integration_id": by} if by else {})}
-                                       for n, by in fixture["required"]]}}] * bool(fixture.get("required"))
+                                       for n, by in fixture.get("required", [])]}}] * bool(fixture.get("required"))
     else:
         assert path == "branches/next", path
         page = {"name": "next", "protection": {"enabled": False, "required_status_checks": {
@@ -301,7 +302,8 @@ elif a[:2] == ["pr", "list"] and opt("--state") == "all" and "isCrossRepository"
 elif a[:2] == ["pr", "list"] and "--head" in a:
     assert opt("--state") in ("all", "open")
     found = fixture["prs"] + (fixture.get("closed", []) if opt("--state") == "all" else [])
-    if opt("--head").startswith("landing/") and (out / "created.json").exists():
+    if (opt("--head").startswith("landing/") and (out / "created.json").exists()
+            and fixture.get("view", {}).get("state") != "CLOSED"):
         found = [{"number": 1, "labels": [], "isCrossRepository": False,
                   **json.loads((out / "created.json").read_text())}]
     print(json.dumps([p for p in found if p["headRefName"] == opt("--head")
@@ -663,6 +665,8 @@ MORE_ENDS = {
     "round-checks-failed": ["round: needs_person/checks_failed", "round: merged/merged"],
     "round-checks-never-start": ["round: deferred/checks_pending", "round: needs_person/checks_late"],
     "round-checks-base-moved": ["round: deferred/checks_pending"] * 2 + ["round: merged/merged"],
+    "round-checks-moved-in-wait": ["round: deferred/base_moved"],
+    "round-checks-blocked-in-wait": ["round: deferred/person_took_it"],
     "round-checks-closed": ["round: deferred/checks_pending", "round: needs_person/pr_closed"],
     "rounds-base-moves-in-gate": ["round: deferred/base_moved", "round: merged/merged"],
 }
@@ -3926,6 +3930,10 @@ try:
         return (p.returncode == 0 and "waits for required checks" in p.stdout and not human_label()
                 and not posts() and round_tries().get("tries", 0) == 0 and has_round())
 
+    def waits_again(p: subprocess.CompletedProcess) -> bool:
+        """As waits(), but a person was asked about another PR before."""
+        return p.returncode == 0 and "waits for required checks" in p.stdout and not merges() and has_round()
+
     def needing(name: str, required: tuple = (("mcp-gate", CI),), checks: tuple = (("mcp-gate", CI, ""),),
                 **kw: object) -> str:
         """round/one with a change, into a base that requires checks. Returns its head."""
@@ -4019,6 +4027,47 @@ try:
         p = rounds()
         check("round-checks-new-head-green", merges() == [head] and len(rows("gate")) == 2
               and next_parents() == [base, head], p.stdout + p.stderr)
+
+    with case("round-checks-moved-in-wait"):  # the run that waits sees it, and leaves the gate to a later one
+        needing("round-checks-moved-in-wait")
+        (OUT / "token").write_text("acme-app-token")
+        env = tick_env("commit", **{
+            "HARNESS_POLICY": json.dumps({**POLICY, "worker": {"kind": "standard", "gate": "scripts/gate.sh",
+                                                               "check": "scripts/check.sh", "rounds": "required"}}),
+            "HARNESS_ROUND_LIMITS": '{"size": 0, "lines": 0, "hours": 0}', "HARNESS_AUTO_MERGE": AUTO,
+            "AGENT_WORKER_MERGE_WAIT": "0", "AGENT_WORKER_CHECKS_STAY": "60", "AGENT_WORKER_CHECKS_POLL": "0.2"})
+        run_now = subprocess.Popen([WORKER_PYTHON, str(TARGET / "bin/agent-worker")], cwd=REPO, env=env,
+                                   text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        wait_for(lambda: TRIES.exists() and "checks" in round_tries(), 60)
+        for lock_name in ("agent-merge", "agent-open-pr"):
+            with (TRIES.parent / f"{lock_name}.lock").open("a") as lock_file:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)  # It raises when the run holds it.
+        change("next", "origin/next", "person.txt", merge=False)
+        text = run_now.communicate(timeout=90)[0]
+        check("round-checks-moved-in-wait", run_now.returncode == 0 and not merges() and "next moved" in text
+              and not human_label() and round_tries().get("tries", 0) == 0, text)
+
+    with case("round-checks-blocked"):  # a protected PR into the round opens in the wait: green is not enough
+        needing("round-checks-blocked")
+        first = waits(rounds())
+        TRIES.write_text(json.dumps({**tries(), "_rounds": {"one": {**round_tries(), "checks": {
+            **round_tries()["checks"], "since": time.time() - 3601}}}}))
+        on_github(checks=[["mcp-gate", CI, "success"]])
+        data = json.loads((OUT / "fixture.json").read_text())
+        (OUT / "fixture.json").write_text(json.dumps({**data, "prs": [*data["prs"], pr_into("one")]}))
+        p = rounds()
+        held = not merges() and has_round()
+        (OUT / "fixture.json").write_text(json.dumps({**data, "checks": [["mcp-gate", CI, ""]]}))
+        p = rounds()  # It is closed: the 60 minutes did not run in that time.
+        check("round-checks-blocked", first and held and waits_again(p), p.stdout + p.stderr)
+
+    with case("round-checks-blocked-in-wait"):  # the same, seen by the run that waits
+        needing("round-checks-blocked-in-wait")
+        on_github(checks_steps=[[["mcp-gate", CI, ""]], [["mcp-gate", CI, ""]], [["mcp-gate", CI, "success"]]],
+                  wait_prs=[pr_into("one")])
+        p = rounds(AGENT_WORKER_CHECKS_STAY="60")
+        check("round-checks-blocked-in-wait", p.returncode == 0 and not merges() and has_round()
+              and "a person must first merge or close PR #20" in p.stdout, p.stdout + p.stderr)
 
     with case("round-checks-closed"):  # a person closed the PR: green checks do not merge it
         needing("round-checks-closed")

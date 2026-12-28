@@ -626,12 +626,24 @@ merges the round, without a new gate run.
 - While the checks run, later ticks do work of other rounds, but start no gate.
 - If the base moves, the worker merges it in and runs the gate again. The checks
   then run on the new commit.
+- The wait holds no lock that other runs need: they still open PRs into rounds. If a
+  protected PR into the round opens in that time, the round waits for it, also when its
+  checks are green. The 60 minutes below start again when a person has decided.
 - A required check that fails sends the round to a person at once. After 60 minutes,
   so does one that never started or has not ended. The comment names the check. Run it
   again on GitHub, or push a fix to the round branch, then remove `agent:needs-human`. A
   cancelled check counts as failed, unless a newer run has its name.
 - If a person closes the PR during the wait, the worker does not merge the round. It
   opens a new PR with `agent:needs-human`.
+
+With `land_hours`, the PR of the landing waits in the same way, and these points differ:
+
+- While its checks run, the lanes do other work, and no new landing and no other gate starts.
+- If the base moves to other files, or a round is taken out, the landing makes a new PR after
+  a new full gate. A new gate starts only when this run has the time for all of it.
+- A failed or late check, or a landing PR that a person closed, opens the alert issue. No round
+  is blamed. The landing PR stays open: run the check again there and merge it, or close the
+  alert issue. Then the worker makes a new PR, and its checks run from the start.
 
 Give the App **Checks read**, and **Commit statuses** if a required name is a commit
 status. Without them the worker cannot see a failed check. It then tries the merge once in
