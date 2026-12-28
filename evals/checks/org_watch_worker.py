@@ -661,6 +661,10 @@ MORE_ENDS = {
     "round-red": ["round: gate_red/gate_failed", "None: no_work/held", "round: merged/merged"],
     "round-gate-timeouts": ["round: infra_error/gate_timeout"] * 3,
     "round-red-on-old-base": ["round: deferred/base_moved", "round: merged/merged"],
+    "merge-checks-new-pr": ["issue: pr_open/merge_waits", "merge: merged/merged"],
+    "merge-checks-pending": ["merge: deferred/checks_pending", "issue: agent_error/agent_failed", "merge: merged/merged"],
+    "merge-checks-failed": ["merge: needs_person/checks_failed"],
+    "merge-checks-late": ["merge: deferred/checks_pending", "merge: needs_person/checks_late"],
     "round-checks-pending": ["round: deferred/checks_pending", "None: no_work/idle", "round: merged/merged"],
     "round-checks-failed": ["round: needs_person/checks_failed", "round: merged/merged"],
     "round-checks-never-start": ["round: deferred/checks_pending", "round: needs_person/checks_late"],
@@ -4148,6 +4152,84 @@ try:
                    "public to enable this feature. (HTTP 403)")
         check("round-checks-no-plan", round_tries()["tries"] == 1 and len(merges()) == 4
               and "checks" not in round_tries(), p.stdout + p.stderr)
+
+    # Without rounds an issue's own PR goes into the base branch, so it waits too.
+    PENDING, PASSED = [["mcp-gate", CI, ""]], [["mcp-gate", CI, "success"]]
+
+    def merge_record() -> dict:
+        return tries()["_merge"]["1"]
+
+    def merge_waits(p: subprocess.CompletedProcess) -> bool:
+        return (p.returncode == 0 and "waits for required checks" in p.stdout and "checks" in merge_record()
+                and merge_record()["tries"] == 0 and not pr_comments() and never_added("agent:needs-human"))
+
+    def green_waits(name: str, checks: list = PENDING, **kw: object) -> tuple[str, str]:
+        found = green(name, **kw)
+        fixture(required=[["mcp-gate", CI]], checks=checks)
+        return found
+
+    with case("merge-checks-new-pr"):  # the run that opens the PR leaves the merge to a later one
+        setup("merge-checks-new-pr")
+        fixture(required=[["mcp-gate", CI]], checks=PENDING)
+        p = merging()
+        check("merge-checks-new-pr", p.returncode == 0 and not merges() and "waits for required checks" in patches()[-1]
+              and label_edit(add=("agent:complete",)), p.stdout + p.stderr)
+        on_github(checks=PASSED)
+        p = merging()
+        check("merge-checks-new-pr-later", len(merges()) == 1 and len(rows("gate")) == 1, p.stdout + p.stderr)
+
+    with case("merge-checks-pending"):  # no try is used, and the next tick does other work
+        head, base = green_waits("merge-checks-pending", moved=False)
+        p = merging()
+        first = merge_waits(p) and not merges()
+        p = merging("is_error")
+        check("merge-checks-pending", first and "PR #9 waits for required checks" in p.stdout and not merges()
+              and merge_record()["tries"] == 0 and agent_branches() == ["agent/issue-2"], p.stdout + p.stderr)
+        fixture(checks=PASSED)
+        p = merging()
+        check("merge-checks-green", merges() == [head] and next_parents() == [base, head] and not rows("gate"),
+              p.stdout + p.stderr)
+
+    with case("merge-checks-base-moved"):  # green checks of the old commit do not merge the new one
+        old, base = green_waits("merge-checks-base-moved", checks=PASSED)
+        fixture(checks_sha=old)
+        p = merging()
+        new = remote()
+        check("merge-checks-base-moved", merge_waits(p) and not merges() and len(rows("gate")) == 1 and new != old
+              and [merge_record()[k] for k in ("head", "base")] == [new, base], p.stdout + p.stderr)
+        fixture(checks_sha=new)
+        p = merging()
+        check("merge-checks-new-head", merges() == [new] and len(rows("gate")) == 1, p.stdout + p.stderr)
+
+    for name, checks, text in (("failed", [["mcp-gate", CI, "failure"]], "`mcp-gate` ended with failure"),
+                               ("late", [], "`mcp-gate` has not started")):
+        with case(f"merge-checks-{name}"):
+            green_waits(f"merge-checks-{name}", moved=False, checks=checks)
+            if name == "late":
+                merging()
+                TRIES.write_text(json.dumps({**tries(), "_merge": {"1": {**merge_record(), "checks": time.time() - 3601}}}))
+            p = merging()
+            check(f"merge-checks-{name}", p.returncode == 0 and not merges() and len(pr_comments()) == 1
+                  and text in pr_comments()[0] and label_edit(add=("agent:needs-human",))
+                  and "checks" not in merge_record() and merge_record()["tries"] == 0, p.stdout + p.stderr)
+
+    with case("merge-checks-paused"):  # the 60 minutes do not run while a person holds the issue
+        green_waits("merge-checks-paused", moved=False, issues=[issue(1)])
+        merging()
+        TRIES.write_text(json.dumps({**tries(), "_merge": {"1": {**merge_record(), "checks": time.time() - 3601}}}))
+        fixture(issues=[issue(1, labels=("agent:needs-human",))])
+        merging()
+        fixture(issues=[issue(1)])
+        p = merging()
+        check("merge-checks-paused", merge_waits(p) and not merges(), p.stdout + p.stderr)
+
+    with case("merge-checks-refused"):  # a refusal by a rule uses no try; without a rule it does, as before
+        green_waits("merge-checks-refused", moved=False, checks=PASSED)
+        p = merging(TEST_MERGE_FAIL="405")
+        first = merge_waits(p) and len(merges()) == 4
+        fixture(required=[])
+        p = merging(TEST_MERGE_FAIL="405")
+        check("merge-checks-refused", first and merge_record()["tries"] == 1, p.stdout + p.stderr)
 
     with case("round-keeps-branch-of-open-pr"):
         filled("round-keeps-branch-of-open-pr", issues=[of(1, labels=("agent:needs-human",))])

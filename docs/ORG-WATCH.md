@@ -432,10 +432,8 @@ Each merge is in the tick's `ran` row: `merged: {pr, sha, head, base}`. To undo
 one, revert the merge commit. To stop auto-merge, remove the repo from the list;
 the next tick reads it. A run that is active keeps its old setting.
 
-Limits: the gate is the only test. The worker waits for GitHub checks only when it
-merges a [build round](#build-rounds) into a base branch that
-[requires them](#required-checks). Without rounds, do not require checks on the
-base branch: a refused merge uses a try. A PR can weaken the tests that judge it. A
+Limits: the gate is the only test. The worker waits for GitHub checks only when the
+base branch [requires them](#required-checks). A PR can weaken the tests that judge it. A
 person can merge another PR in the seconds during a merge; the worker then
 comments that the combination was not tested.
 
@@ -639,11 +637,15 @@ merges the round, without a new gate run.
 With `land_hours`, the PR of the landing waits in the same way, and these points differ:
 
 - While its checks run, the lanes do other work, and no new landing and no other gate starts.
-- If the base moves to other files, or a round is taken out, the landing makes a new PR after
-  a new full gate. A new gate starts only when this run has the time for all of it.
+- If the base moves, or a round is taken out, the landing makes a new PR. It needs a new full
+  gate only when the files differ. That gate starts only when the run has the time for all of it.
 - A failed or late check, or a landing PR that a person closed, opens the alert issue. No round
   is blamed. The landing PR stays open: run the check again there and merge it, or close the
   alert issue. Then the worker makes a new PR, and its checks run from the start.
+
+Without rounds, the PR of an issue waits too. The run that opens it does not stay: a later tick
+merges it. While its checks run, no other PR merges into the base branch, and new issues still
+start. A failed or late check adds `agent:needs-human` to the issue.
 
 Give the App **Checks read**, and **Commit statuses** if a required name is a commit
 status. Without them the worker cannot see a failed check. It then tries the merge once in

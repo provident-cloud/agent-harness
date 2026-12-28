@@ -2037,6 +2037,7 @@ class MergeStatus(Status):
         if labels(self.n, (NEEDS_HUMAN,), force=True):
             did.asked = True
             self._set(0)  # Without the label, the next tick tries again.
+            waits_for_checks(self.n, self.tries, over=True)  # A new wait starts when a person takes it off.
         else:
             forget_merge(self.n, self.tries)
         comment(str(self.pr), f"**Agent worker** — this PR was not merged: {outcome}. "
@@ -2288,6 +2289,26 @@ def checks_stop(since: float, state: str, why: str) -> tuple[str, str] | None:
     return None
 
 
+def look_at_checks(head: str, base: str) -> tuple[list | None, str, str]:
+    """(required_checks, then checks_state) for the merge of an issue's PR. A round is no base that requires them."""
+    required = [] if base.startswith(ROUND) else required_checks(base)
+    return required, *(("green", "") if required == [] else checks_state(head, required))
+
+
+def waits_for_checks(n: str, tries: Tries, over: bool = False) -> float:
+    """When the wait of issue n's PR for its required checks began: now, if there is none. The record is
+    in `_merge`, and remember_merge() makes a new one for each commit. over: end the wait."""
+    def change(t: dict) -> None:
+        rec = t.get("_merge", {}).get(n, {})
+        if over:
+            rec.pop("checks", None)
+        else:
+            rec.setdefault("checks", time.time())
+    if over or "checks" not in tries.get("_merge", {}).get(n, {}):
+        tries.update(change)
+    return tries.get("_merge", {}).get(n, {}).get("checks", time.time())
+
+
 def still_pending(what: str, wait: dict | None, now: list[str], land: str) -> bool:
     """True while GitHub's required checks run on wait["head"], and now is still [that head, its base]."""
     if not wait or time.time() - wait["since"] >= CHECKS_WAIT or [wait["head"], wait["base"]] != now:
@@ -2445,7 +2466,13 @@ def merge_after_push(job: Job, n: str, number: int, base: str, common: Path, tri
         lock = merge_lock(common, base)
         if lock is None:
             return "; merge waits for another merge"
-        why = merge_now(job, n, number, rec["head"], rec["base"], base, common, auto)
+        required, state, unready = look_at_checks(rec["head"], base)
+        why = None if state in ("failed", "pending") else merge_now(
+            job, n, number, rec["head"], rec["base"], base, common, auto, once=state != "green")
+        if state in ("failed", "pending") or refused_by_rule(why, required):
+            waits_for_checks(n, tries)  # A later tick merges it, or asks a person: merge_pr.
+            did.end("pr_open", "merge_waits")
+            return f"; not merged yet: it waits for required checks: {unready or why}"
         return f"; merged into `{base}`" if why is None else f"; not merged yet: {why}"
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         print(f"agent-worker: PR #{number} not merged yet ({type(exc).__name__})", file=sys.stderr)
@@ -2467,6 +2494,8 @@ def find_merge(prs: list, order: list, base: str, tries: Tries, common: Path) ->
     for issue in order:
         n = str(issue["number"])
         pr = found.get(f"agent/issue-{n}")
+        if "checks" in records.get(n, {}) and NEEDS_HUMAN in {label["name"] for label in issue.get("labels", [])}:
+            waits_for_checks(n, tries, over=True)  # A person has it now: the wait starts again after that.
         if (n not in records or pr is None or pr["mergeable"] == "CONFLICTING"
                 or NEEDS_HUMAN in {label["name"] for label in issue.get("labels", [])}):
             continue
@@ -2487,7 +2516,14 @@ def find_merge(prs: list, order: list, base: str, tries: Tries, common: Path) ->
             if why is None:
                 target = base_commit(common, base)
                 if target == rec["base"]:
-                    return n, pr, target, (lock, claim)
+                    if "checks" not in rec or not still_pending(
+                            f"issue #{n}", {**rec, "pr": pr["number"], "since": rec["checks"]},
+                            [rec["head"], target], base):
+                        return n, pr, target, (lock, claim)
+                    # No other PR merges now: the base would move, and this one needs a new gate then.
+                    claim.close()
+                    lock.close()
+                    return None
                 if broken_bases(tries).get(base) == target:
                     why = f"{base} fails its own gate"
                 else:
@@ -2554,8 +2590,19 @@ def merge_pr(job: Job, n: str, pr: dict, target: str, base: str, gate: str,
         remember_merge(n, head, target, tries, job.kind)
         report_gate_status(job, head, gate, wt)
     job.outcome = "the merge call failed"
-    why = merge_now(job, n, number, head, target, base, common, auto)
-    if why is None:
+    required, state, unready = look_at_checks(head, base)
+    why = None if state in ("failed", "pending") else merge_now(
+        job, n, number, head, target, base, common, auto, once=state != "green")
+    if state in ("failed", "pending") or refused_by_rule(why, required):
+        status.give_back()
+        if stop := checks_stop(waits_for_checks(n, tries), state, unready or str(why)):
+            status.non_retryable = True
+            job.outcome = stop[0]
+            did.end("needs_person", stop[1])
+        else:
+            job.outcome = f"not merged yet: it waits for required checks: {unready or why}"
+            did.end("deferred", "checks_pending")
+    elif why is None:
         status.succeeded = True
         job.outcome = f"merged into {base}"
     else:
