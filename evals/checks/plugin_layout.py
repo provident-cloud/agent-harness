@@ -11,6 +11,9 @@
 4. cleanup  bin/init removes a workspace link into the old claude/commands/, and
             leaves the user's own commands and links to anywhere else alone.
 
+5. adapters Both clients use the same server definitions. Project files retain
+            their per-client conflict policies and contain no proxy secret.
+
 Target tree: $HARNESS_EVAL_TARGET (bin/eval sets it), else the cwd.
 Exit 0 pass, 1 fail.
 """
@@ -25,9 +28,10 @@ import shutil
 import sys
 import tempfile
 import tomllib
+from pathlib import Path
+from unittest.mock import patch
 
 import yaml
-from pathlib import Path
 
 TARGET = Path(os.environ.get("HARNESS_EVAL_TARGET") or os.getcwd()).resolve()
 FAILS: list[str] = []
@@ -74,7 +78,7 @@ sys.path.insert(0, str(TARGET / "lib"))
 sys.modules["harness_init"] = init  # dataclasses look the module up
 loader.exec_module(init)
 
-tmp = Path(tempfile.mkdtemp())
+tmp = Path(tempfile.mkdtemp()).resolve()
 try:
     root, ws = tmp / "harness", tmp / "ws"
     cmds = ws / ".claude" / "commands"
@@ -96,16 +100,26 @@ try:
     # Codex's project layer is additive; do not alter unrelated settings,
     # the default model, or the user's own skill, even during an init --force.
     codex_root = tmp / 'harness "with spaces"'
+    (codex_root / "claude").mkdir(parents=True)
+    for template in ("mcp.json.template", "settings.template.json"):
+        shutil.copy(TARGET / "claude" / template, codex_root / "claude")
     (codex_root / "codex").mkdir(parents=True)
     shutil.copy(TARGET / "codex" / "fix-issue.SKILL.md.template", codex_root / "codex")
     codex_ws = (tmp / "codex workspace").resolve()
     wiring = init.Wiring()
-    init.wire_codex(codex_root, codex_ws, wiring)
+    def install_codex(workspace, result):
+        init.wire_agents(codex_root, workspace, result, adapters=[init.AGENT_ADAPTERS["codex"]])
+
+    with patch.dict(os.environ, {"LITELLM_MASTER_KEY": "test-only-credential"}):
+        install_codex(codex_ws, wiring)
+    check("codex-only-no-claude-files", not (codex_ws / ".mcp.json").exists()
+          and not (codex_ws / ".claude").exists())
     config = codex_ws / ".codex" / "config.toml"
     skill = codex_ws / ".agents" / "skills" / "harness-fix-issue" / "SKILL.md"
     cfg = tomllib.loads(config.read_text())
     policy = skill.parent / "agents" / "openai.yaml"
     check("codex-explicit-only", yaml.safe_load(policy.read_text())["policy"]["allow_implicit_invocation"] is False)
+    check("codex-no-key-on-disk", "test-only-credential" not in config.read_text())
     check("codex-only-mcp", set(cfg) == {"mcp_servers"})
     check("codex-server-names", set(cfg["mcp_servers"]) == {"offload", "delegate"})
     for server, entry in cfg["mcp_servers"].items():
@@ -113,37 +127,86 @@ try:
             "command": "uv",
             "args": ["run", "--quiet", "--script", str(codex_root / "mcp" / f"{server}-server" / "server.py")],
             "env": {"HARNESS_ROOT": str(codex_root)},
+            "env_vars": ["LITELLM_MASTER_KEY"],
         })
     check("codex-skill-shared-workflow",
           str(codex_root / "plugin" / "skills" / "fix-issue" / "workflow.md") in skill.read_text()
           and (TARGET / "plugin" / "skills" / "fix-issue" / "workflow.md").is_file()
           and "workflow.md" in (TARGET / "plugin" / "skills" / "fix-issue" / "SKILL.md").read_text())
     wiring = init.Wiring()
-    init.wire_codex(codex_root, codex_ws, wiring)
+    install_codex(codex_ws, wiring)
     check("codex-idempotent", len(wiring.links) == 3 and not wiring.skipped)
     config.write_text('model = "my-model"\n')
     skill.write_text("user-owned skill")
     wiring = init.Wiring()
-    init.wire_codex(codex_root, codex_ws, wiring)
+    install_codex(codex_ws, wiring)
     check("codex-preserves-existing", len(wiring.skipped) == 2
           and config.read_text() == 'model = "my-model"\n'
           and skill.read_text() == "user-owned skill")
+    # A third client can consume the same definitions without initializer changes.
+    def sample_client(root, servers):
+        return [(init.WorkspaceFile(Path(".sample/servers.json"), json.dumps(servers)),)]
+
+    sample_ws = tmp / "sample-client"
+    init.wire_agents(codex_root, sample_ws, init.Wiring(), adapters=[sample_client])
+    check("inject-client", json.loads((sample_ws / ".sample/servers.json").read_text())
+          == init.mcp_servers(codex_root) and not (sample_ws / ".codex").exists()
+          and not (sample_ws / ".mcp.json").exists())
+
+    # Both adapters see a third server with non-default arguments. Neither
+    # renderer should have its own copy of the server list.
+    mcp = codex_root / "claude" / "mcp.json.template"
+    specs = json.loads(mcp.read_text())
+    specs["mcpServers"]["sample"] = {
+        "command": "sample", "args": ["--root", "__HARNESS_ROOT__", "two words"],
+        "env": {"EXAMPLE": "sample value"},
+    }
+    mcp.write_text(json.dumps(specs))
+    dual = tmp / "dual"
+    init.wire_workspace(codex_root, dual, tmp / "context.md", False)
+    claude = json.loads((dual / ".mcp.json").read_text())["mcpServers"]
+    codex = tomllib.loads((dual / ".codex/config.toml").read_text())["mcp_servers"]
+    check("shared-server-definitions", set(claude) == set(codex) == {"offload", "delegate", "sample"}
+          and all({k: v for k, v in data.items() if k != "env_vars"} == claude[name]
+                  for name, data in codex.items())
+          and claude["sample"]["args"][1] == str(codex_root))
+    check("no-credential-for-unrelated-server", "env_vars" not in codex["sample"])
+    check("shared-servers-quoted-path", json.loads((dual / ".claude/settings.json").read_text())
+          ["env"]["HARNESS_ROOT"] == str(codex_root))
+    (dual / ".mcp.json").write_text("custom Claude")
+    (dual / ".codex/config.toml").write_text("custom Codex")
+    init.wire_workspace(codex_root, dual, tmp / "context.md", True)
+    check("adapters-force-policy", (dual / ".mcp.json.bak").read_text() == "custom Claude"
+          and json.loads((dual / ".mcp.json").read_text())["mcpServers"] == claude
+          and (dual / ".codex/config.toml").read_text() == "custom Codex")
     conflict_ws = (tmp / "policy-conflict").resolve()
     conflict_skill = conflict_ws / ".agents" / "skills" / "harness-fix-issue"
     conflict_policy = conflict_skill / "agents" / "openai.yaml"
     conflict_policy.parent.mkdir(parents=True)
     conflict_policy.write_text("user policy")
     wiring = init.Wiring()
-    init.wire_codex(codex_root, conflict_ws, wiring)
+    install_codex(conflict_ws, wiring)
     check("codex-policy-conflict-no-skill", not (conflict_skill / "SKILL.md").exists()
           and conflict_policy.read_text() == "user policy")
+    with patch.dict(os.environ, {"CODEX_HOME": str(tmp / "local" / ".codex")}):
+        wiring = init.Wiring()
+        install_codex(tmp / "local", wiring)
+        check("protect-custom-codex-home", not (tmp / "local/.codex/config.toml").exists()
+              and bool(wiring.skipped))
+    with patch.dict(os.environ, {"HOME": str(tmp / "home")}):
+        try:
+            install_codex(tmp / "home", wiring)
+        except init.h.HarnessError:
+            check("protect-home", not (tmp / "home").exists())
+        else:
+            check("protect-home", False)
     other_ws = (tmp / "symlink-workspace").resolve()
     other_ws.mkdir()
     external = tmp / "external"
     external.mkdir()
     (other_ws / ".codex").symlink_to(external, target_is_directory=True)
     wiring = init.Wiring()
-    init.wire_codex(codex_root, other_ws, wiring)
+    install_codex(other_ws, wiring)
     check("codex-symlink-safe", not (external / "config.toml").exists()
           and str(other_ws / ".codex" / "config.toml") in wiring.skipped)
 finally:

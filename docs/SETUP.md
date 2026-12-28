@@ -119,16 +119,23 @@ Preserve other settings and avoid duplicate server sections.
 ```toml
 [mcp_servers.offload]
 command = "uv"
+env_vars = ["LITELLM_MASTER_KEY"]
 args = ["run", "--quiet", "--script", "/path/to/harness/mcp/offload-server/server.py"]
 [mcp_servers.offload.env]
 HARNESS_ROOT = "/path/to/harness"
 
 [mcp_servers.delegate]
 command = "uv"
+env_vars = ["LITELLM_MASTER_KEY"]
 args = ["run", "--quiet", "--script", "/path/to/harness/mcp/delegate-server/server.py"]
 [mcp_servers.delegate.env]
 HARNESS_ROOT = "/path/to/harness"
 ```
+
+If the proxy uses a custom key, export `LITELLM_MASTER_KEY` in the environment
+that launches Codex. The `env_vars` entries forward the variable by name to the
+two servers. Keep the value out of the TOML file. For an existing project
+configuration, add the line under each server before its `.env` table.
 
 Review the generated configuration, then open the configured workspace root
 on the same machine as the proxy. Trust the project only if appropriate.
