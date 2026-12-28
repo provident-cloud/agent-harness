@@ -640,8 +640,9 @@ With `land_hours`, the PR of the landing waits in the same way, and these points
 - If the base moves, or a round is taken out, the landing makes a new PR. It needs a new full
   gate only when the files differ. That gate starts only when the run has the time for all of it.
 - A failed or late check, or a landing PR that a person closed, opens the alert issue. No round
-  is blamed. The landing PR stays open: run the check again there and merge it, or close the
-  alert issue. Then the worker makes a new PR, and its checks run from the start.
+  is blamed. After a failed or late check the landing PR stays open: run the check again there and
+  merge it, or close the alert issue. Then the worker makes a new PR, and its checks run from the start.
+- If a person closed the landing PR, a base that moves does not close the alert issue. Only a person does.
 
 Without rounds, the PR of an issue waits too. The run that opens it does not stay: a later tick
 merges it. While its checks run, no other PR merges into the base branch, and new issues still

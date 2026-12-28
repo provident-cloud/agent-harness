@@ -638,6 +638,24 @@ def land_waits(p: subprocess.CompletedProcess) -> bool:
             and "refused" not in rec and "retry" not in rec and len(rec["rounds"]) == 2)
 
 
+def start_land(**extra: str) -> subprocess.Popen:
+    """One tick that goes on while the case does something, and waits long for the checks."""
+    (OUT / "token").write_text("acme-app-token")
+    return subprocess.Popen([WORKER_PYTHON, str(TARGET / "bin/agent-worker")], cwd=REPO, text=True, env=tick_env(
+        "commit", **{
+            "HARNESS_POLICY": json.dumps({**POLICY, "worker": {"kind": "standard", "gate": "scripts/gate.sh",
+                                                               "check": "scripts/check.sh", "rounds": "required"}}),
+            "HARNESS_ROUND_LIMITS": '{"size": 0, "lines": 0, "hours": 0, "land": 4}',
+            "HARNESS_AUTO_MERGE": AUTO, "AGENT_WORKER_MERGE_WAIT": "0",
+            "AGENT_WORKER_CHECKS_STAY": "60", "AGENT_WORKER_CHECKS_POLL": "0.2", **extra}),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+
+def looks() -> int:
+    """How often the runs read the check runs of a commit."""
+    return sum("/check-runs" in a[-1] for a in calls("api", "--paginate", "--slurp"))
+
+
 def age_wait() -> None:
     state = tries()
     state["_land"]["checks"]["since"] = time.time() - 3601
@@ -673,15 +691,7 @@ for name, last in (("green", GREEN), ("failed", RED)):
 
 with case("land-checks-locks"):  # during the wait other runs can open PRs into rounds
     needs_checks("land-checks-locks")
-    (OUT / "token").write_text("acme-app-token")
-    env = tick_env("commit", **{
-        "HARNESS_POLICY": json.dumps({**POLICY, "worker": {"kind": "standard", "gate": "scripts/gate.sh",
-                                                           "check": "scripts/check.sh", "rounds": "required"}}),
-        "HARNESS_ROUND_LIMITS": '{"size": 0, "lines": 0, "hours": 0, "land": 4}',
-        "HARNESS_AUTO_MERGE": AUTO, "AGENT_WORKER_MERGE_WAIT": "0",
-        "AGENT_WORKER_CHECKS_STAY": "60", "AGENT_WORKER_CHECKS_POLL": "0.2"})
-    run_now = subprocess.Popen([WORKER_PYTHON, str(TARGET / "bin/agent-worker")], cwd=REPO, env=env,
-                               text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    run_now = start_land()
     wait_for(lambda: TRIES.exists() and "checks" in tries().get("_land", {}), 60)
     free = []
     for lock_name in ("agent-merge", "agent-open-pr"):
@@ -710,14 +720,21 @@ with case("land-checks-base-moved"):  # green checks of the old commit do not me
     check("land-checks-new-head", merges() == [new] and next_parents() == [base, new] and in_next("one", "two"),
           p.stdout + p.stderr)
 
-with case("land-checks-no-time"):  # the base moved in the wait: a later run has the time for the gate
+with case("land-checks-no-time"):  # the base moves in the wait: a later run has the time for the gate
     needs_checks("land-checks-no-time")
     land()
-    edit_fixture(checks_steps=[RUNS] * 3 + [GREEN])
-    base = change("next", "origin/next", "person.txt", merge=False)
-    p = land(AGENT_WORKER_GATE_TIMEOUT="60", HARNESS_WORKER_DEADLINE=str(time.time() + 300 + 50),
-             AGENT_WORKER_CHECKS_STAY="60", TEST_GATE_PERSON="")
-    check("land-checks-no-time", len(rows("gate")) == 2 and "slow" not in tries()["_land"], p.stdout + p.stderr)
+    before = looks()
+    edit_fixture(checks_steps=["502", RUNS, RUNS])  # not known: so the run takes the landing, and then it waits
+    run_now = start_land(AGENT_WORKER_GATE_TIMEOUT="60", HARNESS_WORKER_DEADLINE=str(time.time() + 300 + 50))
+    wait_for(lambda: looks() >= before + 3, 60)
+    change("next", "origin/next", "person.txt", merge=False)
+    text = run_now.communicate(timeout=90)[0]
+    take_works()
+    check("land-checks-no-time", len(rows("gate")) == 1 and ends()[-1] == "round: infra_error/no_gate_time"
+          and "slow" not in tries()["_land"], text)
+    edit_fixture(checks=GREEN)
+    p = land()
+    check("land-checks-time-later", in_next("one", "two") and len(rows("gate")) == 2, p.stdout + p.stderr)
 
 with case("land-checks-failed"):  # a person hears of it, and no round is blamed
     needs_checks("land-checks-failed", checks=RED)
@@ -749,6 +766,32 @@ with case("land-checks-closed"):  # a person closed the PR: green checks do not 
     p = land()
     check("land-checks-closed", in_next() and not merges() and len(calls("pr", "create")) == 1 and len(alerts()) == 1
           and "PR #1 was closed" in alerts()[0] and ends()[-1] == "round: needs_person/pr_closed", p.stdout + p.stderr)
+
+with case("land-checks-closed-base-moved"):  # the same when the base moves: before the next look, and again later
+    needs_checks("land-checks-closed-base-moved")
+    land()
+    edit_fixture(checks=GREEN, view={"state": "CLOSED"})
+    seen = []
+    for k in range(2):
+        change("next", "origin/next", f"person{k}.txt", merge=False)
+        p = land(now=k == 1)
+        seen.append((in_next(), merges(), len(calls("pr", "create")), len(alerts()), len(calls("issue", "close"))))
+    check("land-checks-closed-base-moved", seen == [(True, [], 1, 1, 0)] * 2 and "PR #1 was closed" in alerts()[0]
+          and "The worker closes it" not in alerts()[0] and len(rows("gate")) == 1, f"{seen} {p.stdout + p.stderr}")
+    edit_fixture(view={}, states={"77": {"state": "CLOSED"}})
+    p = land()
+    check("land-checks-closed-released", in_next("one", "two") and len(merges()) == 1, p.stdout + p.stderr)
+
+with case("land-checks-own-close"):  # killed when it had closed its own PR: no person did that
+    needs_checks("land-checks-own-close")
+    land()
+    change("next", "origin/next", "person.txt", merge=False)
+    p = land_patched("old = w.delete_branch\nw.delete_branch = lambda *a: (old(*a), boom())")
+    gone = "landing/" not in git(BARE, "for-each-ref")
+    check("land-checks-own-close", gone and "checks" not in tries()["_land"] and not alerts(), p.stdout + p.stderr)
+    edit_fixture(checks=GREEN)
+    p = land(later=True)
+    check("land-checks-own-close-lands", in_next("one", "two") and not alerts(), p.stdout + p.stderr)
 
 with case("land-checks-person-merged"):  # a person merged it in the wait
     needs_checks("land-checks-person-merged")
