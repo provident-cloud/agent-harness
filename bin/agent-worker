@@ -3617,8 +3617,8 @@ class Landing:
         full = Combined(target, tips, self.rec["at"])
         if not full.names:
             return self.end("no round is left in it", "deferred", "person_took_it")
-        if why := self.pr_ended():  # Before test() or merge() replaces that PR, whatever its commit is.
-            return self.stopped(why)
+        if ended := self.pr_ended():  # Before test() or merge() replaces that PR, whatever its commit is.
+            return self.stopped(*ended)
         seen = self.rec.get("seen", {})
         if full.tree not in seen:
             return self.test(full)
@@ -3671,23 +3671,32 @@ class Landing:
             found.append((name, tip))
         return found
 
-    def pr_ended(self) -> str:
-        """How a person stopped the PR that waits for its required checks, or "". The worker itself did not
-        close it: drop_branch() forgets the wait first.
+    def pr_ended(self) -> tuple[str, str] | None:
+        """(why, steps) when a person ended the PR that waits for its required checks, and the base does not
+        have its commit. The worker itself did not close it: drop_branch() forgets the wait first.
 
-        A person can also merge it, and by squash or rebase the base then has the work but not the rounds'
-        commits. That stops nothing: the next PR of this landing changes no file, and brings those commits."""
+        After a squash or a rebase nobody but a person can tell what landed: the work can be reverted since,
+        and a new landing would bring it back."""
         wait = self.rec.get("checks")
-        pr = view_pr(wait["pr"]) if wait else {"state": ""}
-        if pr["state"] == "CLOSED":
-            return f"PR #{wait['pr']} was closed while its required checks ran, so its rounds are not merged"
-        if pr["state"] == "MERGED" and (pr["baseRefName"] != self.land
-                                        or base_commit(self.common, self.land) == wait["base"]):
-            return f"PR #{wait['pr']} was merged, but `{self.land}` does not have it, so its rounds are not there"
-        return ""
+        state = view_pr(wait["pr"])["state"] if wait else ""
+        if state == "CLOSED":
+            return f"PR #{wait['pr']} was closed while its required checks ran, so its rounds are not merged", ""
+        if state != "MERGED" or is_ancestor(wait["head"], base_commit(self.common, self.land)):
+            return None
+        return (f"PR #{wait['pr']} was merged, but `{self.land}` does not contain the commits of its rounds. "
+                "The cause can be a squash, a rebase or another base branch. So the worker cannot tell what landed",
+                f"\n\n**If `{self.land}` has this work, or must not get it again,** record the rounds as landed "
+                "before you close this issue:\n\n```sh\n"
+                f"git fetch origin {self.land} refs/pull/{wait['pr']}/head\n"
+                f"git switch -c rounds-landed origin/{self.land}\n"
+                f"git merge -s ours -m 'Record rounds as landed' {wait['head']}\n"
+                "git push origin rounds-landed\n```\n\n"
+                f"Open a PR from that branch into `{self.land}`. It has commits, but no changes. Merge it with a "
+                "merge commit, not with squash or rebase. Then close this issue.\n\n"
+                "**If the rounds must land again,** only close this issue.")
 
-    def stopped(self, why: str) -> bool:
-        return self.alert(why, ("needs_person", "pr_closed"), only_person=True)
+    def stopped(self, why: str, steps: str) -> bool:
+        return self.alert(why, ("needs_person", "pr_closed"), only_person=True, steps=steps)
 
     def stale(self, tested: Combined, parts: dict[str, str]) -> bool:
         """During the gate: its result is of no use, because the tree to land is another one now."""
@@ -3768,11 +3777,11 @@ class Landing:
         self.tries.update(change)
 
     def alert(self, why: str, end: tuple[str, str], log: list[str] | None = None, only_person: bool = False,
-              **fields: object) -> bool:
+              steps: str = "", **fields: object) -> bool:
         """End the landing, and tell a person in a new issue: there is no PR to comment on.
-        log: the output that shows why, and where more of it is. only_person: see alert_issue."""
+        log: the output that shows why, and where more of it is. only_person, steps: see alert_issue."""
         did.on_error = ("infra_error", "error")  # Then the next tick comes to the same alert.
-        found = alert_issue(self.common, self.land, why, log, only_person)
+        found = alert_issue(self.common, self.land, why, log, only_person, steps)
         did.asked = True
         return self.end(redact(why), *end, alert=found, **fields)
 
@@ -3790,8 +3799,8 @@ class Landing:
             if not set(tree.names) <= {name for name, _ in self.open_rounds()}:
                 return True
             branch = f"{LANDING}{int(self.rec['at'])}-{tree.head[:10]}"
-            if why := self.pr_ended():  # Again: the wait for the locks can take minutes.
-                return self.stopped(why)
+            if ended := self.pr_ended():  # Again: the wait for the locks can take minutes.
+                return self.stopped(*ended)
             if base_commit(self.common, self.land) != tree.target:
                 return True  # A person merged it just now.
             self.drop_branch(but=branch)
@@ -3845,7 +3854,8 @@ class Landing:
             self.save(checks=rec)
         if stop := checks_stop(rec["since"], state, why):
             return self.alert(f"PR #{number} is not merged: {stop[0]}. You can run a failed check again on "
-                              "GitHub, and merge that PR when GitHub allows it. A new try makes a new PR, and its checks run again",
+                              "GitHub, and merge that PR when GitHub allows it: with a merge commit, not with "
+                              "squash or rebase. A new try makes a new PR, and its checks run again",
                               ("needs_person", stop[1]))
         if state == "pending" and self.stayed != tree.head:
             self.stayed = tree.head
@@ -3914,16 +3924,17 @@ def error_text(exc: Exception) -> str:
     return redact(text)[-1500:]
 
 
-def alert_issue(common: Path, land: str, why: str, log: list[str] | None, only_person: bool = False) -> list:
+def alert_issue(common: Path, land: str, why: str, log: list[str] | None, only_person: bool = False,
+                steps: str = "") -> list:
     """Tell a person that no landing starts now. Returns the issue, and the base commit it is about.
     log: the output that shows why, and where more of it is. only_person: a person stopped the landing, so a
-    base that moves does not start it again. The commit is then None."""
+    base that moves does not start it again. The commit is then None. steps: what to do before closing it."""
     now = base_commit(common, land)  # First: a fault after the issue is made would make it again.
     mention = " ".join(f"@{login}" for login in notify)
     text = (f"{mention} " if mention else "") + (
         f"**Agent worker** — build rounds do not land in `{land}` now. {why}. New work goes on in "
         f"the rounds. Close this issue to let the worker try again."
-        + ("" if only_person else f" The worker closes it when `{land}` moves."))
+        + ("" if only_person else f" The worker closes it when `{land}` moves.") + steps)
     if log:
         text += f"{log[1]}\n\nThe end of the output:\n\n{fenced(log[0], 6000)}"
     p = run("gh", "issue", "create", "--title", "Build rounds do not land", "--body", body_text(text))

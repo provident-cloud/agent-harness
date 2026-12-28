@@ -803,42 +803,105 @@ with case("land-checks-person-merged"):  # a person merged it in the wait
     check("land-checks-person-merged", p.returncode == 0 and not merges() and in_next("one", "two") and not alerts()
           and not has_round() and not has_round("two") and "checks" not in tries()["_land"], p.stdout + p.stderr)
 
-for how, moved in (("squash", False), ("rebase", False), ("squash", True)):
-    name = f"land-checks-person-{how}{'-moved' if moved else ''}"
-    with case(name):  # the base has the work, but not the rounds' commits: no alert, and it lands one time
+def person_merges(how: str) -> None:
+    """A person merges the waiting landing PR, but not with a merge commit."""
+    wait = tries()["_land"]["checks"]
+    git(BARE, "update-ref", "refs/pull/1/head", wait["head"])
+    new = wait["base"]
+    for part in ((wait["head"],) if how == "squash" else (f"{wait['head']}^1", wait["head"])):
+        new = git(REPO, "commit-tree", f"{part}^{{tree}}", "-p", new, "-m", "acme")
+    git(REPO, "push", "-q", "origin", f"{new}:refs/heads/next")
+    edit_fixture(checks=GREEN, view={"state": "MERGED"})
+
+
+def revert_all() -> None:
+    """A person takes the work of the rounds out of next again, and leaves other work there."""
+    git(REPO, "fetch", "-q", "origin")
+    git(REPO, "checkout", "-q", "--detach", "origin/next")
+    git(REPO, "rm", "-q", "one.txt", "two.txt")
+    git(REPO, "commit", "-qm", "Revert")
+    git(REPO, "push", "-q", "origin", "HEAD:refs/heads/next")
+
+
+def follow_steps() -> None:
+    """Do what the alert says: its commands as they are, a PR that is merged with a merge commit, then close it."""
+    steps = re.search(r"```sh\n(.*?)```", alerts()[-1], re.S)[1]
+    subprocess.run(["bash", "-ec", steps], cwd=REPO, env=GENV, check=True, capture_output=True, timeout=60)
+    before = git(BARE, "rev-parse", "next^{tree}")
+    git(REPO, "checkout", "-q", "--detach", "origin/next")
+    git(REPO, "merge", "-q", "--no-ff", "-m", "Merge the record", "rounds-landed")
+    git(REPO, "push", "-q", "origin", "HEAD:refs/heads/next")
+    check("land-checks-steps-no-changes", git(BARE, "rev-parse", "next^{tree}") == before)
+    edit_fixture(view={}, states={"77": {"state": "CLOSED"}})
+
+
+NOT_THERE = "PR #1 was merged, but `next` does not contain the commits of its rounds"
+
+for how, then in (("squash", ""), ("rebase", ""), ("squash", "moved"), ("squash", "reverted"), ("rebase", "reverted")):
+    name = f"land-checks-person-{how}{then and '-'}{then}"
+    with case(name):  # nobody but a person can tell what landed: no merge, and after the steps nothing lands again
         needs_checks(name)
         land()
-        wait = tries()["_land"]["checks"]
-        new = wait["base"]
-        for part in ((wait["head"],) if how == "squash" else (f"{wait['head']}^1", wait["head"])):
-            new = git(REPO, "commit-tree", f"{part}^{{tree}}", "-p", new, "-m", "acme")
-        git(REPO, "push", "-q", "origin", f"{new}:refs/heads/next")
-        if moved:
+        person_merges(how)
+        if then == "moved":
             change("next", "origin/next", "person.txt", merge=False)
-        before = git(BARE, "rev-parse", "next^{tree}")
-        edit_fixture(first_view={"state": "MERGED"})  # The next PR waits for its own checks.
+        if then == "reverted":
+            revert_all()
+        there = () if then == "reverted" else ("one", "two")
         p = land()
-        waits = "waits for required checks" in p.stdout and not alerts() and not merges()
-        edit_fixture(checks=GREEN)
-        p = land()
-        check(name, waits and not alerts() and len(merges()) == 1 and len(calls("pr", "create")) == 2
-              and git(BARE, "rev-parse", "next^{tree}") == before and in_next("one", "two")
-              and len(rows("gate")) == 1 + moved and not has_round() and not has_round("two"), p.stdout + p.stderr)
-        p = land(later=True)
-        check(f"{name}-once", len(merges()) == 1 and len(calls("pr", "create")) == 2 and not alerts()
-              and not tries()["_land"].get("rounds"), p.stdout + p.stderr)
+        check(name, len(alerts()) == 1 and NOT_THERE in alerts()[0] and not merges() and in_next(*there)
+              and len(calls("pr", "create")) == 1 and len(rows("gate")) == 1
+              and ends()[-1] == "round: needs_person/pr_closed", p.stdout + p.stderr)
+        change("next", "origin/next", "later.txt", merge=False)
+        p = land(now=True)  # A base that moves releases nothing.
+        check(f"{name}-stays", len(alerts()) == 1 and not merges() and in_next(*there)
+              and not calls("issue", "close"), p.stdout + p.stderr)
+        follow_steps()
+        for _ in range(2):
+            p = land(now=True)
+            check(f"{name}-steps", len(alerts()) == 1 and not merges() and in_next(*there)
+                  and len(calls("pr", "create")) == 1 and not tries()["_land"].get("rounds")
+                  and not tries()["_land"].get("alert"), p.stdout + p.stderr)
 
-for name, view in (("other-base", {"baseRefName": "main"}), ("reset", {})):
+with case("land-checks-person-newer"):  # a round got newer work: after the steps only that lands
+    needs_checks("land-checks-person-newer")
+    land()
+    person_merges("squash")
+    revert_all()
+    change("round/one", "origin/round/one", "three.txt", when="2026-01-04T00:00:00Z")
+    land()
+    follow_steps()
+    first = land(now=True)
+    p = land(now=True)
+    check("land-checks-person-newer", in_next("three") and len(merges()) == 1 and len(alerts()) == 1
+          and not has_round(), first.stdout + p.stdout + p.stderr)
+
+with case("land-checks-person-again"):  # only closed: that person wants the rounds again
+    needs_checks("land-checks-person-again")
+    land()
+    person_merges("squash")
+    revert_all()
+    land()
+    edit_fixture(view={}, states={"77": {"state": "CLOSED"}})
+    p = land(now=True)
+    check("land-checks-person-again", in_next("one", "two") and len(merges()) == 1 and len(alerts()) == 1,
+          p.stdout + p.stderr)
+
+for name in ("other-base", "reset", "moved-back"):
     with case(f"land-checks-merged-{name}"):  # merged, and the base does not have it: a person must look
-        needs_checks(f"land-checks-merged-{name}")
-        land()
-        if view:
+        old = needs_checks(f"land-checks-merged-{name}") and git(BARE, "rev-parse", "next")
+        if name == "moved-back":  # to an older commit than the one the landing started on
             change("next", "origin/next", "person.txt", merge=False)
-        edit_fixture(checks=GREEN, first_view={"state": "MERGED", **view})
+        land()
+        if name == "other-base":
+            change("next", "origin/next", "person.txt", merge=False)
+        if name == "moved-back":
+            git(BARE, "update-ref", "refs/heads/next", old)
+        edit_fixture(checks=GREEN, view={"state": "MERGED", **(
+            {"baseRefName": "main"} if name == "other-base" else {})})
         p = land()
         check(f"land-checks-merged-{name}", in_next() and not merges() and len(calls("pr", "create")) == 1
-              and len(alerts()) == 1 and "PR #1 was merged, but `next` does not have it" in alerts()[0]
-              and len(rows("gate")) == 1, p.stdout + p.stderr)
+              and len(alerts()) == 1 and NOT_THERE in alerts()[0] and len(rows("gate")) == 1, p.stdout + p.stderr)
 
 with case("land-checks-blocked"):  # a protected PR into round one opens in the wait: that round is taken out
     needs_checks("land-checks-blocked")
