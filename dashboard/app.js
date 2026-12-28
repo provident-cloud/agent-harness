@@ -15,6 +15,8 @@ const REASONS = {
   gate_changed_tree: "Gate changed files", merge_unfinished: "Merge not finished",
   merge_rejected: "Merge rejected", round_conflict: "Conflict in the round",
   history_changed: "Branch history changed", time_too_short: "Not enough time left",
+  checks_failed: "Required check failed", checks_late: "Required checks too late",
+  pr_closed: "PR closed by a person", checks_pending: "Waits for required checks",
   agent_failed: "Agent failed", agent_timeout: "Agent timed out",
   unreadable_result: "Agent result not readable",
   setup: "Setup failed", push_failed: "Push failed", pr_failed: "PR not created",

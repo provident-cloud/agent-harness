@@ -52,12 +52,12 @@ The budget never reads it. It holds numbers, fixed words and the names of log fo
 | `pr_open` | yes | `opened`, `recovered`, `conflicts_resolved`, `merge_waits`, `person_must_merge` |
 | `gate_red` | yes | `gate_failed` |
 | `base_red` | yes | `base_failed` |
-| `needs_person` | yes | `no_change`, `gate_edited`, `gate_changed_tree`, `merge_unfinished`, `merge_rejected`, `round_conflict`, `history_changed`, `time_too_short` |
+| `needs_person` | yes | `no_change`, `gate_edited`, `gate_changed_tree`, `merge_unfinished`, `merge_rejected`, `round_conflict`, `history_changed`, `time_too_short`, `checks_failed`, `checks_late`, `pr_closed` |
 | `agent_error` | yes | `agent_failed`, `agent_timeout`, `unreadable_result` |
 | `infra_error` | yes | `setup`, `push_failed`, `pr_failed`, `merge_call_failed`, `github_refused`, `no_gate_time`, `gate_timeout`, `unknown_exit`, `error` |
 | `killed` | yes | `timeout`, `stopped` |
 | `no_slot` | yes | `no_gate_slot` |
-| `deferred` | no | `usage_limit`, `base_moved`, `pr_changed`, `merge_busy`, `person_took_it` |
+| `deferred` | no | `usage_limit`, `base_moved`, `pr_changed`, `merge_busy`, `person_took_it`, `checks_pending` |
 | `no_work` | no | `idle`, `lane_busy`, `paused`, `held`, `misconfigured` |
 
 An **attempt** is a row whose `result` has "yes". An **unrecorded** row is a `ran` row with

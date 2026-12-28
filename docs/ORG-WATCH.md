@@ -432,8 +432,10 @@ Each merge is in the tick's `ran` row: `merged: {pr, sha, head, base}`. To undo
 one, revert the merge commit. To stop auto-merge, remove the repo from the list;
 the next tick reads it. A run that is active keeps its old setting.
 
-Limits: the gate is the only test. The App cannot read GitHub checks, so the
-worker does not wait for other CI. A PR can weaken the tests that judge it. A
+Limits: the gate is the only test. The worker waits for GitHub checks only when it
+merges a [build round](#build-rounds) into a base branch that
+[requires them](#required-checks). Without rounds, do not require checks on the
+base branch: a refused merge uses a try. A PR can weaken the tests that judge it. A
 person can merge another PR in the seconds during a merge; the worker then
 comments that the combination was not tested.
 
@@ -611,6 +613,35 @@ draft PR and requested changes do the same. If you delete the round's branch, th
 from a repair.
 To stop one landing, stop the worker: the next run goes on with the same rounds. If you set
 `land_hours` to 0, look for an open PR from a `landing/` branch and close it.
+
+#### Required checks
+
+The base branch can require GitHub status checks, in a ruleset or in classic
+branch protection. The worker then opens the round's PR after its own gate and
+does not merge it at once. That run waits up to 15 minutes for the checks of that exact
+commit, inside `worker.timeout`, and merges the round when they are green. If they still
+run, it ends as `checks_pending` and uses no try. Each later tick looks again and
+merges the round, without a new gate run.
+
+- While the checks run, later ticks do work of other rounds, but start no gate.
+- If the base moves, the worker merges it in and runs the gate again. The checks
+  then run on the new commit.
+- A required check that fails sends the round to a person at once. After 60 minutes,
+  so does one that never started or has not ended. The comment names the check. Run it
+  again on GitHub, or push a fix to the round branch, then remove `agent:needs-human`.
+- If a person closes the PR during the wait, the worker does not merge the round. It
+  opens a new PR with `agent:needs-human`.
+
+Give the App **Checks read**, and **Commit statuses** if a required name is a commit
+status. Without them the worker cannot see a failed check. It then tries the merge once in
+each tick, and GitHub decides. A failed check reaches a person only after 60 minutes.
+Update every Mac that runs workers first: an older `bin/org-watch app check` refuses an App
+with Checks read.
+
+Give each required check a name that no other job has, and bind it to its App (for
+GitHub Actions, `integration_id` 15368). Do not require the name `gate`: the worker
+posts a commit status with that name before GitHub Actions starts. Do not require a
+check from a workflow with a `paths` filter: when it is skipped, it never reports.
 
 **When a person must act.**
 
@@ -861,8 +892,9 @@ repo revokes trust at the next tick after the merge. Run `trust` again then.
 
    - No webhook. Repository permissions: Contents, Pull requests and Issues
      **read and write**. Commit statuses **read and write** is optional: the
-     worker posts its `gate` result with it. Nothing else (Metadata read comes
-     with them).
+     worker posts its `gate` result with it. Checks **read** is optional: the worker
+     reads [required checks](#required-checks) with it. Nothing else (Metadata read
+     comes with them).
    - Install it on **selected repositories**: the ones org watch runs.
    - Generate a private key and download it.
 

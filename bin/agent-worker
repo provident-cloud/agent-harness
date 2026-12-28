@@ -39,6 +39,7 @@ size, lines, hours; 0 is off) says when the round is due. Then no issue of that 
 one run merges the base into the round, runs the gate once and merges the round.
 A round does not land while a worker PR into it is open that only a person may merge.
 Its key active is the most rounds that can be active together (1 if not set).
+If the base branch has required status checks, the round waits for them with no try used.
 
 HARNESS_RUN_STATUS_FILE (optional): this run's issue and phase go there as JSON for
 bin/agents, and what the run did (class Did) for watch-tick's journal. No decision
@@ -69,6 +70,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 import gate_logs  # noqa: E402
@@ -2192,11 +2194,88 @@ def for_a_person(n: str, number: int, target: str, head: str, base: str, tries: 
     return True
 
 
+CHECKS_WAIT = 60 * 60  # Longest wait for the required checks of one commit, over all runs.
+CHECKS_STAY = 15 * 60  # The run that starts this wait stays so long: ticks can be far apart.
+CHECKS_POLL = 30
+
+
+def read_api(path: str) -> tuple[list, str]:
+    """(the pages of a GitHub read, "") or ([], why it failed). Never raises."""
+    try:
+        p = run("gh", "api", "--paginate", "--slurp", f"repos/{{owner}}/{{repo}}/{path}",
+                check=False, timeout=30)
+        if p.returncode == 0:
+            return json.loads(p.stdout), ""
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return [], type(exc).__name__
+    if "Upgrade to GitHub" in (p.stderr or ""):
+        return [], "no plan"  # This plan has no branch rules for a private repo.
+    code = re.search(r"HTTP (\d{3})", p.stderr or "")
+    return [], f"HTTP {code[1]}" if code else "no answer"
+
+
+def required_checks(base: str) -> list[tuple[str, int | None]] | None:
+    """(name, App id or None for any) of each check that GitHub requires on base, from rulesets
+    and from classic branch protection. None: not known."""
+    branch = quote(base, safe="")
+    pages, no_rules = read_api(f"rules/branches/{branch}?per_page=100")
+    found = [(c["context"], c.get("integration_id")) for page in pages for rule in page
+             if rule["type"] == "required_status_checks"
+             for c in rule["parameters"]["required_status_checks"]]
+    pages, no_branch = read_api(f"branches/{branch}")
+    for page in pages:
+        old = (page.get("protection") or {}).get("required_status_checks") or {}
+        found += ([(c["context"], c.get("app_id")) for c in old.get("checks") or []]
+                  or [(name, None) for name in old.get("contexts") or []])
+    if found:
+        return list(dict.fromkeys(found))
+    return [] if not no_branch and no_rules in ("", "no plan") else None
+
+
+def checks_state(head: str, required: list | None) -> tuple[str, str]:
+    """("green", "pending", "failed" or "unknown", why) of the required checks on head.
+
+    A name can have more than one check run, and a commit status too: all must be green."""
+    if required is None:
+        return "unknown", "the worker cannot read the rules of the base branch"
+    pages, no_runs = read_api(f"commits/{head}/check-runs?per_page=100")
+    runs = [(r["name"], (r.get("app") or {}).get("id"),
+             r["conclusion"] if r["status"] == "completed" else "") for page in pages
+            for r in page["check_runs"]]
+    pages, no_posted = read_api(f"commits/{head}/status?per_page=100")
+    posted = [(s["context"], "" if s["state"] == "pending" else s["state"]) for page in pages
+              for s in page["statuses"]]
+    failed, waiting, unsure = [], [], []
+    for name, app in required:
+        found = [end for run_name, by, end in runs if run_name == name and app in (None, by)]
+        said = [end for context, end in posted if context == name]
+        if app is None:
+            found += said
+        if bad := [end for end in found if end not in ("", "success", "neutral", "skipped")]:
+            failed.append(f"`{name}` ended with {bad[0]}")
+        elif "" in found:
+            waiting.append(f"`{name}` has not ended")
+        elif no_runs:
+            unsure.append(f"the worker cannot read the check runs ({no_runs}; the App needs Checks read)")
+        elif no_posted and (app is None or not found):
+            unsure.append(f"the worker cannot read the commit statuses ({no_posted}; the App needs "
+                          "Commit statuses)")
+        elif not found and said:  # GitHub does not say here which App posted a status.
+            unsure.append(f"only a commit status has the name `{name}`, perhaps of another App")
+        elif not found:
+            waiting.append(f"`{name}` has not started")
+    for state, why in (("failed", failed), ("pending", waiting), ("unknown", unsure)):
+        if why:
+            return state, ", ".join(dict.fromkeys(why))
+    return "green", ""
+
+
 def merge_now(job: Job, n: str, number: int, head: str, target: str, base: str, common: Path,
-              auto: dict) -> Stop | None:
+              auto: dict, once: bool = False) -> Stop | None:
     """Merge head, which passed the gate on target. None when merged, else why not.
 
-    Hold the merge lock. GitHub refuses the call if the PR's head is not head."""
+    Hold the merge lock. GitHub refuses the call if the PR's head is not head.
+    once: do not repeat a call that a branch rule can refuse (405); a later tick does."""
     job.status.local("merge")
     if base_commit(common, base) != target:
         return Stop(f"{base} moved", "deferred", "base_moved")
@@ -2221,7 +2300,8 @@ def merge_now(job: Job, n: str, number: int, head: str, target: str, base: str, 
             sha = now["mergeCommit"]["oid"]
             break
         code = re.search(r"HTTP (\d{3})", p.stderr or "")
-        if wait is None or not code or code[1] not in ("405", "500", "502", "503", "504"):
+        again = ("500", "502", "503", "504") if once else ("405", "500", "502", "503", "504")
+        if wait is None or not code or code[1] not in again:
             return Stop(f"GitHub refused the merge ({f'HTTP {code[1]}' if code else 'no answer'})",
                         "infra_error", "github_refused" if code else "merge_call_failed")
         time.sleep(float(os.environ.get("AGENT_WORKER_MERGE_WAIT", wait)))
@@ -2271,6 +2351,12 @@ def open_lock(common: Path):
     at those PRs until the round is merged. Not the round's merge_lock: a run holds that one for a whole gate. Take it
     after a merge lock, never before."""
     return try_lock(common / "agent-open-pr.lock")
+
+
+def land_locks(common: Path, land: str) -> tuple:
+    """(merge_lock, open_lock) to merge into the base. The second is None when another run has one of them."""
+    lock = wait_lock(lambda: merge_lock(common, land))  # Rounds land one at a time.
+    return lock, lock and wait_lock(lambda: open_lock(common))
 
 
 class RoundsLand(OSError):
@@ -2780,6 +2866,18 @@ class Rounds:
         """Hold the round's lock."""
         self.tries.update(lambda t: set_landings(t, [x for x in landings(t) if x != name]))
 
+    def checks_pending(self, name: str) -> bool:
+        """True while round `name` is green here and GitHub's required checks still run on it."""
+        wait = self.tries.get("_rounds", {}).get(name, {}).get("checks")
+        if (not wait or time.time() - wait["since"] >= CHECKS_WAIT
+                or [wait["head"], wait["base"]] != run(
+                    "git", "rev-parse", f"origin/{ROUND}{name}", f"origin/{self.land}").stdout.split()):
+            return False
+        state, why = checks_state(wait["head"], required_checks(self.land))
+        if state == "pending":
+            print(f"round {name}: PR #{wait['pr']} waits for required checks: {why}")
+        return state == "pending"
+
     def changed(self, n: str) -> str | None:
         """Why just-claimed issue n may not start now, or None. take() sets _landing before
         it looks at the claims, so one of the two always sees the other."""
@@ -2898,7 +2996,10 @@ class RoundStatus(MergeStatus):
             return  # The next tick tries again.
         did.asked = True
         self._set(0)
-        self.tries.update(lambda t: t["_rounds"][self.name].pop("timeouts", None))
+        def released(t: dict) -> None:
+            t["_rounds"][self.name].pop("timeouts", None)
+            t["_rounds"][self.name].pop("checks", None)  # A new wait starts.
+        self.tries.update(released)
         mention = " ".join(f"@{login}" for login in notify)
         comment(self.n, (f"{mention} " if mention else "")
                 + f"**Agent worker** — this round was not merged: {outcome}. Its issues, and issues "
@@ -2956,6 +3057,43 @@ def push_round(job: Job, wt: Path, head: str, branch: str, old: str = "") -> boo
     return p.returncode == 0
 
 
+def wait_for_checks(job: Job, name: str, head: str, target: str, state: str, why: str) -> int:
+    """End this run: later ticks merge the round when its required checks are green. No try is
+    used. A failed check, or a wait that is too long, goes to a person."""
+    status = job.status
+    wait = status.tries.get("_rounds", {}).get(name, {}).get("checks", {})
+    if [wait.get("head"), wait.get("base")] != [head, target]:
+        wait = {"head": head, "base": target, "pr": status.pr, "since": time.time()}
+        status.tries.update(lambda t: t["_rounds"][name].update(checks=wait))
+    if state == "failed":
+        job.outcome = f"the gate passed, but a required check failed: {why}"
+        did.end("needs_person", "checks_failed")
+    elif time.time() - wait["since"] >= CHECKS_WAIT:
+        job.outcome = (f"the gate passed, but after {CHECKS_WAIT // 60} minutes GitHub's required "
+                       f"checks are not green: {why}")
+        did.end("needs_person", "checks_late")
+    else:
+        job.outcome = f"not merged yet: it waits for required checks: {why}"
+        did.end("deferred", "checks_pending")
+        return 0
+    status.non_retryable = True
+    return 0
+
+
+def stay_for_checks(common: Path, land: str, head: str, target: str,
+                    deadline: float | None) -> tuple[str, str]:
+    """checks_state when it is no longer pending, the base moved, or this run has no time left."""
+    end = time.time() + float(os.environ.get("AGENT_WORKER_CHECKS_STAY", CHECKS_STAY))
+    if deadline is not None:
+        end = min(end, deadline - TAIL)
+    poll = float(os.environ.get("AGENT_WORKER_CHECKS_POLL", CHECKS_POLL))
+    while True:
+        state, why = checks_state(head, required_checks(land))
+        if state != "pending" or time.time() + poll > end or base_commit(common, land) != target:
+            return state, why
+        time.sleep(poll)
+
+
 def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check: str,
                  deadline: float | None, auto: dict) -> int:
     """Gate round `name` with the base merged in, and merge it when it is green. Hold its lock."""
@@ -2980,6 +3118,12 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
             job.outcome = f"stopped: a person merged or closed it during the run ({job.outcome})"
             did.end("deferred", "person_took_it")
         return status.succeeded
+    waited = tries.get("_rounds", {}).get(name, {}).get("checks")
+    if waited and number is None:  # Its checks can be green: do not merge what a person closed.
+        status.non_retryable = True
+        job.outcome = f"PR #{waited['pr']} was closed while its required checks ran"
+        did.end("needs_person", "pr_closed")
+        return 0
     status.local("setup")
     target = base_commit(common, land)
     # Not the round's own name: add_worktree removes a worktree that has the branch, and
@@ -3044,8 +3188,7 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
         tries.update(lambda t: t.setdefault("_rounds", {}).setdefault(name, {}).update(
             green=[head, target]))
     job.outcome = "the merge call failed"
-    land_lock = wait_lock(lambda: merge_lock(common, land))  # Rounds land one at a time.
-    opening = land_lock and wait_lock(lambda: open_lock(common))
+    land_lock, opening = land_locks(common, land)
     if opening is None:
         job.outcome = "not merged: another round merges now"
         did.end("deferred", "merge_busy")
@@ -3056,14 +3199,20 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
         job.outcome = f"not merged: {land} moved"
         did.end("deferred", "base_moved")
         return 0
-    rounds.look()  # The gate can take long. The green gate counts for the next run too.
-    if name in rounds.blocked:
-        job.outcome = "not merged: a person must first merge or close PR #" + ", #".join(
-            map(str, rounds.blocked[name]))
-        did.end("deferred", "person_took_it")
+    def held_by_pr() -> bool:
+        """A PR into the round is open that a person must merge. The green gate counts for the next run too."""
+        rounds.look()  # The gate and the wait for checks can take long.
+        if name in rounds.blocked:
+            job.outcome = "not merged: a person must first merge or close PR #" + ", #".join(
+                map(str, rounds.blocked[name]))
+            did.end("deferred", "person_took_it")
+        return name in rounds.blocked
+    if held_by_pr():
         return 0
+    required = required_checks(land)
     did.on_error = ("infra_error", "pr_failed")
-    status.open_pr(f"The full gate passed on this round. The worker merges it into `{land}` now.")
+    status.open_pr(f"The full gate passed on this round. The worker merges it into `{land}` "
+                   + ("when the required checks pass." if required else "now."))
     did.on_error = ("pr_open", "merge_waits")
     number = status.pr
     if for_a_person(str(number), number, target, head, land, tries, auto, common):
@@ -3071,9 +3220,33 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
         job.outcome = "the gate passed; a person must merge it"
         did.end("pr_open", "person_must_merge")
         return 0
-    why = merge_now(job, str(number), number, head, target, land, common, auto)
+    state, unready = ("green", "") if required == [] else checks_state(head, required)
+    if state == "pending":
+        # Another round can land during the wait, and then this one is gated again. PRs into rounds
+        # open and get pushes.
+        opening.close()
+        land_lock.close()
+        status.local("merge")
+        wait_for_checks(job, name, head, target, state, unready)
+        if status.non_retryable:
+            return 0
+        state, unready = stay_for_checks(common, land, head, target, deadline)
+        if state not in ("failed", "pending"):
+            land_lock, opening = land_locks(common, land)
+            if opening is None:
+                job.outcome = "not merged: another round merges now"
+                did.end("deferred", "merge_busy")
+                return 0
+            if held_by_pr():
+                return 0
+    if state in ("failed", "pending"):
+        return wait_for_checks(job, name, head, target, state, unready)
+    # When the worker cannot tell, GitHub's answer to the merge call decides.
+    why = merge_now(job, str(number), number, head, target, land, common, auto, once=required != [])
     opening.close()
     land_lock.close()
+    if why is not None and required != [] and why.startswith("GitHub refused") and "HTTP 405" in why:
+        return wait_for_checks(job, name, head, target, state, unready or why)
     if why is not None:
         job.outcome = f"not merged: {why}"
         did.end(*why.end)
@@ -3488,8 +3661,7 @@ class Landing:
     def merge(self, tree: Combined) -> bool:
         """Merge this tree, which is green, into the base in one PR."""
         job = self.job
-        lock = wait_lock(lambda: merge_lock(self.common, self.land))
-        opening = lock and wait_lock(lambda: open_lock(self.common))
+        lock, opening = land_locks(self.common, self.land)
         if opening is None:
             job.outcome = "not merged: another round merges now"
             did.end("deferred", "merge_busy")
@@ -3959,11 +4131,16 @@ def main() -> int:
                 break
         if rounds and conflict is not None:
             dep_states = rounds.dep_states(base.removeprefix(ROUND))
-        for name in alone if rounds and merge is None and conflict is None else []:
+        due_now = alone if rounds and merge is None and conflict is None else []
+        # While one waits, no other round starts its gate: the base moves when the first one lands.
+        waits = [name for name in due_now if rounds.checks_pending(name)]
+        for name in due_now:
             due = rounds.due(name, limits)
             if not due:
                 continue
             work = [(b, o) for b, o in work if b != ROUND + name]  # It takes no more work now.
+            if waits:
+                continue
             lock = rounds.take(name, due)
             if lock is not None:  # Held until this process exits.
                 if house is not None:
