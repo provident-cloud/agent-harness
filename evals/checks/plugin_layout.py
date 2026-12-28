@@ -19,6 +19,7 @@ Exit 0 pass, 1 fail.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
@@ -209,6 +210,43 @@ try:
     install_codex(other_ws, wiring)
     check("codex-symlink-safe", not (external / "config.toml").exists()
           and str(other_ws / ".codex" / "config.toml") in wiring.skipped)
+    # A symlink above the workspace (another disk, macOS /tmp), or at its root, is
+    # the user's layout. Deliberately not resolved: resolving it hides the bug.
+    (tmp / "disk" / "real-ws").mkdir(parents=True)
+    (tmp / "link").symlink_to(tmp / "disk", target_is_directory=True)
+    (tmp / "ws-link").symlink_to(tmp / "disk" / "real-ws", target_is_directory=True)
+    for label, linked in (("parent", tmp / "link" / "ws"), ("root", tmp / "ws-link")):
+        wiring = init.wire_workspace(codex_root, linked, tmp / "context.md", False)
+        check(f"symlinked-{label}-wired", not wiring.skipped and all((linked / f).is_file() for f in (
+            ".mcp.json", ".claude/settings.json", ".codex/config.toml",
+            ".agents/skills/harness-fix-issue/SKILL.md")), str(wiring.skipped))
+
+    moved = tmp / "moved harness"
+    shutil.copytree(codex_root, moved)
+
+    def broken_client(root, servers):
+        raise KeyError("command")
+
+    half = tmp / "half"
+    with contextlib.suppress(KeyError):
+        init.wire_agents(codex_root, half, init.Wiring(), adapters=[init.AGENT_ADAPTERS["claude"], broken_client])
+    check("render-all-before-writing", not half.exists())
+
+    # A home-directory workspace is refused before config/ records it; config-only
+    # runs do not touch the workspace, so they still work.
+    home = tmp / "home-ws"
+    home.mkdir()
+    answers = tmp / "answers.yaml"
+    answers.write_text(yaml.safe_dump({"version": 1, "team": "acme", "workspace_root": str(home)}))
+    with patch.dict(os.environ, {"HOME": str(home), "HARNESS_ROOT": str(moved)}):
+        try:
+            init.main(["--answers", str(answers)])
+        except init.h.HarnessError:
+            check("home-refused-before-config", not (moved / "config").exists())
+        else:
+            check("home-refused-before-config", False)
+        check("home-ok-config-only", init.main(["--answers", str(answers), "--no-symlinks"]) == 0
+              and (moved / "config" / "harness.yaml").is_file() and not any(home.iterdir()))
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

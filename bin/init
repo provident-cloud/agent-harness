@@ -550,12 +550,15 @@ def install_group(ws: Path, group: tuple[WorkspaceFile, ...], force: bool, wirin
     pending = []
     for file in group:
         dest = ws / file.path
+        # Only the path below the workspace: its root, or a folder above it, may well
+        # be a symlink (another disk, macOS /tmp).
+        inside = [dest, *(ws / p for p in file.path.parents if p.parts)]
         if file.text is None:
             reason = "missing template"
         elif file.path.is_absolute() or ".." in file.path.parts:
             reason = "outside workspace"
-        elif dest.is_symlink() or any(parent.is_symlink() for parent in dest.parents):
-            reason = "symlink in path"
+        elif any(p.is_symlink() for p in inside):
+            reason = "symlink inside the workspace"
         elif dest.resolve().is_relative_to(codex_home):
             reason = "inside global Codex directory"
         elif any(parent.exists() and not parent.is_dir() for parent in dest.parents):
@@ -591,15 +594,21 @@ def install_group(ws: Path, group: tuple[WorkspaceFile, ...], force: bool, wirin
         h.ok(f"render {dest}")
 
 
+def refuse_home(ws: Path) -> None:
+    if ws.resolve() == Path.home().resolve():
+        raise h.HarnessError("choose a workspace below your home directory to avoid global settings")
+
+
 def wire_agents(
     root: Path, ws: Path, wiring: Wiring, *, adapters: Iterable[Adapter], force: bool = False
 ) -> None:
-    if ws.resolve() == Path.home().resolve():
-        raise h.HarnessError("choose a workspace below your home directory to avoid global settings")
+    refuse_home(ws)
     servers = mcp_servers(root)
-    for adapter in adapters:
-        for group in adapter(root, servers):
-            install_group(ws, group, force, wiring)
+    # Render for every client before writing for any, so one bad definition
+    # cannot leave the workspace half wired.
+    groups = [group for adapter in adapters for group in adapter(root, servers)]
+    for group in groups:
+        install_group(ws, group, force, wiring)
 
 
 def wire_workspace(root: Path, ws: Path, context: Path, force: bool) -> Wiring:
@@ -718,6 +727,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.print_answers:
         sys.stdout.write(answers_to_yaml(ans))
         return 0
+
+    if not args.no_symlinks:
+        refuse_home(Path(ans["workspace_root"]))  # before config/ records it
 
     if ans["oss"]["enabled"] and ans["oss"]["api_key_env"] != DEFAULT_OSS_KEY_ENV:
         # The LiteLLM profiles read os.environ/OSS_API_KEY by name, so a different
