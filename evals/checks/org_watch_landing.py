@@ -806,7 +806,7 @@ with case("land-checks-person-merged"):  # a person merged it in the wait
 def person_merges(how: str) -> None:
     """A person merges the waiting landing PR, but not with a merge commit."""
     wait = tries()["_land"]["checks"]
-    git(BARE, "update-ref", "refs/pull/1/head", wait["head"])
+    git(BARE, "update-ref", f"refs/pull/{wait['pr']}/head", wait["head"])
     new = wait["base"]
     for part in ((wait["head"],) if how == "squash" else (f"{wait['head']}^1", wait["head"])):
         new = git(REPO, "commit-tree", f"{part}^{{tree}}", "-p", new, "-m", "acme")
@@ -823,13 +823,19 @@ def revert_all() -> None:
     git(REPO, "push", "-q", "origin", "HEAD:refs/heads/next")
 
 
+def paste_steps() -> subprocess.CompletedProcess:
+    """The commands of the last alert, as in a terminal: a failure does not stop the next line."""
+    steps = re.search(r"```sh\n(.*?)```", alerts()[-1], re.S)[1]
+    return subprocess.run(["bash", "-c", steps], cwd=REPO, env=GENV, capture_output=True, text=True, timeout=60)
+
+
 def follow_steps() -> None:
     """Do what the alert says: its commands as they are, a PR that is merged with a merge commit, then close it."""
-    steps = re.search(r"```sh\n(.*?)```", alerts()[-1], re.S)[1]
-    subprocess.run(["bash", "-ec", steps], cwd=REPO, env=GENV, check=True, capture_output=True, timeout=60)
+    branch = f"rounds-landed-{re.search(r'PR #([0-9]+) was merged', alerts()[-1])[1]}"
+    paste_steps().check_returncode()
     before = git(BARE, "rev-parse", "next^{tree}")
     git(REPO, "checkout", "-q", "--detach", "origin/next")
-    git(REPO, "merge", "-q", "--no-ff", "-m", "Merge the record", "rounds-landed")
+    git(REPO, "merge", "-q", "--no-ff", "-m", "Merge the record", f"origin/{branch}")
     git(REPO, "push", "-q", "origin", "HEAD:refs/heads/next")
     check("land-checks-steps-no-changes", git(BARE, "rev-parse", "next^{tree}") == before)
     edit_fixture(view={}, states={"77": {"state": "CLOSED"}})
@@ -875,6 +881,60 @@ with case("land-checks-person-newer"):  # a round got newer work: after the step
     p = land(now=True)
     check("land-checks-person-newer", in_next("three") and len(merges()) == 1 and len(alerts()) == 1
           and not has_round(), first.stdout + p.stdout + p.stderr)
+
+with case("land-checks-person-second"):  # a second alert, with the branch of the first one still checked out
+    needs_checks("land-checks-person-second")
+    land()
+    person_merges("squash")
+    land()
+    follow_steps()
+    land(now=True)
+    change("next", "origin/next", "other-work.txt", merge=False)
+    change("round/three", "origin/next", "three.txt", when="2026-01-05T00:00:00Z")
+    edit_fixture(checks=RUNS, states={}, new_pr=2)
+    land(now=True)
+    person_merges("squash")
+    p = land()
+    second = len(alerts()) == 2 and "PR #2 was merged" in alerts()[1] and "must show no changed files" in alerts()[1]
+    git(REPO, "checkout", "-q", "rounds-landed-1")
+    follow_steps()
+    there = git(BARE, "ls-tree", "--name-only", "next").split()
+    check("land-checks-person-second", second and in_next("one", "two", "three") and "other-work.txt" in there,
+          p.stdout + p.stderr)
+    git(REPO, "checkout", "-q", "rounds-landed-1")
+    refs = git(BARE, "for-each-ref"), git(REPO, "rev-parse", "HEAD")
+    p = paste_steps()  # Again: the branch is there, so the first failure stops all of it.
+    check("land-checks-steps-stop", p.returncode and (git(BARE, "for-each-ref"), git(REPO, "rev-parse", "HEAD")) == refs,
+          p.stdout + p.stderr)
+    p = land(now=True)
+    check("land-checks-person-second-over", len(alerts()) == 2 and not merges() and not tries()["_land"].get("rounds"),
+          p.stdout + p.stderr)
+
+with case("land-checks-person-hotfix"):  # each round conflicts with the base now: that hides nothing
+    needs_checks("land-checks-person-hotfix")
+    land()
+    person_merges("squash")
+    for k in ("one", "two"):
+        change("next", "origin/next", f"{k}.txt", text="hotfix\n", merge=False)
+    seen = []
+    for _ in range(2):  # The second tick starts no repair agent.
+        p = land(now=bool(seen))
+        seen.append((len(alerts()), merges(), rows("claude"), ends()[-1]))
+    check("land-checks-person-hotfix", seen[0] == (1, [], [], "round: needs_person/pr_closed")
+          and seen[1][:3] == (1, [], []) and NOT_THERE in alerts()[0], f"{seen} {p.stdout + p.stderr}")
+    follow_steps()
+    p = land(now=True)
+    check("land-checks-person-hotfix-over", git(BARE, "show", "next:one.txt") == "hotfix" and not merges()
+          and not rows("claude") and len(alerts()) == 1, p.stdout + p.stderr)
+
+with case("land-checks-person-deleted"):  # it was squashed and the round branches are gone: nothing to ask
+    needs_checks("land-checks-person-deleted")
+    land()
+    person_merges("squash")
+    git(REPO, "push", "-q", "origin", ":refs/heads/round/one", ":refs/heads/round/two")
+    p = land()
+    check("land-checks-person-deleted", not alerts() and not merges() and in_next("one", "two")
+          and ends()[-1] == "round: deferred/person_took_it", p.stdout + p.stderr)
 
 with case("land-checks-person-again"):  # only closed: that person wants the rounds again
     needs_checks("land-checks-person-again")

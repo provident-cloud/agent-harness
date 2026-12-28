@@ -304,7 +304,7 @@ elif a[:2] == ["pr", "list"] and "--head" in a:
     found = fixture["prs"] + (fixture.get("closed", []) if opt("--state") == "all" else [])
     if (opt("--head").startswith("landing/") and (out / "created.json").exists()
             and fixture.get("view", {}).get("state") != "CLOSED"):
-        found = [{"number": 1, "labels": [], "isCrossRepository": False,
+        found = [{"number": fixture.get("new_pr", 1), "labels": [], "isCrossRepository": False,
                   **json.loads((out / "created.json").read_text())}]
     print(json.dumps([p for p in found if p["headRefName"] == opt("--head")
                       and ("--base" not in a or p["baseRefName"] == opt("--base"))]))
@@ -352,7 +352,7 @@ elif a[:2] == ["pr", "create"]:
         print("PR creation failed", file=sys.stderr)
         sys.exit(1)
     (out / "created.json").write_text(json.dumps({"baseRefName": opt("--base"), "headRefName": opt("--head")}))
-    print("https://example.com/acme/app/pull/1")
+    print(f"https://example.com/acme/app/pull/{fixture.get('new_pr', 1)}")
 else:
     sys.exit(2)
 with (out / "events.jsonl").open("a") as f:

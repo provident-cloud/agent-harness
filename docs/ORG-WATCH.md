@@ -654,8 +654,9 @@ With `land_hours`, the PR of the landing waits in the same way, and these points
 - A person can merge the landing PR, but only with a merge commit. After a squash, a rebase or a merge into
   another branch, the base does not contain the commits of the rounds, and the worker cannot tell what landed.
   It merges nothing and opens the alert issue, which only a person closes. The issue has the commands that
-  record the rounds as landed: a merge with `-s ours`, which keeps the files of the base as they are. If you
-  close the issue without them, the rounds land again, also when somebody reverted their work.
+  record the rounds as landed: a merge with `-s ours`, which keeps the files of the base as they are. Its PR
+  must show no changed files. No repair of a round starts while that issue is open. If you close the issue
+  without the commands, the rounds land again, also when somebody reverted their work.
 
 Without rounds, the PR of an issue waits too. The run that opens it does not stay: a later tick
 merges it. While its checks run, no other PR merges into the base branch, and new issues still
