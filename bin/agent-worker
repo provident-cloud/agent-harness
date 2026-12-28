@@ -2283,10 +2283,14 @@ def checks_stop(since: float, state: str, why: str) -> tuple[str, str] | None:
     """(why, reason) when a person must act on the required checks, or None: wait on."""
     if state == "failed":
         return f"the gate passed, but a required check failed: {why}", "checks_failed"
-    if time.time() - since >= CHECKS_WAIT:
-        return (f"the gate passed, but after {CHECKS_WAIT // 60} minutes GitHub's required checks are not "
-                f"green: {why}"), "checks_late"
-    return None
+    if time.time() - since < CHECKS_WAIT:
+        return None
+    late = f"after {CHECKS_WAIT // 60} minutes"
+    return {"green": f"the gate and the required checks passed, but {late} the PR is not merged: {why}. Another "
+                     "rule of the base branch can be the reason, for example a required review",
+            "unknown": f"the gate passed, but {late} the PR is not merged, and the worker cannot tell if the "
+                       f"required checks are green: {why}",
+            }.get(state, f"the gate passed, but {late} GitHub's required checks are not green: {why}"), "checks_late"
 
 
 def look_at_checks(head: str, base: str) -> tuple[list | None, str, str]:
@@ -2513,6 +2517,8 @@ def find_merge(prs: list, order: list, base: str, tries: Tries, common: Path) ->
             weak = rec is not None and rec.get("kind", "gate") == "check" and not rounds_on
             why = "it was handled" if rec is None else (
                 "it passed only the check, not the gate" if weak else None) or merge_blocked(n, pr["number"], rec["head"], base)
+            if isinstance(why, Stop) and "checks" in rec:  # A person holds the PR: as for the label above.
+                waits_for_checks(n, tries, over=True)
             if why is None:
                 target = base_commit(common, base)
                 if target == rec["base"]:
@@ -3831,8 +3837,8 @@ class Landing:
             rec = {"head": tree.head, "base": tree.target, "pr": number, "since": time.time()}
             self.save(checks=rec)
         if stop := checks_stop(rec["since"], state, why):
-            return self.alert(f"PR #{number} is not merged: {stop[0]}. You can run the check again on GitHub and "
-                              "merge that PR. A new try makes a new PR, and its checks run again",
+            return self.alert(f"PR #{number} is not merged: {stop[0]}. You can run a failed check again on "
+                              "GitHub, and merge that PR when GitHub allows it. A new try makes a new PR, and its checks run again",
                               ("needs_person", stop[1]))
         if state == "pending" and self.stayed != tree.head:
             self.stayed = tree.head

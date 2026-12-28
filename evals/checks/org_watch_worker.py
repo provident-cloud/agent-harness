@@ -4115,6 +4115,16 @@ try:
         p = rounds()
         check("round-checks-paused", waits(p) and not merges(), p.stdout + p.stderr)
 
+    with case("round-checks-refused-late"):  # green, and GitHub refuses: the person does not read "not green"
+        needing("round-checks-refused-late")
+        rounds()
+        TRIES.write_text(json.dumps({**tries(), "_rounds": {"one": {**round_tries(), "checks": {
+            **round_tries()["checks"], "since": time.time() - 3601}}}}))
+        on_github(checks=[["mcp-gate", CI, "success"]])
+        p = rounds(TEST_MERGE_FAIL="405")
+        check("round-checks-refused-late", human_label() and "the required checks passed" in posts()[-1]
+              and "not green" not in posts()[-1], p.stdout + p.stderr + str(posts()))
+
     with case("round-checks-stay-fetch"):  # one failed fetch does not end the wait
         head = needing("round-checks-stay-fetch")
         on_github(checks_steps=[[["mcp-gate", CI, ""]]] * 2 + [[["mcp-gate", CI, "success"]]])
@@ -4223,6 +4233,17 @@ try:
         p = merging()
         check("merge-checks-paused", merge_waits(p) and not merges(), p.stdout + p.stderr)
 
+    for name, view in (("label", {"labels": [{"name": "agent:needs-human"}]}), ("draft", {"isDraft": True}),
+                       ("review", {"latestReviews": [{"state": "CHANGES_REQUESTED"}]})):
+        with case(f"merge-checks-paused-{name}"):  # the same for a hold on the PR
+            green_waits(f"merge-checks-paused-{name}", moved=False, issues=[issue(1)])
+            TRIES.write_text(json.dumps({"_merge": {"1": {**merge_record(), "checks": time.time() - 3601}}}))
+            fixture(view=view)
+            merging()
+            fixture(view={})
+            p = merging()
+            check(f"merge-checks-paused-{name}", merge_waits(p) and not merges(), p.stdout + p.stderr)
+
     with case("merge-checks-refused"):  # a refusal by a rule uses no try; without a rule it does, as before
         green_waits("merge-checks-refused", moved=False, checks=PASSED)
         p = merging(TEST_MERGE_FAIL="405")
@@ -4230,6 +4251,16 @@ try:
         fixture(required=[])
         p = merging(TEST_MERGE_FAIL="405")
         check("merge-checks-refused", first and merge_record()["tries"] == 1, p.stdout + p.stderr)
+
+    for name, extra, text in (("green", {}, "the required checks passed"),
+                              ("unknown", {"TEST_CHECKS_FAIL": "Resource not accessible by integration (HTTP 403)"},
+                               "cannot tell if the required checks are green")):
+        with case(f"merge-checks-refused-late-{name}"):  # the person reads what is known, not "not green"
+            green_waits(f"merge-checks-refused-late-{name}", moved=False, checks=PASSED)
+            TRIES.write_text(json.dumps({"_merge": {"1": {**merge_record(), "checks": time.time() - 3601}}}))
+            p = merging(TEST_MERGE_FAIL="405", **extra)
+            check(f"merge-checks-refused-late-{name}", len(pr_comments()) == 1 and text in pr_comments()[0]
+                  and "not green" not in pr_comments()[0], p.stdout + p.stderr + str(pr_comments()))
 
     with case("round-keeps-branch-of-open-pr"):
         filled("round-keeps-branch-of-open-pr", issues=[of(1, labels=("agent:needs-human",))])

@@ -817,7 +817,8 @@ with case("land-checks-refused"):  # GitHub says no although they are green: no 
     check("land-checks-refused", land_waits(p) and len(rows("gate")) == 1, p.stdout + p.stderr)
     age_wait()
     p = land(TEST_MERGE_FAIL="405")
-    check("land-checks-refused-late", len(alerts()) == 1 and "HTTP 405" in alerts()[0], p.stdout + p.stderr)
+    check("land-checks-refused-late", len(alerts()) == 1 and "HTTP 405" in alerts()[0]
+          and "the required checks passed" in alerts()[0] and "not green" not in alerts()[0], p.stdout + p.stderr)
 
 with case("land-checks-no-permission"):  # one merge call, and GitHub decides
     needs_checks("land-checks-no-permission")
