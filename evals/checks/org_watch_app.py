@@ -5,7 +5,8 @@
             the installation is found; org_watch.app reaches config/harness.yaml
             and config/answers.yaml with every comment kept; check then passes.
 2. tokens   every worker token is for one repo with exactly the worker
-            permissions, plus Commit statuses write only when the App has it,
+            permissions, plus Commit statuses write and Checks read only when the
+            App has them,
             and every token minted is revoked; the JWT is signed
             by the App's key, names the App, and lives 10 minutes at most.
 3. refuse   an App with an extra permission, a higher level, an install on all
@@ -249,8 +250,17 @@ try:
           and worker[0]["body"]["permissions"] == {**GOOD_PERMS, "statuses": "write"},
           out[-400:] + str(worker))
 
+    scenario(perms={**GOOD_PERMS, "checks": "read"})
+    code, out = run("check")
+    worker = [s for s in SEEN if s["path"].endswith("/access_tokens")
+              and (s["body"] or {}).get("repositories")]
+    check("optional-checks", code == 0 and "fit for workers" in out and len(worker) == 1
+          and worker[0]["body"]["permissions"] == {**GOOD_PERMS, "checks": "read"},
+          out[-400:] + str(worker))
+
     # ------------------------------------------------------------ 3. refuse
     cases = {
+        "checks-write": dict(perms={**GOOD_PERMS, "checks": "write"}),
         "extra-permission": dict(perms={**GOOD_PERMS, "administration": "write"}),
         "higher-level": dict(perms={**GOOD_PERMS, "contents": "admin"}),
         "workflows": dict(perms={**GOOD_PERMS, "workflows": "write"}),

@@ -91,6 +91,7 @@ if fresh:
 # PRs that open after the tick's first list, or during a gate.
 fixture["prs"] += fixture.get("late_prs", []) if (out / "fresh").exists() else []
 fixture["prs"] += fixture.get("gate_prs", []) if (out / "gate.jsonl").exists() else []
+fixture["prs"] += fixture.get("wait_prs", []) if fixture.get("checks_steps") == [] else []  # after the last step
 if fresh and os.environ.get("TEST_FRESH") == "fail":
     print("net/http: TLS handshake timeout", file=sys.stderr)
     sys.exit(1)
@@ -125,6 +126,37 @@ if a[:3] == ["api", "-X", "PUT"]:  # the merge: a real one, in the bare remote
     sys.exit(0)
 if a[:1] == ["api"] and a[1].endswith("/pulls") and "/commits/" in a[1]:
     print(json.dumps([{"number": 1}]))
+    sys.exit(0)
+if a[:3] == ["api", "--paginate", "--slurp"]:  # the rules of a branch, the checks of a commit
+    path = a[3].removeprefix("repos/{owner}/{repo}/")
+    kind = "checks" if path.startswith("commits/") else "rules"
+    code = os.environ.get(f"TEST_{kind.upper()}_FAIL", "")
+    if code and not ("Upgrade" in code and path.startswith("branches/")):
+        print(f"gh: {code}", file=sys.stderr)
+        sys.exit(1)
+    if path.startswith("commits/"):
+        sha, what = path.split("/")[1:]
+        mine = fixture.get("checks_sha") in (None, sha)
+        if what.startswith("check-runs") and fixture.get("checks_steps"):  # one for each read
+            fixture["checks"] = fixture["checks_steps"].pop(0)
+            (out / "fixture.json").write_text(json.dumps(fixture))
+            if fixture["checks"] == "502":
+                print("gh: Server Error (HTTP 502)", file=sys.stderr)
+                sys.exit(1)
+        page = ({"check_runs": [{"id": -k, "name": n, "app": {"id": by}, "conclusion": end or None,
+                                 "status": "completed" if end else "in_progress"}  # newest first
+                                for k, (n, by, end) in enumerate(fixture.get("checks", [])) if mine]}
+                if what == "check-runs?per_page=100" else
+                {"statuses": [{"context": n, "state": state} for n, state in fixture.get("posted", [])]})
+    elif path == "rules/branches/next?per_page=100":
+        page = [{"type": "deletion"}] + [{"type": "required_status_checks", "parameters": {
+            "required_status_checks": [{"context": n, **({"integration_id": by} if by else {})}
+                                       for n, by in fixture.get("required", [])]}}] * bool(fixture.get("required"))
+    else:
+        assert path == "branches/next", path
+        page = {"name": "next", "protection": {"enabled": False, "required_status_checks": {
+            "enforcement_level": "off", "contexts": fixture.get("classic", []), "checks": []}}}
+    print(json.dumps([page]))
     sys.exit(0)
 if a[:1] == ["api"] and "--method" not in a and "-X" not in a:  # reads
     import re
@@ -270,8 +302,9 @@ elif a[:2] == ["pr", "list"] and opt("--state") == "all" and "isCrossRepository"
 elif a[:2] == ["pr", "list"] and "--head" in a:
     assert opt("--state") in ("all", "open")
     found = fixture["prs"] + (fixture.get("closed", []) if opt("--state") == "all" else [])
-    if opt("--head").startswith("landing/") and (out / "created.json").exists():
-        found = [{"number": 1, "labels": [], "isCrossRepository": False,
+    if (opt("--head").startswith("landing/") and (out / "created.json").exists()
+            and fixture.get("view", {}).get("state") != "CLOSED"):
+        found = [{"number": fixture.get("new_pr", 1), "labels": [], "isCrossRepository": False,
                   **json.loads((out / "created.json").read_text())}]
     print(json.dumps([p for p in found if p["headRefName"] == opt("--head")
                       and ("--base" not in a or p["baseRefName"] == opt("--base"))]))
@@ -319,7 +352,7 @@ elif a[:2] == ["pr", "create"]:
         print("PR creation failed", file=sys.stderr)
         sys.exit(1)
     (out / "created.json").write_text(json.dumps({"baseRefName": opt("--base"), "headRefName": opt("--head")}))
-    print("https://example.com/acme/app/pull/1")
+    print(f"https://example.com/acme/app/pull/{fixture.get('new_pr', 1)}")
 else:
     sys.exit(2)
 with (out / "events.jsonl").open("a") as f:
@@ -339,6 +372,9 @@ if a[:2] == ["worktree", "remove"]:
     with (out / "events.jsonl").open("a") as f:
         f.write(json.dumps({"tool": "git-remove", "argv": a}) + "\n")
     time.sleep(float(os.environ.get("TEST_SLOW_REMOVE", "0")))
+if a[:1] == ["fetch"] and os.environ.get("TEST_FETCH_FAIL"):  # before the last look at the checks
+    if len(json.loads((Path(os.environ["OUT"]) / "fixture.json").read_text()).get("checks_steps", [])) == 1:
+        sys.exit(1)
 os.execv(os.environ["TEST_REAL_GIT"], [os.environ["TEST_REAL_GIT"], *a])
 '''
 
@@ -625,6 +661,17 @@ MORE_ENDS = {
     "round-red": ["round: gate_red/gate_failed", "None: no_work/held", "round: merged/merged"],
     "round-gate-timeouts": ["round: infra_error/gate_timeout"] * 3,
     "round-red-on-old-base": ["round: deferred/base_moved", "round: merged/merged"],
+    "merge-checks-new-pr": ["issue: pr_open/merge_waits", "merge: merged/merged"],
+    "merge-checks-pending": ["merge: deferred/checks_pending", "issue: agent_error/agent_failed", "merge: merged/merged"],
+    "merge-checks-failed": ["merge: needs_person/checks_failed"],
+    "merge-checks-late": ["merge: deferred/checks_pending", "merge: needs_person/checks_late"],
+    "round-checks-pending": ["round: deferred/checks_pending", "None: no_work/idle", "round: merged/merged"],
+    "round-checks-failed": ["round: needs_person/checks_failed", "round: merged/merged"],
+    "round-checks-never-start": ["round: deferred/checks_pending", "round: needs_person/checks_late"],
+    "round-checks-base-moved": ["round: deferred/checks_pending"] * 2 + ["round: merged/merged"],
+    "round-checks-moved-in-wait": ["round: deferred/base_moved"],
+    "round-checks-blocked-in-wait": ["round: deferred/person_took_it"],
+    "round-checks-closed": ["round: deferred/checks_pending", "round: needs_person/pr_closed"],
     "rounds-base-moves-in-gate": ["round: deferred/base_moved", "round: merged/merged"],
 }
 
@@ -2978,7 +3025,8 @@ try:
         off = {"size": 0, "lines": 0, "hours": 0}
         return tick(mode, **{"HARNESS_POLICY": json.dumps({**POLICY, "worker": worker_policy}),
                              "HARNESS_ROUND_LIMITS": json.dumps({**off, **(limits or {})}),
-                             "HARNESS_AUTO_MERGE": AUTO, "AGENT_WORKER_MERGE_WAIT": "0", **extra})
+                             "HARNESS_AUTO_MERGE": AUTO, "AGENT_WORKER_MERGE_WAIT": "0",
+                             "AGENT_WORKER_CHECKS_STAY": "0", "AGENT_WORKER_CHECKS_POLL": "0.1", **extra})
 
     def of(n: int, name: str = "one", more: str = "", **kw: object) -> dict:
         return issue(n, body=f"Do it.\n\nBuild round: {name}\n{more}", **kw)
@@ -3865,6 +3913,354 @@ try:
         head = filled("round-gate-status")
         p = rounds()
         check("round-gate-status", [s["sha"] for s in commit_statuses()] == [head], p.stderr)
+
+    # ---------------------------------------------------- required checks of the base branch
+    CI = 15368
+
+    def on_github(**facts: object) -> None:
+        """Change what the fake GitHub says. The PR that a run opened is in its list, if open."""
+        data = {**json.loads((OUT / "fixture.json").read_text()), **facts}
+        if (OUT / "created.json").exists() and not facts.get("closed"):
+            data["prs"] = [{**json.loads((OUT / "created.json").read_text()), "number": 1, "state": "OPEN",
+                            "mergeable": "MERGEABLE", "isDraft": False, "isCrossRepository": False,
+                            "labels": facts.get("pr_labels", [])}]
+        (OUT / "fixture.json").write_text(json.dumps(data))
+
+    def round_tries() -> dict:
+        return tries().get("_rounds", {}).get("one", {})
+
+    def waits(p: subprocess.CompletedProcess) -> bool:
+        """The run ended well: it merged nothing, used no try and asked nobody."""
+        return (p.returncode == 0 and "waits for required checks" in p.stdout and not human_label()
+                and not posts() and round_tries().get("tries", 0) == 0 and has_round())
+
+    def waits_again(p: subprocess.CompletedProcess) -> bool:
+        """As waits(), but a person was asked about another PR before."""
+        return p.returncode == 0 and "waits for required checks" in p.stdout and not merges() and has_round()
+
+    def needing(name: str, required: tuple = (("mcp-gate", CI),), checks: tuple = (("mcp-gate", CI, ""),),
+                **kw: object) -> str:
+        """round/one with a change, into a base that requires checks. Returns its head."""
+        head = filled(name, **kw)
+        on_github(required=required, checks=checks)
+        return head
+
+    with case("round-checks-none"):  # nothing is required: the checks are not even read
+        filled("round-checks-none")
+        on_github(checks=[["other", CI, "failure"]])
+        p = rounds()
+        check("round-checks-none", len(merges()) == 1 and "into `next` now." in option(
+            calls("pr", "create")[0], "--body") and not any("/check-runs" in x for a in calls("api") for x in a),
+            p.stdout + p.stderr)
+
+    with case("round-checks-pending"):
+        head = needing("round-checks-pending")
+        p = rounds()
+        check("round-checks-pending", waits(p) and not merges() and len(calls("pr", "create")) == 1
+              and "when the required checks pass" in option(calls("pr", "create")[0], "--body")
+              and tries()["_landing"] == ["one"], p.stdout + p.stderr)
+        on_github()
+        p = rounds()
+        check("round-checks-still-pending", waits(p) and not merges() and not testing_label(),
+              p.stdout + p.stderr)
+        on_github(checks=[["mcp-gate", CI, "success"]])
+        p = rounds()
+        check("round-checks-green", merges() == [head] and len(rows("gate")) == 1 and not rows("claude")
+              and not has_round() and "_landing" not in tries() and not human_label(), p.stdout + p.stderr)
+
+    for name, end in (("green", "success"), ("failed", "failure")):
+        with case(f"round-checks-stay-{name}"):  # the run that opened the PR waits some minutes itself
+            head = needing(f"round-checks-stay-{name}")
+            on_github(checks_steps=[[["mcp-gate", CI, ""]], "502", [["mcp-gate", CI, end]]])
+            p = rounds(AGENT_WORKER_CHECKS_STAY="60")
+            check(f"round-checks-stay-{name}", p.returncode == 0 and len(rows("gate")) == 1
+                  and merges() == ([head] if name == "green" else [])
+                  and human_label() == (name == "failed"), p.stdout + p.stderr)
+
+    with case("round-checks-stay-deadline"):  # it stops in time for watch-tick's limit
+        needing("round-checks-stay-deadline")
+        p = rounds(AGENT_WORKER_CHECKS_STAY="60", HARNESS_WORKER_DEADLINE=str(time.time() + 303))
+        check("round-checks-stay-deadline", p.returncode == 0 and "HARNESS_WORKER_DEADLINE" not in p.stderr
+              and not merges() and not human_label(), p.stdout + p.stderr)
+
+    with case("round-checks-other-work"):  # a tick that finds them pending does other work, but no gate
+        needing("round-checks-other-work", issues=[of(2, "two")])
+        change("round/two", "origin/next", "two.txt")
+        change("round/three", "origin/next", "three.txt")
+        p = rounds(limits={"active": 3})
+        first = waits(p)
+        on_github()
+        q = rounds(limits={"active": 3})
+        check("round-checks-other-work", first and agent_branches() == ["agent/issue-2"]
+              and len(rows("gate")) == 1 and git(BARE, "rev-parse", "next") not in merges(),
+              p.stdout + p.stderr + q.stdout + q.stderr)
+
+    with case("round-checks-failed"):
+        head = needing("round-checks-failed", required=[["mcp-gate", CI], ["data-gate", CI]],
+                       checks=[["mcp-gate", CI, "failure"], ["data-gate", CI, ""]])
+        p = rounds()
+        check("round-checks-failed", p.returncode == 0 and not merges() and human_label()
+              and "`mcp-gate` ended with failure" in posts()[-1] and round_tries()["tries"] == 0
+              and "checks" not in round_tries() and not rows("claude"), p.stdout + p.stderr)
+        on_github(checks=[["mcp-gate", CI, "success"], ["data-gate", CI, "skipped"]])
+        p = rounds()  # A person ran it again and removed the label.
+        check("round-checks-released", merges() == [head] and len(rows("gate")) == 1, p.stdout + p.stderr)
+
+    with case("round-checks-never-start"):
+        needing("round-checks-never-start", checks=())
+        p = rounds()
+        first = waits(p)
+        on_github()
+        TRIES.write_text(json.dumps({**tries(), "_rounds": {"one": {**round_tries(), "checks": {
+            **round_tries()["checks"], "since": time.time() - 3601}}}}))
+        p = rounds()
+        check("round-checks-never-start", first and not merges() and human_label() and len(rows("gate")) == 1
+              and "`mcp-gate` has not started" in posts()[-1], p.stdout + p.stderr)
+
+    with case("round-checks-base-moved"):  # green checks on the old head do not merge the new one
+        old = needing("round-checks-base-moved")
+        first = waits(rounds())
+        base = change("next", "origin/next", "person.txt", merge=False)
+        on_github(checks=[["mcp-gate", CI, "success"]], checks_sha=old)
+        p = rounds()
+        head = git(BARE, "rev-parse", "round/one")
+        check("round-checks-base-moved", first and waits(p) and not merges() and len(rows("gate")) == 2
+              and git(BARE, "log", "-1", "--format=%P", head).split() == [old, base]
+              and [round_tries()["checks"][k] for k in ("head", "base")] == [head, base], p.stdout + p.stderr)
+        on_github(checks_sha=head)
+        p = rounds()
+        check("round-checks-new-head-green", merges() == [head] and len(rows("gate")) == 2
+              and next_parents() == [base, head], p.stdout + p.stderr)
+
+    with case("round-checks-moved-in-wait"):  # the run that waits sees it, and leaves the gate to a later one
+        needing("round-checks-moved-in-wait")
+        (OUT / "token").write_text("acme-app-token")
+        env = tick_env("commit", **{
+            "HARNESS_POLICY": json.dumps({**POLICY, "worker": {"kind": "standard", "gate": "scripts/gate.sh",
+                                                               "check": "scripts/check.sh", "rounds": "required"}}),
+            "HARNESS_ROUND_LIMITS": '{"size": 0, "lines": 0, "hours": 0}', "HARNESS_AUTO_MERGE": AUTO,
+            "AGENT_WORKER_MERGE_WAIT": "0", "AGENT_WORKER_CHECKS_STAY": "60", "AGENT_WORKER_CHECKS_POLL": "0.2"})
+        run_now = subprocess.Popen([WORKER_PYTHON, str(TARGET / "bin/agent-worker")], cwd=REPO, env=env,
+                                   text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        wait_for(lambda: TRIES.exists() and "checks" in round_tries(), 60)
+        for lock_name in ("agent-merge", "agent-open-pr"):
+            with (TRIES.parent / f"{lock_name}.lock").open("a") as lock_file:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)  # It raises when the run holds it.
+        change("next", "origin/next", "person.txt", merge=False)
+        text = run_now.communicate(timeout=90)[0]
+        check("round-checks-moved-in-wait", run_now.returncode == 0 and not merges() and "next moved" in text
+              and not human_label() and round_tries().get("tries", 0) == 0, text)
+
+    with case("round-checks-blocked"):  # a protected PR into the round opens in the wait: green is not enough
+        needing("round-checks-blocked")
+        first = waits(rounds())
+        TRIES.write_text(json.dumps({**tries(), "_rounds": {"one": {**round_tries(), "checks": {
+            **round_tries()["checks"], "since": time.time() - 3601}}}}))
+        on_github(checks=[["mcp-gate", CI, "success"]])
+        data = json.loads((OUT / "fixture.json").read_text())
+        (OUT / "fixture.json").write_text(json.dumps({**data, "prs": [*data["prs"], pr_into("one")]}))
+        p = rounds()
+        held = not merges() and has_round()
+        (OUT / "fixture.json").write_text(json.dumps({**data, "checks": [["mcp-gate", CI, ""]]}))
+        p = rounds()  # It is closed: the 60 minutes did not run in that time.
+        check("round-checks-blocked", first and held and waits_again(p), p.stdout + p.stderr)
+
+    with case("round-checks-blocked-in-wait"):  # the same, seen by the run that waits
+        needing("round-checks-blocked-in-wait")
+        on_github(checks_steps=[[["mcp-gate", CI, ""]], [["mcp-gate", CI, ""]], [["mcp-gate", CI, "success"]]],
+                  wait_prs=[pr_into("one")])
+        p = rounds(AGENT_WORKER_CHECKS_STAY="60")
+        check("round-checks-blocked-in-wait", p.returncode == 0 and not merges() and has_round()
+              and "a person must first merge or close PR #20" in p.stdout, p.stdout + p.stderr)
+
+    with case("round-checks-closed"):  # a person closed the PR: green checks do not merge it
+        needing("round-checks-closed")
+        rounds()
+        on_github(checks=[["mcp-gate", CI, "success"]])
+        on_github(prs=[], closed=[{"number": 1, "headRefName": "round/one", "baseRefName": "next"}])
+        p = rounds()
+        check("round-checks-closed", not merges() and human_label() and "PR #1 was closed" in posts()[-1],
+              p.stdout + p.stderr)
+
+    with case("round-checks-closed-no-label"):  # a new PR that got no label does not hide that
+        needing("round-checks-closed-no-label")
+        rounds()
+        on_github(checks=[["mcp-gate", CI, "success"]])
+        (OUT / "created.json").write_text(json.dumps(
+            {**json.loads((OUT / "created.json").read_text()), "number": 2}))
+        data = json.loads((OUT / "fixture.json").read_text())
+        data["prs"] = [{**json.loads((OUT / "created.json").read_text()), "state": "OPEN", "isDraft": False,
+                        "mergeable": "MERGEABLE", "isCrossRepository": False, "labels": []}]
+        (OUT / "fixture.json").write_text(json.dumps(data))
+        p = rounds()
+        check("round-checks-closed-no-label", not merges() and any(
+            a[3].endswith("/issues/2/labels") and "labels[]=agent:needs-human" in a
+            for a in calls("api", "--method", "POST"))
+              and "PR #1 was closed" in posts()[-1], p.stdout + p.stderr)
+
+    with case("round-checks-cancelled"):  # nothing newer runs: a person must look
+        needing("round-checks-cancelled", checks=[["mcp-gate", CI, "cancelled"], ["mcp-gate", 99, ""]])
+        p = rounds()
+        check("round-checks-cancelled", not merges() and human_label()
+              and "`mcp-gate` ended with cancelled" in posts()[-1], p.stdout + p.stderr)
+
+    with case("round-checks-paused"):  # the 60 minutes do not run while a person holds the PR
+        needing("round-checks-paused")
+        rounds()
+        TRIES.write_text(json.dumps({**tries(), "_rounds": {"one": {**round_tries(), "checks": {
+            **round_tries()["checks"], "since": time.time() - 3601}}}}))
+        on_github(pr_labels=[{"name": "agent:needs-human"}])
+        rounds()
+        on_github()
+        p = rounds()
+        check("round-checks-paused", waits(p) and not merges(), p.stdout + p.stderr)
+
+    with case("round-checks-refused-late"):  # green, and GitHub refuses: the person does not read "not green"
+        needing("round-checks-refused-late")
+        rounds()
+        TRIES.write_text(json.dumps({**tries(), "_rounds": {"one": {**round_tries(), "checks": {
+            **round_tries()["checks"], "since": time.time() - 3601}}}}))
+        on_github(checks=[["mcp-gate", CI, "success"]])
+        p = rounds(TEST_MERGE_FAIL="405")
+        check("round-checks-refused-late", human_label() and "the required checks passed" in posts()[-1]
+              and "not green" not in posts()[-1], p.stdout + p.stderr + str(posts()))
+
+    with case("round-checks-stay-fetch"):  # one failed fetch does not end the wait
+        head = needing("round-checks-stay-fetch")
+        on_github(checks_steps=[[["mcp-gate", CI, ""]]] * 2 + [[["mcp-gate", CI, "success"]]])
+        p = rounds(AGENT_WORKER_CHECKS_STAY="60", TEST_FETCH_FAIL="1")
+        check("round-checks-stay-fetch", p.returncode == 0 and "cannot fetch next" in p.stderr
+              and merges() == [head], p.stdout + p.stderr)
+
+    # Each kind of answer, and the merge call that it gives: GitHub refuses it with 405, and that
+    # uses no try. "merge": the call goes through.
+    for name, facts, extra, calls_made in (
+            ("no-permission", {}, {"TEST_CHECKS_FAIL": "Resource not accessible by integration (HTTP 403)"}, 1),
+            ("rules-unreadable", {"required": []}, {"TEST_RULES_FAIL": "Server Error (HTTP 502)"}, 1),
+            ("same-name", {"required": [["gate", CI]], "checks": [["gate", CI, "success"], ["gate", CI, ""]],
+                           "posted": [["gate", "success"]]}, {}, 0),
+            ("worker-status", {"required": [["gate", CI]], "checks": [], "posted": [["gate", "success"]]}, {}, 1),
+            ("cancelled-then-new", {"checks": [["mcp-gate", CI, ""], ["mcp-gate", CI, "cancelled"]]}, {}, 0),
+            ("other-app", {"checks": [["mcp-gate", 99, "success"]]}, {}, 0),
+            ("classic", {"required": [], "classic": ["mcp-gate"], "posted": [["mcp-gate", "pending"]]}, {}, 0),
+            ("green-but-refused", {"checks": [["mcp-gate", CI, "success"]]}, {}, 4)):
+        with case(f"round-checks-{name}"):
+            needing(f"round-checks-{name}")
+            on_github(**facts)
+            p = rounds(TEST_MERGE_FAIL="405", **extra)
+            check(f"round-checks-{name}", waits(p) and len(merges()) == calls_made
+                  and "checks" in round_tries(), p.stdout + p.stderr)
+            if name == "no-permission":
+                on_github()
+                p = rounds(**extra)
+                check("round-checks-github-decides", len(merges()) == 2 and not has_round()
+                      and len(rows("gate")) == 1, p.stdout + p.stderr)
+
+    with case("round-checks-no-plan"):  # no branch rules on this plan: a refused merge counts, as before
+        filled("round-checks-no-plan")
+        p = rounds(TEST_MERGE_FAIL="405", TEST_RULES_FAIL="Upgrade to GitHub Pro or make this repository "
+                   "public to enable this feature. (HTTP 403)")
+        check("round-checks-no-plan", round_tries()["tries"] == 1 and len(merges()) == 4
+              and "checks" not in round_tries(), p.stdout + p.stderr)
+
+    # Without rounds an issue's own PR goes into the base branch, so it waits too.
+    PENDING, PASSED = [["mcp-gate", CI, ""]], [["mcp-gate", CI, "success"]]
+
+    def merge_record() -> dict:
+        return tries()["_merge"]["1"]
+
+    def merge_waits(p: subprocess.CompletedProcess) -> bool:
+        return (p.returncode == 0 and "waits for required checks" in p.stdout and "checks" in merge_record()
+                and merge_record()["tries"] == 0 and not pr_comments() and never_added("agent:needs-human"))
+
+    def green_waits(name: str, checks: list = PENDING, **kw: object) -> tuple[str, str]:
+        found = green(name, **kw)
+        fixture(required=[["mcp-gate", CI]], checks=checks)
+        return found
+
+    with case("merge-checks-new-pr"):  # the run that opens the PR leaves the merge to a later one
+        setup("merge-checks-new-pr")
+        fixture(required=[["mcp-gate", CI]], checks=PENDING)
+        p = merging()
+        check("merge-checks-new-pr", p.returncode == 0 and not merges() and "waits for required checks" in patches()[-1]
+              and label_edit(add=("agent:complete",)), p.stdout + p.stderr)
+        on_github(checks=PASSED)
+        p = merging()
+        check("merge-checks-new-pr-later", len(merges()) == 1 and len(rows("gate")) == 1, p.stdout + p.stderr)
+
+    with case("merge-checks-pending"):  # no try is used, and the next tick does other work
+        head, base = green_waits("merge-checks-pending", moved=False)
+        p = merging()
+        first = merge_waits(p) and not merges()
+        p = merging("is_error")
+        check("merge-checks-pending", first and "PR #9 waits for required checks" in p.stdout and not merges()
+              and merge_record()["tries"] == 0 and agent_branches() == ["agent/issue-2"], p.stdout + p.stderr)
+        fixture(checks=PASSED)
+        p = merging()
+        check("merge-checks-green", merges() == [head] and next_parents() == [base, head] and not rows("gate"),
+              p.stdout + p.stderr)
+
+    with case("merge-checks-base-moved"):  # green checks of the old commit do not merge the new one
+        old, base = green_waits("merge-checks-base-moved", checks=PASSED)
+        fixture(checks_sha=old)
+        p = merging()
+        new = remote()
+        check("merge-checks-base-moved", merge_waits(p) and not merges() and len(rows("gate")) == 1 and new != old
+              and [merge_record()[k] for k in ("head", "base")] == [new, base], p.stdout + p.stderr)
+        fixture(checks_sha=new)
+        p = merging()
+        check("merge-checks-new-head", merges() == [new] and len(rows("gate")) == 1, p.stdout + p.stderr)
+
+    for name, checks, text in (("failed", [["mcp-gate", CI, "failure"]], "`mcp-gate` ended with failure"),
+                               ("late", [], "`mcp-gate` has not started")):
+        with case(f"merge-checks-{name}"):
+            green_waits(f"merge-checks-{name}", moved=False, checks=checks)
+            if name == "late":
+                merging()
+                TRIES.write_text(json.dumps({**tries(), "_merge": {"1": {**merge_record(), "checks": time.time() - 3601}}}))
+            p = merging()
+            check(f"merge-checks-{name}", p.returncode == 0 and not merges() and len(pr_comments()) == 1
+                  and text in pr_comments()[0] and label_edit(add=("agent:needs-human",))
+                  and "checks" not in merge_record() and merge_record()["tries"] == 0, p.stdout + p.stderr)
+
+    with case("merge-checks-paused"):  # the 60 minutes do not run while a person holds the issue
+        green_waits("merge-checks-paused", moved=False, issues=[issue(1)])
+        merging()
+        TRIES.write_text(json.dumps({**tries(), "_merge": {"1": {**merge_record(), "checks": time.time() - 3601}}}))
+        fixture(issues=[issue(1, labels=("agent:needs-human",))])
+        merging()
+        fixture(issues=[issue(1)])
+        p = merging()
+        check("merge-checks-paused", merge_waits(p) and not merges(), p.stdout + p.stderr)
+
+    for name, view in (("label", {"labels": [{"name": "agent:needs-human"}]}), ("draft", {"isDraft": True}),
+                       ("review", {"latestReviews": [{"state": "CHANGES_REQUESTED"}]})):
+        with case(f"merge-checks-paused-{name}"):  # the same for a hold on the PR
+            green_waits(f"merge-checks-paused-{name}", moved=False, issues=[issue(1)])
+            TRIES.write_text(json.dumps({"_merge": {"1": {**merge_record(), "checks": time.time() - 3601}}}))
+            fixture(view=view)
+            merging()
+            fixture(view={})
+            p = merging()
+            check(f"merge-checks-paused-{name}", merge_waits(p) and not merges(), p.stdout + p.stderr)
+
+    with case("merge-checks-refused"):  # a refusal by a rule uses no try; without a rule it does, as before
+        green_waits("merge-checks-refused", moved=False, checks=PASSED)
+        p = merging(TEST_MERGE_FAIL="405")
+        first = merge_waits(p) and len(merges()) == 4
+        fixture(required=[])
+        p = merging(TEST_MERGE_FAIL="405")
+        check("merge-checks-refused", first and merge_record()["tries"] == 1, p.stdout + p.stderr)
+
+    for name, extra, text in (("green", {}, "the required checks passed"),
+                              ("unknown", {"TEST_CHECKS_FAIL": "Resource not accessible by integration (HTTP 403)"},
+                               "cannot tell if the required checks are green")):
+        with case(f"merge-checks-refused-late-{name}"):  # the person reads what is known, not "not green"
+            green_waits(f"merge-checks-refused-late-{name}", moved=False, checks=PASSED)
+            TRIES.write_text(json.dumps({"_merge": {"1": {**merge_record(), "checks": time.time() - 3601}}}))
+            p = merging(TEST_MERGE_FAIL="405", **extra)
+            check(f"merge-checks-refused-late-{name}", len(pr_comments()) == 1 and text in pr_comments()[0]
+                  and "not green" not in pr_comments()[0], p.stdout + p.stderr + str(pr_comments()))
 
     with case("round-keeps-branch-of-open-pr"):
         filled("round-keeps-branch-of-open-pr", issues=[of(1, labels=("agent:needs-human",))])

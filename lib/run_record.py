@@ -24,13 +24,15 @@ RESULTS = {
     "gate_red": ("gate_failed",),
     "base_red": ("base_failed",),
     "needs_person": ("no_change", "gate_edited", "gate_changed_tree", "merge_unfinished",
-                     "merge_rejected", "round_conflict", "history_changed", "time_too_short"),
+                     "merge_rejected", "round_conflict", "history_changed", "time_too_short",
+                     "checks_failed", "checks_late", "pr_closed"),
     "agent_error": ("agent_failed", "agent_timeout", "unreadable_result"),
     "infra_error": ("setup", "push_failed", "pr_failed", "merge_call_failed", "github_refused",
                     "no_gate_time", "gate_timeout", "unknown_exit", "error"),
     "killed": ("timeout", "stopped"),
     "no_slot": ("no_gate_slot",),
-    "deferred": ("usage_limit", "base_moved", "pr_changed", "merge_busy", "person_took_it"),
+    "deferred": ("usage_limit", "base_moved", "pr_changed", "merge_busy", "person_took_it",
+                 "checks_pending"),
     "no_work": ("idle", "lane_busy", "paused", "held", "misconfigured"),
 }
 JOBS = ("issue", "conflict", "round", "merge")

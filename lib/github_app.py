@@ -39,9 +39,11 @@ WORKER_PERMISSIONS: dict[str, str] = {
 }
 # Allowed, not required: a token asks for one only when the installation has
 # it, so an App without it still works. Commit statuses: the standard worker
-# posts its gate result on the commit it pushes (bin/agent-worker).
+# posts its gate result on the commit it pushes (bin/agent-worker). Checks: it
+# reads the checks that a base branch requires before it merges a round.
 OPTIONAL_PERMISSIONS: dict[str, str] = {
     "statuses": "write",
+    "checks": "read",
 }
 _LEVEL = {"read": 1, "write": 2, "admin": 3}
 
