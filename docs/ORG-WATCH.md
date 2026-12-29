@@ -627,6 +627,8 @@ merges the round, without a new gate run.
   round or an issue's PR can wait for ever. Only a landing stops, with an alert issue.
 - If the checks are green and GitHub still refuses the merge with HTTP 405, another rule can be the
   reason, for example a required review. That uses no try either, and a person is asked after 60 minutes.
+  Until then, the look after a refusal lets other work go first: the worker tries that merge again only
+  if there is no other work, or if the checks changed. The look after that one tries the merge first.
 - The wait holds neither the lock of the base branch nor that of the PRs into rounds: other lanes
   still open PRs into rounds. But it holds its run slot, as a gate does. With one slot
   (`max_concurrent_ticks`), no other run of any repo starts for up to 15 minutes. If a
@@ -637,7 +639,13 @@ merges the round, without a new gate run.
   again on GitHub, or push a fix to the round branch, then remove `agent:needs-human`. A
   cancelled check counts as failed, unless a newer run has its name.
 - If a person closes the PR during the wait, the worker does not merge the round. It
-  opens a new PR with `agent:needs-human`.
+  opens a new PR with `agent:needs-human`. If a person closes that one too, the same occurs again:
+  only a person who removes the label lets the round land. To drop the round, delete its branch.
+- If a person merges the PR during the wait with a squash, a rebase or into another branch, the base does not
+  contain the commits of the round, and the worker cannot tell what landed. It merges nothing and
+  opens a new PR with `agent:needs-human`. The comment there has the commands that record the round as
+  landed, as for a landing below. If you only remove the label, the round lands again, also when
+  somebody reverted its work.
 
 With `land_hours`, the PR of the landing waits in the same way, and these points differ:
 
@@ -663,8 +671,10 @@ merges it. While its checks run, no other PR merges into the base branch, and ne
 start. A failed or late check adds `agent:needs-human` to the issue.
 
 Give the App **Checks read**, and **Commit statuses** if a required name is a commit
-status. Without them the worker cannot see a failed check. It then tries the merge once in
-each tick, and GitHub decides. A failed check reaches a person only after 60 minutes.
+status. Without them the worker cannot see a failed check. It then tries the merge, and GitHub
+decides. After a refusal other work goes first in each second look, as above. A failed check
+reaches a person only after 60 minutes. The same applies while GitHub does not answer one of the two
+reads of the rules (rulesets and classic protection): the worker then does not trust the other one alone.
 Update every Mac that runs workers first: an older `bin/org-watch app check` refuses an App
 with Checks read.
 
