@@ -39,7 +39,8 @@ size, lines, hours; 0 is off) says when the round is due. Then no issue of that 
 one run merges the base into the round, runs the gate once and merges the round.
 A round does not land while a worker PR into it is open that only a person may merge.
 Its key active is the most rounds that can be active together (1 if not set).
-If the base branch has required status checks, a merge into it waits for them with no try used.
+If the base branch has required status checks, a merge into it waits for them with no try used,
+and other work goes on.
 
 HARNESS_RUN_STATUS_FILE (optional): this run's issue and phase go there as JSON for
 bin/agents, and what the run did (class Did) for watch-tick's journal. No decision
@@ -2217,7 +2218,7 @@ def read_api(path: str) -> tuple[list, str]:
 
 def required_checks(base: str) -> list[tuple[str, int | None]] | None:
     """(name, App id or None for any) of each check that GitHub requires on base, from rulesets
-    and from classic branch protection. None: not known."""
+    and from classic branch protection. None: not known, also when only one of the two reads failed."""
     branch = quote(base, safe="")
     pages, no_rules = read_api(f"rules/branches/{branch}?per_page=100")
     found = [(c["context"], c.get("integration_id")) for page in pages for rule in page
@@ -2228,9 +2229,9 @@ def required_checks(base: str) -> list[tuple[str, int | None]] | None:
         old = (page.get("protection") or {}).get("required_status_checks") or {}
         found += ([(c["context"], c.get("app_id")) for c in old.get("checks") or []]
                   or [(name, None) for name in old.get("contexts") or []])
-    if found:
-        return list(dict.fromkeys(found))
-    return [] if not no_branch and no_rules in ("", "no plan") else None
+    if no_branch or no_rules not in ("", "no plan"):
+        return None
+    return list(dict.fromkeys(found))
 
 
 def checks_state(head: str, required: list | None) -> tuple[str, str]:
@@ -2299,28 +2300,47 @@ def look_at_checks(head: str, base: str) -> tuple[list | None, str, str]:
     return required, *(("green", "") if required == [] else checks_state(head, required))
 
 
-def waits_for_checks(n: str, tries: Tries, over: bool = False) -> float:
+def waits_for_checks(n: str, tries: Tries, over: bool = False, refused: str = "") -> float:
     """When the wait of issue n's PR for its required checks began: now, if there is none. The record is
-    in `_merge`, and remember_merge() makes a new one for each commit. over: end the wait."""
+    in `_merge`, and remember_merge() makes a new one for each commit. over: end the wait.
+    refused: see still_pending."""
     def change(t: dict) -> None:
         rec = t.get("_merge", {}).get(n, {})
+        rec.pop("refused", None)
         if over:
             rec.pop("checks", None)
         else:
             rec.setdefault("checks", time.time())
-    if over or "checks" not in tries.get("_merge", {}).get(n, {}):
-        tries.update(change)
+            if refused:
+                rec["refused"] = refused
+    tries.update(change)
     return tries.get("_merge", {}).get(n, {}).get("checks", time.time())
 
 
-def still_pending(what: str, wait: dict | None, now: list[str], land: str) -> bool:
-    """True while GitHub's required checks run on wait["head"], and now is still [that head, its base]."""
+put_off: set[str] = set()  # The merges that this run put off: see still_pending.
+
+
+def still_pending(what: str, wait: dict | None, now: list[str], land: str, tries: Tries,
+                  rec: Callable[[dict], dict]) -> bool:
+    """True while GitHub's required checks run on wait["head"], and now is still [that head, its base].
+
+    GitHub can also refuse a merge when the worker cannot read the checks, or when they are green.
+    wait["refused"] is then what checks_state said. While it says the same, each second look gives
+    True too, and `put_off` has `what`: other work goes first. Else a merge that GitHub refuses takes each run.
+    With no other work, main() looks again, and tries the merge. rec(tries) is the record with "refused"."""
     if not wait or time.time() - wait["since"] >= CHECKS_WAIT or [wait["head"], wait["base"]] != now:
         return False
-    state, why = checks_state(wait["head"], required_checks(land))
+    required = required_checks(land)
+    state, why = checks_state(wait["head"], required)
     if state == "pending":
         print(f"{what}: PR #{wait['pr']} waits for required checks: {why}")
-    return state == "pending"
+        return True
+    if required == [] or state != wait.get("refused"):
+        return False
+    tries.update(lambda t: rec(t).pop("refused", None))
+    put_off.add(what)
+    print(f"{what}: GitHub refused to merge PR #{wait['pr']}; other work goes first")
+    return True
 
 
 def merge_now(job: Job, n: str, number: int, head: str, target: str, base: str, common: Path,
@@ -2474,7 +2494,8 @@ def merge_after_push(job: Job, n: str, number: int, base: str, common: Path, tri
         why = None if state in ("failed", "pending") else merge_now(
             job, n, number, rec["head"], rec["base"], base, common, auto, once=state != "green")
         if state in ("failed", "pending") or refused_by_rule(why, required):
-            waits_for_checks(n, tries)  # A later tick merges it, or asks a person: merge_pr.
+            # A later tick merges it, or asks a person: merge_pr.
+            waits_for_checks(n, tries, refused=state if why else "")
             did.end("pr_open", "merge_waits")
             return f"; not merged yet: it waits for required checks: {unready or why}"
         return f"; merged into `{base}`" if why is None else f"; not merged yet: {why}"
@@ -2524,7 +2545,7 @@ def find_merge(prs: list, order: list, base: str, tries: Tries, common: Path) ->
                 if target == rec["base"]:
                     if "checks" not in rec or not still_pending(
                             f"issue #{n}", {**rec, "pr": pr["number"], "since": rec["checks"]},
-                            [rec["head"], target], base):
+                            [rec["head"], target], base, tries, lambda t, n=n: t.get("_merge", {}).get(n, {})):
                         return n, pr, target, (lock, claim)
                     # No other PR merges now: the base would move, and this one needs a new gate then.
                     claim.close()
@@ -2601,7 +2622,8 @@ def merge_pr(job: Job, n: str, pr: dict, target: str, base: str, gate: str,
         job, n, number, head, target, base, common, auto, once=state != "green")
     if state in ("failed", "pending") or refused_by_rule(why, required):
         status.give_back()
-        if stop := checks_stop(waits_for_checks(n, tries), state, unready or str(why)):
+        since = waits_for_checks(n, tries, refused=state if why else "")
+        if stop := checks_stop(since, state, unready or str(why)):
             status.non_retryable = True
             job.outcome = stop[0]
             did.end("needs_person", stop[1])
@@ -2958,7 +2980,8 @@ class Rounds:
         wait = self.tries.get("_rounds", {}).get(name, {}).get("checks")
         # One that waits for a PR too must not hold up the others.
         return name not in self.blocked and bool(wait) and still_pending(f"round {name}", wait, run(
-            "git", "rev-parse", f"origin/{ROUND}{name}", f"origin/{self.land}").stdout.split(), self.land)
+            "git", "rev-parse", f"origin/{ROUND}{name}", f"origin/{self.land}").stdout.split(), self.land,
+            self.tries, lambda t: t.get("_rounds", {}).get(name, {}).get("checks", {}))
 
     def changed(self, n: str) -> str | None:
         """Why just-claimed issue n may not start now, or None. take() sets _landing before
@@ -3013,6 +3036,7 @@ class RoundStatus(MergeStatus):
 
     def __init__(self, name: str, rounds: Rounds, head: str, pr: int | None):
         super().__init__(str(pr or f"(round {name})"), rounds.tries, pr)
+        self.steps = ""  # what a person can do, when it is not the usual text of finish()
         self.name, self.maximum, self.rounds = name, ROUND_TRIES, rounds
         self.head = head  # the round's commit on GitHub, as far as this run knows
         self.k = self.previous = rounds.tries.get("_rounds", {}).get(name, {}).get("tries", 0)
@@ -3080,15 +3104,18 @@ class RoundStatus(MergeStatus):
         self._set(0)
         def released(t: dict) -> None:
             t["_rounds"][self.name].pop("timeouts", None)
-            t["_rounds"][self.name].pop("checks", None)  # A new wait starts.
+            if wait := t["_rounds"][self.name].get("checks"):
+                # A new wait starts. The PR is this one now: when a person closes it too, that is
+                # a no again, so finish_round() must still see it.
+                wait.update(pr=self.pr, since=time.time(), refused="")
         self.tries.update(released)
         mention = " ".join(f"@{login}" for login in notify)
         comment(self.n, (f"{mention} " if mention else "")
                 + f"**Agent worker** — this round was not merged: {outcome}. Its issues, and issues "
                 f"that depend on them, wait. Other rounds go on. "
-                + (f"{UNTESTED} Then remove" if self.untested else
-                   f"Fix the branch `{ROUND}{self.name}` or merge this PR yourself. Or remove")
-                + f" `{NEEDS_HUMAN}` from this PR to let the worker try again."
+                + (self.steps or (f"{UNTESTED} Then remove" if self.untested else
+                                  f"Fix the branch `{ROUND}{self.name}` or merge this PR yourself. Or remove")
+                   + f" `{NEEDS_HUMAN}` from this PR to let the worker try again.")
                 + (f"\n\n{self.problem}" if self.problem else ""))
 
 
@@ -3139,14 +3166,34 @@ def push_round(job: Job, wt: Path, head: str, branch: str, old: str = "") -> boo
     return p.returncode == 0
 
 
-def wait_for_checks(job: Job, name: str, head: str, target: str, state: str, why: str) -> int:
+NOT_IN_BASE = ("The cause can be a squash, a rebase or another base branch. So the worker cannot tell what "
+               "landed")
+
+
+def landed_steps(land: str, pr: int, head: str, what: str, then: str) -> str:
+    """How a person records `what`, the commits up to head, as landed after a squash or a rebase of PR pr."""
+    branch = f"rounds-landed-{pr}"
+    return (f"\n\n**If `{land}` has this work, or must not get it again,** first record {what} as landed:"
+            "\n\n```sh\n"
+            f"git fetch origin {land} refs/pull/{pr}/head &&\n"
+            f"git switch -c {branch} origin/{land} &&\n"
+            f"git merge -s ours -m 'Record rounds as landed' {head} &&\n"
+            f"git push origin {branch}\n```\n\n"
+            f"This records all the work of that PR. Open a PR from `{branch}` into `{land}`. It must show no "
+            "changed files: if it shows some, do not merge it. Merge it with a merge commit, not with squash "
+            f"or rebase. {then}\n\n")
+
+
+def wait_for_checks(job: Job, name: str, head: str, target: str, state: str, why: str,
+                    refused: bool = False) -> int:
     """End this run: later ticks merge the round when its required checks are green. No try is
-    used. A failed check, or a wait that is too long, goes to a person."""
+    used. A failed check, or a wait that is too long, goes to a person. refused: GitHub refused the merge call."""
     status = job.status
     wait = status.tries.get("_rounds", {}).get(name, {}).get("checks", {})
     if [wait.get("head"), wait.get("base")] != [head, target]:
         wait = {"head": head, "base": target, "pr": status.pr, "since": time.time()}
-        status.tries.update(lambda t: t["_rounds"][name].update(checks=wait))
+    wait = {**wait, "refused": state if refused else ""}
+    status.tries.update(lambda t: t["_rounds"][name].update(checks=wait))
     if stop := checks_stop(wait["since"], state, why):
         job.outcome = stop[0]
         did.end("needs_person", stop[1])
@@ -3207,10 +3254,35 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
     # Its checks can be green: do not merge what a person closed. The number can be that of a new
     # PR, which a run opened for this but could not label.
     if waited and number != waited["pr"]:
-        status.non_retryable = True
-        job.outcome = f"PR #{waited['pr']} was closed while its required checks ran"
-        did.end("needs_person", "pr_closed")
-        return 0
+        pr = view_pr(waited["pr"])
+        merged = pr["state"] == "MERGED"
+        if pr["state"] == "OPEN" and pr["baseRefName"] == land:
+            job.outcome = f"GitHub's list does not show PR #{waited['pr']} now"
+            did.end("deferred", "pr_changed")
+            return 0
+        # A person can push a fix to the round and then merge it: its last commit counts.
+        last = run("git", "rev-parse", "-q", "--verify", f"{pr['headRefOid']}^{{commit}}", check=False)
+        last = last.stdout.strip() or waited["head"]
+        if merged and is_ancestor(last, base_commit(common, land)):
+            # That work landed. The round has newer work: it starts from here.
+            tries.update(lambda t: t["_rounds"][name].pop("checks", None))
+        else:
+            status.non_retryable = True
+            again = f"remove `{NEEDS_HUMAN}` from this PR"
+            if merged:
+                job.outcome = (f"PR #{waited['pr']} was merged, but `{land}` does not contain the commits of this "
+                               f"round. {NOT_IN_BASE}")
+                status.steps = landed_steps(
+                    land, waited["pr"], last, "the round",
+                    f"GitHub then shows this PR as merged. If the round has newer work, {again} to land that."
+                ) + f"**If the round must land again,** only {again}."
+            else:
+                job.outcome = f"PR #{waited['pr']} was closed while its required checks ran" if (
+                    pr["state"] == "CLOSED") else f"PR #{waited['pr']} does not go into `{land}` now"
+                status.steps = (f"To keep the round out of `{land}`, leave this PR open with its label. To drop its "
+                                f"work, delete the branch `{branch}`. To land it, {again}.")
+            did.end("needs_person", "pr_closed")
+            return 0
     status.local("setup")
     target = base_commit(common, land)
     # Not the round's own name: add_worktree removes a worktree that has the branch, and
@@ -3338,7 +3410,7 @@ def finish_round(job: Job, rounds: Rounds, name: str, due: str, gate: str, check
     opening.close()
     land_lock.close()
     if refused_by_rule(why, required):
-        return wait_for_checks(job, name, head, target, state, unready or why)
+        return wait_for_checks(job, name, head, target, state, unready or why, refused=True)
     if why is not None:
         job.outcome = f"not merged: {why}"
         did.end(*why.end)
@@ -3521,7 +3593,8 @@ class Landing:
         if self.rec.get("rounds"):
             wait = self.rec.get("checks")
             return not (wait and still_pending("landing", wait, [wait["head"], run(
-                "git", "rev-parse", f"origin/{self.land}").stdout.strip()], self.land))
+                "git", "rev-parse", f"origin/{self.land}").stdout.strip()], self.land, self.tries,
+                lambda t: t.get("_land", {}).get("checks", {})))
         if (self.rec.get("alert") and not self.released()
                 or time.time() - self.rec.get("at", 0) < self.limits["land"] * 3600):
             return False
@@ -3688,19 +3761,10 @@ class Landing:
             return f"PR #{wait['pr']} was closed while its required checks ran, so its rounds are not merged", ""
         if state != "MERGED" or is_ancestor(wait["head"], base_commit(self.common, self.land)):
             return None
-        branch = f"rounds-landed-{wait['pr']}"
         return (f"PR #{wait['pr']} was merged, but `{self.land}` does not contain the commits of its rounds. "
-                "The cause can be a squash, a rebase or another base branch. So the worker cannot tell what landed",
-                f"\n\n**If `{self.land}` has this work, or must not get it again,** record the rounds as landed "
-                "before you close this issue:\n\n```sh\n"
-                f"git fetch origin {self.land} refs/pull/{wait['pr']}/head &&\n"
-                f"git switch -c {branch} origin/{self.land} &&\n"
-                f"git merge -s ours -m 'Record rounds as landed' {wait['head']} &&\n"
-                f"git push origin {branch}\n```\n\n"
-                f"This records all rounds of that PR. Open a PR from `{branch}` into `{self.land}`. It must show no "
-                "changed files: if it shows some, do not merge it. Merge it with a merge commit, not with squash "
-                "or rebase. Then close this issue.\n\n"
-                "**If the rounds must land again,** only close this issue.")
+                + NOT_IN_BASE,
+                landed_steps(self.land, wait["pr"], wait["head"], "the rounds", "Then close this issue.")
+                + "**If the rounds must land again,** only close this issue.")
 
     def stopped(self, why: str, steps: str) -> bool:
         return self.alert(why, ("needs_person", "pr_closed"), only_person=True, steps=steps)
@@ -3836,7 +3900,7 @@ class Landing:
                 job, str(number), number, tree.head, tree.target, self.land, self.common, self.auto,
                 once=state != "green")
         if state in ("failed", "pending") or refused_by_rule(why, required):
-            return self.wait(tree, number, state, unready or str(why))
+            return self.wait(tree, number, state, unready or str(why), refused=why is not None)
         if why is None:
             self.status.succeeded = True
             return self.end(f"rounds {', '.join(tree.names)} merged into {self.land}", "merged", "merged",
@@ -3852,13 +3916,14 @@ class Landing:
         did.end(*why.end)
         return False
 
-    def wait(self, tree: Combined, number: int, state: str, why: str) -> bool:
+    def wait(self, tree: Combined, number: int, state: str, why: str, refused: bool) -> bool:
         """The PR waits for GitHub's required checks: no try is used. True: look again, now. Hold only the
         landing lock: other lanes work on, and a person can merge into the base."""
         rec = self.rec.get("checks") or {}
         if rec.get("head") != tree.head:
             rec = {"head": tree.head, "base": tree.target, "pr": number, "since": time.time()}
-            self.save(checks=rec)
+        rec = {**rec, "refused": state if refused else ""}  # see still_pending
+        self.save(checks=rec)
         if stop := checks_stop(rec["since"], state, why):
             return self.alert(f"PR #{number} is not merged: {stop[0]}. You can run a failed check again on "
                               "GitHub, and merge that PR when GitHub allows it: with a merge commit, not with "
@@ -4278,7 +4343,7 @@ def main() -> int:
             if house:
                 rounds.announce_missing()
             alone = rounds.active  # The rounds that finish_round lands, one by one.
-            if limits.get("land"):
+            while limits.get("land"):
                 todo, land_lock, alone = scheduled_work(rounds, limits, full_gate, auto)
                 if todo is not None:
                     if house is not None:
@@ -4286,6 +4351,9 @@ def main() -> int:
                     if todo[0] == "land":
                         return todo[1].run(job, deadline)
                     return repair_round(job, rounds, todo[1], full_gate, check, deadline)
+                if "landing" not in put_off or rounds.active or alone:
+                    break
+                put_off.clear()  # No other work: now it tries the merge.
             if not rounds.active and not alone:
                 print("no build round has work")
                 did.end("no_work", "held" if rounds.held or rounds.blocked else "idle")
@@ -4306,8 +4374,8 @@ def main() -> int:
             dep_states = rounds.dep_states(base.removeprefix(ROUND))
         due_now = alone if rounds and merge is None and conflict is None else []
         # While one (or a landing) waits, no other round starts its gate: the base moves when the first one lands.
-        waits = any([rounds.checks_pending(name) for name in due_now]) or (
-            limits.get("land") and "checks" in tries.get("_land", {}))
+        waiting = [name for name in due_now if rounds.checks_pending(name)]
+        waits = waiting or (limits.get("land") and "checks" in tries.get("_land", {}))
         for name in due_now:
             due = rounds.due(name, limits)
             if not due:
@@ -4384,6 +4452,22 @@ def main() -> int:
             issue, pr, target, claim = conflict  # The claim is held until this process exits.
             return resolve_conflict(job, issue, pr, target, base, gate, check, deadline, tries,
                                     maximum, common, auto)
+        if pick is None and put_off:  # No other work: now try the merge that this run put off.
+            if not rounds:
+                merge = find_merge(mergeable, order, base, tries, common)
+                if merge is not None:
+                    n, pr, target, locks = merge
+                    return merge_pr(job, n, pr, target, base, gate, deadline, tries, common, auto)
+            elif "landing" in put_off:
+                todo, land_lock, _ = scheduled_work(rounds, limits, full_gate, auto)
+                if todo is not None and todo[0] == "land":
+                    return todo[1].run(job, deadline)
+            elif {f"round {name}" for name in waiting} <= put_off:  # Else the checks of another round run.
+                for name in waiting:
+                    lock = rounds.take(name, "GitHub refused its merge")
+                    if lock is not None:
+                        return finish_round(job, rounds, name, "GitHub refused its merge", full_gate, check,
+                                            deadline, auto)
         if pick is None:
             print("nothing to do")
             did.end("no_work", "idle")

@@ -988,6 +988,18 @@ with case("land-checks-no-permission"):  # one merge call, and GitHub decides
     p = land(**extra)
     check("land-checks-no-permission", first and in_next("one", "two") and len(rows("gate")) == 1, p.stdout + p.stderr)
 
+for name, checks, extra in (("green", GREEN, {}), ("unknown", RUNS, {
+        "TEST_CHECKS_FAIL": "Resource not accessible by integration (HTTP 403)"})):
+    with case(f"land-checks-refused-{name}-other-work"):  # each second tick does other work
+        needs_checks(f"land-checks-refused-{name}-other-work", checks=checks, issues=[of(3, "three")])
+        seen = []
+        for _ in range(4):
+            p = land("is_error", limits={"active": 3}, TEST_MERGE_FAIL="405", **extra)
+            seen.append((len(rows("claude")), len(merges()) // (4 if name == "green" else 1)))
+        check(f"land-checks-refused-{name}-other-work", seen == [(0, 1), (1, 1), (1, 2), (2, 2)]
+              and not alerts() and len(rows("gate")) == 1 and "refused" not in tries()["_land"],
+              f"{seen} {p.stdout + p.stderr}")
+
 with case("land-checks-none"):  # nothing is required: a refused merge counts, as before
     some("land-checks-none")
     p = land(TEST_MERGE_FAIL="405")
